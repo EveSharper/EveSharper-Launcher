@@ -34,6 +34,7 @@ if (await feed.Latest(default) != version) throw new Exception("Incorrect stable
 var directory = Directory.CreateTempSubdirectory("evesharper-feed-");
 try
 {
+    LocalClientSettingsChecks.Run(directory.FullName);
     var output = Path.Combine(directory.FullName, filename);
     await feed.Download(version, output, default);
     if (!File.ReadAllBytes(output).SequenceEqual(bytes)) throw new Exception("Wrong downloaded bytes");
@@ -78,6 +79,22 @@ try
     await installation.Install(feed, version, default);
     await installation.Install(feed, newer, default);
     if (installation.Read() != upgraded) throw new Exception("Replaced same or newer installation");
+    var local = Directory.CreateDirectory(Path.Combine(directory.FullName, "local"));
+    var localZip = Path.Combine(local.FullName, ServerFeed.Filename(newer));
+    File.WriteAllBytes(localZip,files[ServerFeed.Filename(newer)]);
+    foreach (var side in new[]{"evesharper-release.json","evesharper-release.json.sig"})
+        File.WriteAllBytes(Path.Combine(local.FullName,side),files[side]);
+    var offlineInstall = new ServerInstallation(Path.Combine(directory.FullName,"offline"));
+    using var offlineHttp = new HttpClient(new NoNetwork());
+    var offlineFeed = new ServerFeed(offlineHttp, repository, repositoryId, signer.ExportSubjectPublicKeyInfoPem());
+    var release = offlineFeed.OpenLocal(localZip);
+    await offlineInstall.Install(release.Version,release.Copy,default);
+    if (offlineInstall.Read()?.Version != newer) throw new Exception("Offline install failed");
+    File.WriteAllBytes(localZip,[0]);
+    try { await release.Copy(output,default); throw new Exception("Accepted altered local ZIP"); }
+    catch (InvalidDataException) { }
+    installation.RestoreAfterFailedSetup(first,upgraded);
+    if (installation.Read() != first) throw new Exception("Failed to restore the previous runtime");
 }
 finally { directory.Delete(recursive: true); }
 Console.WriteLine("Passed stable discovery, signed download, installation, upgrade and failed-update recovery checks.");
@@ -97,6 +114,12 @@ static byte[] Archive(string? extra = null, bool includeHost = true)
         }
     }
     return stream.ToArray();
+}
+
+sealed class NoNetwork : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+        throw new Exception("Offline install attempted a network request");
 }
 
 sealed class Fixture(Dictionary<string, byte[]> files) : HttpMessageHandler

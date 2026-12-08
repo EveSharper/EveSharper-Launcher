@@ -1,13 +1,14 @@
 using System.IO;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.VisualTree;
 
 namespace EveSharper.Transfer;
 
 internal sealed record PickerEntry(string Path,string Name,bool IsFolder)
 {
-    public string Icon => IsFolder ? "\uE8B7" : "\uE8A5";
+    public string Icon => IsFolder ? "▸" : "·";
     public string Kind {
         get {
             if(IsFolder)return "Folder";
@@ -23,6 +24,8 @@ public partial class InputPicker : Window
     internal string CurrentFolder {get;private set;}="";
     internal string[] SelectedPaths {get;private set;}=[];
 
+    public InputPicker() : this(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)) { }
+
     internal InputPicker(string initial)
     {
         InitializeComponent();
@@ -36,7 +39,8 @@ public partial class InputPicker : Window
         Places.ItemsSource=places.Where(p=>Directory.Exists(p.Path))
             .Concat(Directory.GetLogicalDrives().Select(d=>new PickerEntry(d,d,true)))
             .DistinctBy(p=>p.Path,StringComparer.OrdinalIgnoreCase).ToList();
-        Loaded+=async (_,_)=>await Navigate(initial);
+        AddHandler(KeyDownEvent, PickerKeyDown, RoutingStrategies.Tunnel);
+        Opened+=async (_,_)=>await Navigate(initial);
         Closed+=(_,_)=>loading?.Cancel();
     }
 
@@ -64,7 +68,7 @@ public partial class InputPicker : Window
             CurrentFolder=target;
             Address.Text=target;
             Entries.ItemsSource=contents;
-            Entries.UnselectAll();
+            Entries.SelectedItems.Clear();
             ShowSelection();
         } catch(OperationCanceledException) when(op.IsCancellationRequested) { }
         catch(Exception ex) when(IsPathError(ex)) {
@@ -103,9 +107,11 @@ public partial class InputPicker : Window
             await Navigate(parent.FullName);
     }
     async void UpClick(object sender,RoutedEventArgs e)=>await Up();
-    async void EntryDoubleClick(object sender,MouseButtonEventArgs e)
+    async void EntryDoubleClick(object sender,TappedEventArgs e)
     {
-        if(e.ChangedButton!=MouseButton.Left || ((DataGridRow)sender).Item is not PickerEntry entry)return;
+        if (e.Source is not Control control) return;
+        var row = control as DataGridRow ?? control.FindAncestorOfType<DataGridRow>();
+        if (row?.DataContext is not PickerEntry entry) return;
         e.Handled=true;
         if(entry.IsFolder)await Navigate(entry.Path);
         else Confirm([entry.Path]);
@@ -113,7 +119,7 @@ public partial class InputPicker : Window
 
     string TypedPath()
     {
-        string path=Address.Text.Trim().Trim('"');
+        string path=(Address.Text ?? "").Trim().Trim('"');
         if(path.Length==0) throw new IOException("Enter a folder or file path.");
         return Path.GetFullPath(path,CurrentFolder.Length==0?Environment.CurrentDirectory:CurrentFolder);
     }
@@ -124,7 +130,7 @@ public partial class InputPicker : Window
                 Status.Text="Cannot find "+path;return;
             }
         SelectedPaths=paths;
-        DialogResult=true;
+        Close(true);
     }
     void Choose()
     {
@@ -137,6 +143,7 @@ public partial class InputPicker : Window
             Confirm(paths.Length>0?paths:[CurrentFolder]);
         } catch(Exception ex) when(IsPathError(ex)) {Status.Text=ex.Message;}
     }
+    void CancelClick(object sender, RoutedEventArgs e) => Close(false);
     void AcceptClick(object sender,RoutedEventArgs e)=>Choose();
     async void AddressKeyDown(object sender,KeyEventArgs e)
     {
@@ -148,12 +155,12 @@ public partial class InputPicker : Window
             else {await Navigate(path);Entries.Focus();}
         } catch(Exception ex) when(IsPathError(ex)) {Status.Text=ex.Message;}
     }
-    async void PickerKeyDown(object sender,KeyEventArgs e)
+    async void PickerKeyDown(object? sender,KeyEventArgs e)
     {
-        var mods=Keyboard.Modifiers;
-        if(e.Key==Key.L && mods==ModifierKeys.Control) {
+        var mods=e.KeyModifiers;
+        if(e.Key==Key.L && mods==KeyModifiers.Control) {
             e.Handled=true;Address.Focus();Address.SelectAll();
-        } else if((e.Key==Key.System?e.SystemKey:e.Key)==Key.Up && mods==ModifierKeys.Alt) {
+        } else if(e.Key==Key.Up && mods==KeyModifiers.Alt) {
             e.Handled=true;await Up();
         } else if(e.Key==Key.Enter && Entries.IsKeyboardFocusWithin) {
             e.Handled=true;Choose();

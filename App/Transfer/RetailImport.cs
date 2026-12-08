@@ -12,14 +12,14 @@ internal sealed record RetailResult(string Snapshot, bool Incomplete);
 internal sealed class RetailImport(string installation, string snapshots, HttpClient http, Uri? localPreviewFeed = null)
 {
     static readonly HttpClient Downloads = new();
-    public static RetailImport Installed(Uri? localPreviewFeed = null) => new(AppContext.BaseDirectory,
+    public static RetailImport Installed(Uri? localPreviewFeed = null) => new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EveSharper"),
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EveSharper", "Retail imports"), Downloads, localPreviewFeed);
 
     public async Task<RetailResult> Export(Action<string> progress, CancellationToken token)
     {
-        string manifest = Path.Combine(installation, "retail-release.json");
-        if (!File.Exists(manifest)) throw new IOException("The launcher is missing its retail helper release settings.");
-        await using var config = File.OpenRead(manifest);
+        await using var config = typeof(RetailImport).Assembly.GetManifestResourceStream("retail-release.json")
+            ?? throw new IOException("The launcher is missing its retail helper release settings.");
         var release = await JsonSerializer.DeserializeAsync<RetailRelease>(config, cancellationToken: token);
         if (release?.Sha256 is not { Length: 64 } hash || !hash.All(Uri.IsHexDigit) ||
             !Uri.TryCreate(release.Url, UriKind.Absolute, out var url) ||

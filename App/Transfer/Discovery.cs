@@ -20,7 +20,7 @@ internal static class Discovery
 {
     public static async Task<string> Docker(IEnumerable<string> args, string? input, CancellationToken token)
     {
-        var start = new ProcessStartInfo("docker.exe") {UseShellExecute=false, CreateNoWindow=true,
+        var start = new ProcessStartInfo(OperatingSystem.IsWindows() ? "docker.exe" : "docker") {UseShellExecute=false, CreateNoWindow=true,
             RedirectStandardOutput=true, RedirectStandardError=true, RedirectStandardInput=true,
             StandardInputEncoding=new UTF8Encoding(false), StandardOutputEncoding=Encoding.UTF8, StandardErrorEncoding=Encoding.UTF8};
         foreach (var arg in args) start.ArgumentList.Add(arg);

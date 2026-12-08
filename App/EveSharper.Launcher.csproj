@@ -1,16 +1,25 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <OutputType>WinExe</OutputType><TargetFramework>net8.0-windows</TargetFramework><UseWPF>true</UseWPF>
+    <OutputType>WinExe</OutputType><TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><StartupObject>EveSharper.Launcher.App</StartupObject>
     <NuGetAudit>false</NuGetAudit><Version>0.1.0</Version>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.23"/>
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23"/>
+    <PackageReference Include="Avalonia.Controls.DataGrid" Version="11.3.13"/>
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0"/>
     <PackageReference Include="LTRData.DiscUtils.Vhdx" Version="1.0.91" />
     <ProjectReference Include="../vendor/DiscUtils.Ext/DiscUtils.Ext.csproj" />
+    <ProjectReference Include="../LocalRelay/EveSharper.LocalRelay.csproj" ReferenceOutputAssembly="false" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;RuntimeFrameworkVersion;PublishSingleFile;IncludeNativeLibrariesForSelfExtract;PlayerSupportZip"/>
+    <Compile Include="../LocalRelay/RelayWire.cs" Link="Isolation/RelayWire.cs"/>
+    <EmbeddedResource Include="../LocalRelay/bin/$(Configuration)/net8.0/EveSharper.LocalRelay.dll;../LocalRelay/bin/$(Configuration)/net8.0/EveSharper.LocalRelay.runtimeconfig.json;../LocalRelay/bin/$(Configuration)/net8.0/EveSharper.LocalRelay.deps.json" LogicalName="Relay.%(Filename)%(Extension)" WithCulture="false"/>
     <EmbeddedResource Include="Transfer/VolumeReader.js" LogicalName="EveSharper.Transfer.VolumeReader.js"/>
-    <Resource Include="Assets/Orbit.png"/>
+    <AvaloniaResource Include="Assets/Orbit.png"/>
+    <EmbeddedResource Include="$(PlayerSupportZip)" LogicalName="player-support.zip" Condition="'$(PlayerSupportZip)' != ''"/>
     <EmbeddedResource Include="server-channel.json" LogicalName="server-channel.json"/>
+    <EmbeddedResource Include="retail-release.json" LogicalName="retail-release.json"/>
     <EmbeddedResource Include="release-key.pem" LogicalName="release-key.pem" Condition="Exists('release-key.pem')"/>
-    <Content Include="retail-release.json;Transfer/ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest"/>
+    <EmbeddedResource Include="Transfer/ThirdPartyNotices.txt" LogicalName="ThirdPartyNotices.txt"/>
   </ItemGroup>
 </Project>

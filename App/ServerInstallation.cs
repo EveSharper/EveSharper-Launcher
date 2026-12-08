@@ -13,7 +13,7 @@ internal sealed class ServerInstallation(string root)
     static readonly string[] HostFiles = ["EveSharper.Host.exe", "EveSharper.Host.dll", "EveSharper.Host.runtimeconfig.json", "EveSharper.Host.deps.json"];
     internal sealed record ActiveBuild(Version Version, Guid Folder);
     string Receipt => Path.Combine(root, "active.json");
-    string Runtime(Guid folder) => Path.Combine(root, "versions", folder.ToString("N"));
+    public string Runtime(Guid folder) => Path.Combine(root, "versions", folder.ToString("N"));
 
     public static ServerInstallation ForCurrentUser() => new(Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EveSharper", "Server"));
@@ -40,8 +40,27 @@ internal sealed class ServerInstallation(string root)
             throw new InvalidDataException("The server runtime is missing required host files.");
     }
 
+    public void RestoreAfterFailedSetup(ActiveBuild previous, ActiveBuild failed)
+    {
+        using var updateLock = new FileStream(Path.Combine(root,"update.lock"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+        if (Read() != failed) return;
+        CheckHost(Runtime(previous.Folder));
+        string pending = Path.Combine(root,Guid.NewGuid().ToString("N") + ".json");
+        try { WriteReceipt(previous,pending); File.Move(pending, Receipt, overwrite:true); }
+        finally { File.Delete(pending); }
+    }
+
+    static void WriteReceipt(ActiveBuild build, string path)
+    {
+        using var stream = new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+        JsonSerializer.Serialize(stream,build); stream.Flush(flushToDisk:true);
+    }
+
     // The pointer changes only after the new signed runtime is fully on disk.
-    public async Task Install(ServerFeed feed, Version version, CancellationToken token)
+    public Task Install(ServerFeed feed, Version version, CancellationToken token) =>
+        Install(version, (path, ct) => feed.Download(version, path, ct), token);
+
+    public async Task Install(Version version, Func<string,CancellationToken,Task> copy, CancellationToken token)
     {
         Directory.CreateDirectory(root);
         using var updateLock = new FileStream(Path.Combine(root, "update.lock"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
@@ -53,15 +72,11 @@ internal sealed class ServerInstallation(string root)
         bool activated = false;
         try
         {
-            await feed.Download(version, zip, token).ConfigureAwait(false);
+            await copy(zip, token).ConfigureAwait(false);
             Directory.CreateDirectory(runtime);
             await Task.Run(() => Extract(zip, runtime, token), token).ConfigureAwait(false);
             CheckHost(runtime);
-            using (var stream = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                JsonSerializer.Serialize(stream, new ActiveBuild(version, id));
-                stream.Flush(flushToDisk: true);
-            }
+            WriteReceipt(new ActiveBuild(version,id),pending);
             token.ThrowIfCancellationRequested();
             File.Move(pending, Receipt, overwrite: true);
             activated = true;

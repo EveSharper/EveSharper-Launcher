@@ -14,6 +14,7 @@ internal static class OfflineDisk
     static readonly string[] EngineRoots = [@"data\docker", @"docker", @"var\lib\docker", @"version-pack-data\community\docker", ""];
     internal static List<string> Locations()
     {
+        if (!OperatingSystem.IsWindows()) return [];
         var local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var locations=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void AddRoot(string root)

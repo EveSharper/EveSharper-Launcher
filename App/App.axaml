@@ -1,0 +1,9 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="EveSharper.Launcher.App" RequestedThemeVariant="Dark">
+    <Application.Styles>
+        <FluentTheme/>
+        <StyleInclude Source="avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml"/>
+        <StyleInclude Source="avares://EveSharper.Launcher/Transfer/ImporterTheme.axaml"/>
+    </Application.Styles>
+</Application>

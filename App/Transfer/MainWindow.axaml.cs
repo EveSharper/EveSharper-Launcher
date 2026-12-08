@@ -1,7 +1,12 @@
 using System.ComponentModel;
 using System.IO;
-using System.Windows;
-using System.Windows.Controls;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using EveSharper.Launcher;
 
 namespace EveSharper.Transfer;
 
@@ -14,7 +19,7 @@ internal sealed class Choice(Source source,Login login, Pilot? pilot) : INotifyP
     public bool? Checked {get; private set;}=false;
     public bool Enabled => Login.Pilots.Count>0;
     public Thickness Indent => new(Pilot==null?10:38,0,0,0);
-    public FontWeight Weight => Pilot==null?FontWeights.SemiBold:FontWeights.Normal;
+    public FontWeight Weight => Pilot==null?FontWeight.SemiBold:FontWeight.Normal;
     public string Detail => Pilot==null ? $"{Login.Pilots.Count} character{(Login.Pilots.Count==1?"":"s")}" : Pilot.Id.ToString();
     public string AccessibleName => Pilot?.Name ?? Login.Username;
     public string IdText => Pilot?.Id.ToString() ?? "";
@@ -31,8 +36,16 @@ public partial class MainWindow : Window
     internal RetailImport RetailService { get; set; } = RetailImport.Installed();
     string browseFolder=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     internal ImportPreview? Prepared { get; private set; }
+    internal Func<string,CancellationToken,Task>? ImportPilot { get; set; }
     internal IReadOnlyList<Choice> Choices => rows;
-    public MainWindow() { InitializeComponent(); Closed+=(_,_)=>active?.Cancel(); }
+    public MainWindow()
+    {
+        InitializeComponent();
+        AddHandler(DragDrop.DropEvent, Dropped);
+        Closed += (_, _) => active?.Cancel();
+        Retail.IsEnabled = PlayerWorld.SupportsLocalPlay;
+        if (!Retail.IsEnabled) ToolTip.SetTip(Retail, "Retail sign-in requires the Windows x64 EveConsole helper.");
+    }
     internal MainWindow(ProbeOptions? options):this() {this.options=options;}
     CancellationTokenSource Begin()
     {
@@ -40,7 +53,7 @@ public partial class MainWindow : Window
         active=new(); busy=true; Prepared=null; reviewing=false;
         RowsVisible(false); Footer.Text="Reading character data…"; Action.IsEnabled=false; Action.Content="Preview selected";
         SetNotes("");
-        SelectionTools.Visibility=Visibility.Collapsed;
+        SelectionTools.IsVisible = false;
         return active;
     }
     void End(CancellationTokenSource op)
@@ -50,9 +63,10 @@ public partial class MainWindow : Window
     }
     void RowsVisible(bool show)
     {
-        EmptyBox.Visibility=show?Visibility.Collapsed:Visibility.Visible;
-        RosterGrid.Visibility=show && !reviewing?Visibility.Visible:Visibility.Collapsed;
-        PreviewGrid.Visibility=show && reviewing?Visibility.Visible:Visibility.Collapsed;
+        ImportButton.IsVisible = reviewing && ImportPilot != null;
+        EmptyBox.IsVisible = !show;
+        RosterGrid.IsVisible = show && !reviewing;
+        PreviewGrid.IsVisible = show && reviewing;
     }
     void ErrorState(Exception ex)
     {
@@ -61,28 +75,31 @@ public partial class MainWindow : Window
     }
     async void BrowseClick(object sender,RoutedEventArgs args)
     {
-        var picker=new InputPicker(browseFolder){Owner=this};
-        if(picker.ShowDialog()!=true)return;
+        var picker=new InputPicker(browseFolder);
+        if(!await picker.ShowDialog<bool>(this))return;
         browseFolder=picker.CurrentFolder;
         await OpenInputs(picker.SelectedPaths);
     }
-    async void Dropped(object sender,DragEventArgs args)
+    async void Dropped(object? sender,DragEventArgs args)
     {
-        if(args.Data.GetData(DataFormats.FileDrop) is string[] paths && paths.Length>0)await OpenInputs(paths);
+        var files = args.DataTransfer.TryGetFiles();
+        if (files == null) return;
+        var paths = files.Select(file => file.TryGetLocalPath()).OfType<string>().ToArray();
+        if (paths.Length > 0) await OpenInputs(paths);
     }
     async void RetailClick(object sender, RoutedEventArgs args) => await OpenRetail();
     void CancelRetailClick(object sender, RoutedEventArgs args) => active?.Cancel();
 
     internal async Task OpenRetail()
     {
-        if (busy) return;
+        if (busy || !PlayerWorld.SupportsLocalPlay) return;
         var op = Begin();
         rows.Clear(); RosterGrid.ItemsSource = null; PreviewGrid.ItemsSource = null;
-        FolderLabel.Text = "EVE Online · Tranquility"; FolderLabel.ToolTip = null;
+        FolderLabel.Text = "EVE Online · Tranquility"; ToolTip.SetTip(FolderLabel, null);
         TitleText.Text = "Import characters"; Status.Text = "Getting the retail helper…";
         EmptyText.Text = "EVE Console will open sign-in in your browser.";
-        Retail.IsEnabled = false; Browse.IsEnabled = false; AllowDrop = false;
-        CancelRetail.Visibility = Visibility.Visible;
+        Retail.IsEnabled = false; Browse.IsEnabled = false; DragDrop.SetAllowDrop(this, false);
+        CancelRetail.IsVisible = true;
         RetailResult? result = null;
         try {
             result = await RetailService.Export(message => { if (!op.IsCancellationRequested) Status.Text = message; }, op.Token);
@@ -93,7 +110,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex) { ErrorState(ex); Status.Text = "Retail import did not finish."; }
         finally {
-            End(op); CancelRetail.Visibility = Visibility.Collapsed; Retail.IsEnabled = true; Browse.IsEnabled = true; AllowDrop = true;
+            End(op); CancelRetail.IsVisible = false; Retail.IsEnabled = true; Browse.IsEnabled = true; DragDrop.SetAllowDrop(this, true);
         }
         if (result == null) return;
         await OpenInputs([result.Snapshot]);
@@ -105,14 +122,14 @@ public partial class MainWindow : Window
     void SetNotes(string text)
     {
         NotesText.Text=text; NotesBox.IsExpanded=false;
-        NotesBox.Visibility=text.Length==0?Visibility.Collapsed:Visibility.Visible;
+        NotesBox.IsVisible = text.Length > 0;
     }
     string scanNotes="";
     internal Task OpenFolder(string folder)=>OpenInputs([folder]);
     internal async Task OpenInputs(string[] inputs)
     {
         var op=Begin(); rows.Clear(); RosterGrid.ItemsSource=null; PreviewGrid.ItemsSource=null;
-        FolderLabel.Text=inputs.Length==1?inputs[0]:$"{inputs.Length} locations"; FolderLabel.ToolTip=string.Join(Environment.NewLine,inputs);
+        FolderLabel.Text=inputs.Length==1?inputs[0]:$"{inputs.Length} locations"; ToolTip.SetTip(FolderLabel, string.Join(Environment.NewLine,inputs));
         scanNotes=""; TitleText.Text="Import characters"; Status.Text="Finding character data…"; EmptyText.Text="Looking for accounts and characters…";
         try {
             var found=await ImportCatalog.Find(inputs,op.Token,options);
@@ -148,7 +165,7 @@ public partial class MainWindow : Window
                 Status.Text=$"{rows.Count(r=>r.Pilot==null)} accounts · {rows.Count(r=>r.Pilot!=null)} characters";
                 scanNotes=string.Join(Environment.NewLine,notes);
                 SetNotes(scanNotes);
-                SelectionTools.Visibility=rows.Any(c=>c.Pilot!=null)?Visibility.Visible:Visibility.Collapsed;
+                SelectionTools.IsVisible = rows.Any(c=>c.Pilot!=null);
             }
         }
         catch(OperationCanceledException) when(op.IsCancellationRequested) {}
@@ -172,20 +189,52 @@ public partial class MainWindow : Window
     void UpdateFooter()
     {
         if(busy) return;
-        if(reviewing) {Action.Content="Back to selection"; Action.IsEnabled=true; Footer.Text="Read-only preview · Sharper database import is pending"; return;}
+        if(reviewing) {Action.Content="Back to selection"; Action.IsEnabled=true; Footer.Text=ImportPilot == null ? "Preview · Set up and stop the local server to import." : "Destination account · pilot"; return;}
         var chosen=rows.Where(c=>c.Pilot!=null && c.Checked==true).ToList();
         int accounts=chosen.Select(c=>(c.Source,c.Login.Id)).Distinct().Count();
         Footer.Text=chosen.Count==0?"No characters selected":$"{chosen.Count} selected · {accounts} account{(accounts==1?"":"s")}";
         Action.IsEnabled=chosen.Count>0;
     }
     async void ActionClick(object sender,RoutedEventArgs args) => await PreviewOrBack();
+    async void ImportClick(object sender, RoutedEventArgs args)
+    {
+        if (busy || Prepared == null || ImportPilot == null) return;
+        var pilots = Prepared.Pilots.ToArray();
+        if (!await Dialogs.Confirm(this, "Character transfer", $"Import {pilots.Length} selected character(s) into the local pilot account?")) return;
+        string? world = null;
+        if (pilots.Any(p => p.RetailEndpoints == null))
+        {
+            world = await Dialogs.Prompt(this, "Source world", "Name this source world. Use the same name when importing from this save again.");
+            if (string.IsNullOrWhiteSpace(world)) return;
+        }
+        using var op = new CancellationTokenSource();
+        active = op; busy = true; IsEnabled = false;
+        int completed = 0;
+        try
+        {
+            foreach (var pilot in pilots)
+            {
+                var snapshot = CharacterTransfer.PilotSnapshot.From(pilot, world ?? "retail");
+                string path = Path.Combine(Path.GetTempPath(), $"evesharper-transfer-{Guid.NewGuid():N}.json");
+                try
+                {
+                    await File.WriteAllBytesAsync(path, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(snapshot), op.Token);
+                    await ImportPilot(path, op.Token); completed++;
+                }
+                finally { File.Delete(path); }
+            }
+            Status.Text = $"Verified {completed} imported character(s) in your local world.";
+        }
+        catch (Exception ex) { Status.Text = $"{completed} of {pilots.Length} completed. {ex.Message}"; }
+        finally { active = null; busy = false; IsEnabled = true; }
+    }
     internal async Task PreviewOrBack()
     {
         if(busy) return;
         if(reviewing)
         {
             reviewing=false; Prepared=null; PreviewGrid.ItemsSource=null; TitleText.Text="Import characters"; Status.Text="Choose accounts or individual characters.";SetNotes(scanNotes);
-            Action.Content="Preview selected"; SelectionTools.Visibility=Visibility.Visible; RowsVisible(true); UpdateFooter();return;
+            Action.Content="Preview selected"; SelectionTools.IsVisible = true; RowsVisible(true); UpdateFooter();return;
         }
         var chosen=rows.Where(c=>c.Pilot!=null && c.Checked==true).GroupBy(c=>c.Source).ToList();
         if(chosen.Count==0)return;
@@ -206,7 +255,7 @@ public partial class MainWindow : Window
         }
         catch(OperationCanceledException) when(op.IsCancellationRequested) {}
         catch(Exception ex) {
-            if(!op.IsCancellationRequested) {Prepared=null; reviewing=false; RowsVisible(true); SelectionTools.Visibility=Visibility.Visible; Status.Text=ex.Message;}
+            if(!op.IsCancellationRequested) {Prepared=null; reviewing=false; RowsVisible(true); SelectionTools.IsVisible = true; Status.Text=ex.Message;}
         }
         finally {End(op);}
     }

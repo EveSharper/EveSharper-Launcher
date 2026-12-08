@@ -126,6 +126,14 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
         using var signature = await Get(Asset("evesharper-release.json.sig"), token);
         var bytes = await Bytes(metadata, 8192, token);
         var sig = await Bytes(signature, 256, token);
+        var m = VerifiedManifest(bytes, sig, version);
+        using var package = await Get(Asset(name), token);
+        await WriteVerified(package, m, destination, token);
+    }
+
+    Manifest VerifiedManifest(byte[] bytes, byte[] sig, Version? selected)
+    {
+        if (!TrustConfigured) throw new InvalidDataException("Missing release verification key.");
         using var key = ECDsa.Create();
         key.ImportFromPem(keyPem);
         if (key.ExportParameters(false).Curve.Oid.Value != "1.2.840.10045.3.1.7" ||
@@ -133,13 +141,41 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
             throw new InvalidDataException("The server manifest signature could not be verified.");
         var m = JsonSerializer.Deserialize<Manifest>(bytes, Json);
         if (m == null || m.Schema != 1 || m.Product != "EveSharper.Server" || m.Platform != "win-x64" ||
-            m.Version != version.ToString() || m.RepositoryId != repositoryId || m.Tag != tag || m.Filename != name ||
+            !StableTag.IsMatch("server-v" + m.Version) || !Version.TryParse(m.Version, out var version) ||
+            (selected != null && selected != version) || m.RepositoryId != repositoryId ||
+            m.Tag != $"server-v{version}" || m.Filename != Filename(version) ||
             !string.Equals(m.Repository, repository, StringComparison.OrdinalIgnoreCase) ||
             m.Bytes is <= 0 or > MaxPackage || m.Sha256?.Length != 64 || !m.Sha256.All(Uri.IsHexDigit))
             throw new InvalidDataException("The signed manifest does not describe the selected server build.");
+        return m;
+    }
+
+    public (Version Version, Func<string,CancellationToken,Task> Copy) OpenLocal(string zip)
+    {
+        var directory = Path.GetDirectoryName(Path.GetFullPath(zip))!;
+        byte[] Read(string name, int maximum)
+        {
+            using var input = File.OpenRead(Path.Combine(directory, name));
+            if (input.Length > maximum) throw new InvalidDataException("Release metadata exceeds its size limit.");
+            var bytes = new byte[(int)input.Length];
+            input.ReadExactly(bytes);
+            return bytes;
+        }
+        var m = VerifiedManifest(Read("evesharper-release.json", 8192), Read("evesharper-release.json.sig", 256), null);
+        if (!Path.GetFileName(zip).Equals(m.Filename, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Select the server ZIP named in the signed manifest.");
+        async Task Copy(string destination, CancellationToken token)
+        {
+            using var local = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(File.OpenRead(zip)) };
+            await WriteVerified(local, m, destination, token);
+        }
+        return (Version.Parse(m.Version), Copy);
+    }
+
+    static async Task WriteVerified(HttpResponseMessage package, Manifest m, string destination, CancellationToken token)
+    {
         string path = Path.GetFullPath(destination);
         string temp = Path.Combine(Path.GetDirectoryName(path)!, $".evesharper-{Guid.NewGuid():N}.partial");
-        using var package = await Get(Asset(name), token);
         var file = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
         try
         {
