@@ -1,0 +1,49 @@
+<Window x:Class="EveSharper.Launcher.Shell"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="EveSharper Launcher" Width="1000" Height="630" MinWidth="740" MinHeight="525"
+        WindowStartupLocation="CenterScreen" Background="#111820" Foreground="#EDF2F5"
+        FontFamily="Segoe UI" UseLayoutRounding="True">
+    <Window.Resources>
+        <ResourceDictionary Source="Transfer/ImporterTheme.xaml"/>
+    </Window.Resources>
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="58"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Border Background="#10161D" BorderThickness="0,0,0,1" BorderBrush="#293540" Padding="30,0">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Path Data="M 2,20 L 13,4 18,11 24,3 30,11 19,28 13,21 9,27 Z" Stretch="Uniform" Fill="#F2BD73" Width="24" Height="26"/>
+                <TextBlock Text="EveSharper" FontSize="20" FontWeight="SemiBold" Margin="12,0"/>
+            </StackPanel>
+        </Border>
+        <Grid Grid.Row="1" ClipToBounds="True">
+            <Image Source="Assets/Orbit.png" Stretch="UniformToFill"/>
+            <Rectangle>
+                <Rectangle.Fill>
+                    <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                        <GradientStop Color="#EA0D151D" Offset="0"/>
+                        <GradientStop Color="#9C0D151D" Offset=".45"/>
+                        <GradientStop Color="#150D151D" Offset="1"/>
+                    </LinearGradientBrush>
+                </Rectangle.Fill>
+            </Rectangle>
+            <StackPanel Margin="38" VerticalAlignment="Bottom" HorizontalAlignment="Left">
+                <TextBlock Text="EVE ONLINE  /  BUILD 3724492" Foreground="#F2BD73" FontSize="13" FontWeight="SemiBold"/>
+                <TextBlock Text="Local server" FontSize="48" FontWeight="SemiBold" Margin="0,5,0,0"/>
+            </StackPanel>
+        </Grid>
+        <Border Grid.Row="2" Padding="32,20" Background="#151C23" BorderBrush="#33404C" BorderThickness="0,1,0,0">
+            <StackPanel>
+                <TextBlock x:Name="Status" Text="Check for a published server package." TextWrapping="Wrap" FontSize="15" Margin="0,0,0,14" AutomationProperties.LiveSetting="Polite"/>
+                <WrapPanel>
+                    <Button x:Name="ReleaseButton" Content="Check for server build" Click="ReleaseClick" Background="#F2BD73" Foreground="#141A20" FontWeight="SemiBold"/>
+                    <Button Content="Character transfer" Click="TransferClick"/>
+                    <Button Content="Release page" Click="PageClick"/>
+                </WrapPanel>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType><TargetFramework>net8.0-windows</TargetFramework><UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><StartupObject>EveSharper.Launcher.App</StartupObject>
+    <NuGetAudit>false</NuGetAudit><Version>0.1.0</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="LTRData.DiscUtils.Vhdx" Version="1.0.91" />
+    <ProjectReference Include="../vendor/DiscUtils.Ext/DiscUtils.Ext.csproj" />
+    <EmbeddedResource Include="Transfer/VolumeReader.js" LogicalName="EveSharper.Transfer.VolumeReader.js"/>
+    <Resource Include="Assets/Orbit.png"/>
+    <EmbeddedResource Include="server-channel.json" LogicalName="server-channel.json"/>
+    <EmbeddedResource Include="release-key.pem" LogicalName="release-key.pem" Condition="Exists('release-key.pem')"/>
+    <Content Include="retail-release.json;Transfer/ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest"/>
+  </ItemGroup>
+</Project>

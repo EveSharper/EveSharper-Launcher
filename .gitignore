@@ -1,0 +1,13 @@
+bin/
+obj/
+*.user
+*.private.pem
+*.download
+.vs/
+*.pem
+!App/release-key.pem
+*.pfx
+*.key
+.env
+artifacts/
+
