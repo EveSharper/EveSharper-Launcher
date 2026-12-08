@@ -37,9 +37,10 @@
         </Grid>
         <Border Grid.Row="2" Padding="32,20" Background="#151C23" BorderBrush="#33404C" BorderThickness="0,1,0,0">
             <StackPanel>
-                <TextBlock x:Name="Status" Text="Check for a published server package." TextWrapping="Wrap" FontSize="15" Margin="0,0,0,14" AutomationProperties.LiveSetting="Polite"/>
+                <TextBlock x:Name="Status" Text="Checking for server updates…" TextWrapping="Wrap" FontSize="15" Margin="0,0,0,14" AutomationProperties.LiveSetting="Polite"/>
                 <WrapPanel>
-                    <Button x:Name="ReleaseButton" Content="Check for server build" Click="ReleaseClick" Background="#F2BD73" Foreground="#141A20" FontWeight="SemiBold"/>
+                    <Button x:Name="ReleaseButton" Content="Check again" Click="ReleaseClick" Background="#F2BD73" Foreground="#141A20" FontWeight="SemiBold"/>
+                    <Button x:Name="SaveButton" Content="Save ZIP…" Visibility="Collapsed" Click="SaveClick"/>
                     <Button Content="Character transfer" Click="TransferClick"/>
                     <Button Content="Release page" Click="PageClick"/>
                 </WrapPanel>

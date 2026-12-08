@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../App/ServerFeed.cs" Link="ServerFeed.cs" />
+    <Compile Include="../App/ServerInstallation.cs" Link="ServerInstallation.cs" />
   </ItemGroup>
 </Project>
