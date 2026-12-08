@@ -16,6 +16,8 @@ dotnet run --project App/EveSharper.Launcher.csproj
 
 The launcher reads published GitHub Releases anonymously. Its channel settings pin the community repository by name and numeric ID. Its embedded P-256 public key verifies the manifest, which names the ZIP and records its size and SHA-256 digest. The private build machine holds the signing key and publishes the compiled server independently.
 
-For a production build, set the repository ID in `App/server-channel.json` and place the team's public SubjectPublicKeyInfo PEM at `App/release-key.pem` before compiling. The launcher can report release availability while the signing channel is being set up.
+The official channel and public verification key are included in `App/server-channel.json` and `App/release-key.pem`. New server versions appear under the community repository's Releases tab. [Public releases](https://github.com/EveSharper/EveSharper-Launcher/releases)
+
+Run the download verification checks with `dotnet run --project checks/ServerFeed.Checks.csproj`.
 
 The retail client and static data export are archived separately. [Client and SDE archive](https://archive.org/details/eve-online-3724492)
