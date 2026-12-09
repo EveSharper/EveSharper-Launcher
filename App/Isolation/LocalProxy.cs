@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.ComponentModel;
 using System.IO;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -88,7 +89,37 @@ internal sealed class LocalProxy : IAsyncDisposable
         var stdout = p.StandardOutput.ReadToEndAsync(); var stderr = p.StandardError.ReadToEndAsync();
         p.WaitForExit();
         Task.WaitAll(stdout,stderr);
-        if (p.ExitCode != 0) throw new IOException("Could not set game permissions: "+stderr.Result+" "+stdout.Result);
+        if (p.ExitCode != 0) throw new IOException("Could not set game permissions: "+stderr.Result+" "+stdout.Result, new Win32Exception(p.ExitCode));
+    }
+
+    internal static void SetWritableIntegrity(string path)
+    {
+        try { RunAcl(path, "/setintegritylevel", "(OI)(CI)L"); return; }
+        catch (IOException ex) when (ex.InnerException is Win32Exception { NativeErrorCode: 5 })
+        {
+            // Secondary drives often give the creator Modify. Setting a mandatory
+            // label requires WRITE_OWNER even when the caller already owns the folder.
+            var dir = new DirectoryInfo(path);
+            using var identity = WindowsIdentity.GetCurrent();
+            var owner = identity.User;
+            var acl = dir.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+            if (owner == null || !owner.Equals(acl.GetOwner(typeof(SecurityIdentifier)))) throw;
+            var right = new FileSystemAccessRule(owner, FileSystemRights.TakeOwnership, AccessControlType.Allow);
+            var existing = acl.GetAccessRules(true, false, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>()
+                .Where(r => r.IdentityReference.Equals(owner) && r.AccessControlType == AccessControlType.Allow &&
+                    r.InheritanceFlags == InheritanceFlags.None).ToArray();
+            if (existing.Any(r => (r.FileSystemRights & FileSystemRights.TakeOwnership) != 0)) throw;
+            acl.AddAccessRule(right);
+            dir.SetAccessControl(acl);
+            try { RunAcl(path, "/setintegritylevel", "(OI)(CI)L"); }
+            finally
+            {
+                var current = dir.GetAccessControl(AccessControlSections.Access);
+                current.RemoveAccessRule(right);
+                foreach (var original in existing) current.AddAccessRule(original);
+                dir.SetAccessControl(current);
+            }
+        }
     }
 
     async Task Accept()

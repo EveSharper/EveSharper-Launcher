@@ -199,7 +199,7 @@ internal sealed class LocalPlaySession : IAsyncDisposable
         PlayerAssets.CheckClientPath(client, dir);
         Directory.CreateDirectory(dir);
         LocalProxy.GrantDirectory(dir, container.Identity, FileSystemRights.Modify, true);
-        LocalProxy.RunAcl(dir, "/setintegritylevel", "(OI)(CI)L");
+        LocalProxy.SetWritableIntegrity(dir);
     }
 
     static Process OpenGame(string client, AppContainer container, string profile, IReadOnlyList<string> arguments)
