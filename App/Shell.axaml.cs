@@ -209,7 +209,7 @@ public partial class Shell : Window
         operation = new(TaskCreationOptions.RunContinuationsAsynchronously);
         FolderSelector.IsEnabled = false;
         SettingsPanel.IsEnabled = false;
-        JoinButton.IsEnabled = false;
+        JoinButton.IsEnabled = RunningActions.IsEnabled = false;
         ReleaseButton.IsEnabled = GameButton.IsEnabled = AccountsPanel.IsEnabled = false;
         try
         {
@@ -239,7 +239,6 @@ public partial class Shell : Window
         GameButton.IsEnabled = PlayerWorld.SupportsLocalPlay;
         UpdateAccounts();
         UpdateSettings();
-        StopButton.IsVisible = world.Running;
         ReleaseButton.IsEnabled = PlayerWorld.SupportsLocalPlay && !world.Running;
         UpdateSessionControls();
         UpdateBuildLabel();
@@ -265,8 +264,10 @@ public partial class Shell : Window
         bool install = connect ? !clientReady && joined == null : !hostReady;
         Artwork.IsVisible = PlayArea.IsVisible = !settings && !accounts;
         AccountsPanel.IsVisible = accounts;
-        HostPanel.IsVisible = GameButton.IsVisible = !connect;
-        ReleaseButton.IsVisible = Navigation.SelectedIndex == 0 && hostReady && installed != null && available > installed;
+        HostPanel.IsVisible = !connect;
+        RunningActions.IsVisible = !connect && world.Running;
+        GameButton.IsVisible = !connect && !world.Running;
+        ReleaseButton.IsVisible = Navigation.SelectedIndex == 0 && !world.Running && hostReady && installed != null && available > installed;
         GameButton.CornerRadius = ReleaseButton.IsVisible ? new CornerRadius(4,0,4,4) : new CornerRadius(4);
         JoinPanel.IsVisible = JoinButton.IsVisible = connect;
         SettingsPanel.IsVisible = settings;
@@ -288,10 +289,13 @@ public partial class Shell : Window
             try { clientReady = connectionFolder is { Length: > 0 } path && Directory.Exists(path) &&
                 new PlayerWorld(path, installation, progress).ClientInstalled; }
             catch (Exception ex) { JoinStatus.Text = ex.Message; }
-            JoinButton.Content = joined != null ? "Disconnect" : clientReady ? "Play" : "Install";
+            JoinButton.Content = joined != null ? "Launch another client" : clientReady ? "Play" : "Install";
+            JoinButton.Classes.Set("sessionAction", joined != null);
         }
         HostPanel.IsEnabled = SettingsPanel.IsEnabled = AccountsPanel.IsEnabled = !busy && joined == null;
         GameButton.IsEnabled = !busy && PlayerWorld.SupportsLocalPlay && joined == null;
+        RunningActions.IsEnabled = GameButton.IsEnabled;
+        AnotherClient.Content = world.ClientCompletion is { IsCompleted: false } ? "Launch another client" : "Launch client";
         UpdateFooter();
     }
 
@@ -331,7 +335,15 @@ public partial class Shell : Window
         await Run(async () =>
         {
             if (!PlayerWorld.SupportsLocalPlay) return;
-            if (joined != null) { await joined.Close(); return; }
+            if (joined is { } existing)
+            {
+                if (await existing.LaunchAnother(lifetime.Token))
+                {
+                    _ = FollowClientWindow(existing.Completion, hosted: false);
+                    return;
+                }
+                await existing.Completion;
+            }
             if (!clientReady) { await InstallClientAt(SelectedDestination(JoinDestination)); return; }
             if (!int.TryParse(ServerPort.Text, out int port) || port is < 1 or > 65535)
                 throw new IOException("Enter a server port from 1 to 65535.");
@@ -369,7 +381,7 @@ public partial class Shell : Window
     {
         try { await game.Completion; JoinStatus.Text = "Disconnected from the server."; }
         catch (Exception ex) { JoinStatus.Text = ex.Message; }
-        finally { if (joined == game) joined = null; UpdateSessionControls(); }
+        finally { if (joined == game) { joined = null; UpdateSessionControls(); } }
     }
 
     async void ReleaseClick(object sender, RoutedEventArgs args)
@@ -424,13 +436,19 @@ public partial class Shell : Window
             string? mode = PlayerWorld.SavedDatabaseMode(destination) ?? (DockerDatabase.IsChecked == true ? "docker" : null);
             string? portraits = InstallPortraits.IsChecked == true && !Directory.Exists(Path.Combine(destination, "portraits"))
                 ? Path.Combine(destination, "portraits.zip") : null;
-            if (portraits != null && !File.Exists(portraits)) throw new IOException("Place portraits.zip in the installation folder or turn off agent portraits in Hosted settings.");
             await InstallWorldAt(destination, TrustLegacy.IsChecked == true, portraits, mode);
         });
     }
 
     async Task StartHostedGame()
     {
+        if (world.Running)
+        {
+            await world.Start(true, lifetime.Token);
+            Status.Text = world.SharedAddress is { } shared ? $"Friends can join {shared}." : "";
+            if (world.ClientCompletion is { } group) _ = FollowClientWindow(group, hosted: true);
+            return;
+        }
         Status.Text = "Starting your local world…";
         System.Net.IPAddress? share = null;
         if (ShareWorld.IsChecked == true && !System.Net.IPAddress.TryParse(ShareInterface.SelectedItem as string, out share))
@@ -438,7 +456,7 @@ public partial class Shell : Window
         var sharing = Path.Combine(worldPath, "share-address.txt");
         SaveProfile(sharing, System.Text.Encoding.UTF8.GetBytes(share?.ToString() ?? ""));
         await world.Start(true, lifetime.Token, shareAddress: share);
-        Status.Text = world.SharedAddress is { } address ? $"World running. Friends can join {address}." : "Local world is running. EVE is open.";
+        Status.Text = world.SharedAddress is { } address ? $"Friends can join {address}." : "";
         if (world.ClientCompletion is { } session) _ = FollowClientWindow(session, hosted: true);
     }
 
@@ -463,7 +481,8 @@ public partial class Shell : Window
                     if (WindowState == WindowState.Minimized) WindowState = restoreState;
                     Activate();
                     if (hosted && completion.IsCompletedSuccessfully)
-                        Status.Text = world.Running ? "EVE closed. Your world is still running." : "Local session ended.";
+                        Status.Text = world.SharedAddress is { } address ? $"Friends can join {address}." : "";
+                    UpdateButtons();
                 }
             }
         }
@@ -519,8 +538,15 @@ public partial class Shell : Window
         Status.Text = "Your world is ready to play.";
     }
 
-    async void StopClick(object sender, RoutedEventArgs args) =>
-        await Run(async () => { await world.Stop(); Status.Text = "Local server stopped."; });
+    async void StopClick(object sender, RoutedEventArgs args)
+    {
+        await Run(async () =>
+        {
+            if (!await Dialogs.Confirm(this, "Stop your world?", "Everyone will be disconnected. EVE windows opened for this world on this PC will close.")) return;
+            await world.Stop();
+            Status.Text = "Local server stopped.";
+        });
+    }
 
     void UpdateDatabaseChoice()
     {
@@ -539,6 +565,7 @@ public partial class Shell : Window
     void UpdateSettings()
     {
         UpdateDatabaseChoice();
+        UpdateCatalog();
         updatingSettings = true;
         if (hostReady) InstallPortraits.IsChecked = Directory.Exists(Path.Combine(worldPath, "portraits"));
         updatingSettings = false;
@@ -547,10 +574,70 @@ public partial class Shell : Window
         InstallPortraits.IsEnabled = idle && (!hostReady || !Directory.Exists(Path.Combine(worldPath, "portraits")));
         UpdateRemovalAction(idle);
         PortraitHint.Text = hostReady && InstallPortraits.IsChecked == true ? "Installed. Sharper serves these NPC portraits when you play." :
+            assets.Portraits != null ? "Download the optional agent pictures for this world." :
             hostReady ? "Place portraits.zip in your world folder, then enable this option to install the NPC pictures." :
             "Place portraits.zip in the folder beside Install, then enable this option before installing your world.";
         try { TrustLegacy.IsVisible = installation.Read() != null && world.LocalSettings == null; }
         catch (Exception ex) { TrustLegacy.IsVisible = false; SettingsStatus.Text = ex.Message; }
+    }
+
+    WorldAssetCatalog assets = WorldAssetCatalog.Empty;
+    (PlayerWorld World, Version? Version, bool Ready)? catalogFor;
+    sealed record MarketOption(string? Id, string Name) { public override string ToString() => Name; }
+
+    void UpdateCatalog()
+    {
+        var target = (world, installed, hostReady);
+        if (catalogFor != target)
+        {
+            catalogFor = target;
+            assets = WorldAssetCatalog.Empty;
+            ShowMarketChoices();
+            if (hostReady) _ = LoadCatalog(target);
+        }
+        MarketChoice.IsEnabled = hostReady && !world.Running && !busy && assets.MarketPresets.Length > 0;
+        UpdateMarketAction();
+    }
+
+    async Task LoadCatalog((PlayerWorld World, Version? Version, bool Ready) target)
+    {
+        try
+        {
+            var result = await target.World.AssetCatalog(lifetime.Token);
+            if (target != catalogFor || lifetime.IsCancellationRequested) return;
+            assets = result;
+            ShowMarketChoices();
+            UpdateSettings();
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception ex) { if (target == catalogFor) MarketHint.Text = ex.Message; }
+    }
+
+    void ShowMarketChoices()
+    {
+        var choices = new List<MarketOption> { new(null, "No starter orders") };
+        choices.AddRange(assets.MarketPresets.Select(p => new MarketOption(p.Id, p.Name)));
+        MarketChoice.ItemsSource = choices;
+        MarketChoice.SelectedIndex = 0;
+        MarketHint.Text = choices.Count == 1 ? "No market presets are available for this release." : "Apply a preset while the world is stopped.";
+    }
+
+    void MarketChoiceChanged(object? sender, SelectionChangedEventArgs e) => UpdateMarketAction();
+    void UpdateMarketAction()
+    {
+        if (ApplyMarket == null) return;
+        ApplyMarket.IsVisible = MarketChoice.SelectedItem is MarketOption { Id: not null };
+        ApplyMarket.IsEnabled = MarketChoice.IsEnabled;
+    }
+
+    async void ApplyMarketClick(object? sender, RoutedEventArgs e)
+    {
+        if (!hostReady || world.Running || MarketChoice.SelectedItem is not MarketOption { Id: { } id } option) return;
+        await Run(async () =>
+        {
+            if (await Dialogs.Confirm(this, "Apply market preset?", $"Add the starter orders from {option.Name} to this world?"))
+                SettingsStatus.Text = await world.ApplyMarketPreset(id, lifetime.Token);
+        });
     }
 
     void SettingsTabChanged(object? sender, SelectionChangedEventArgs e)

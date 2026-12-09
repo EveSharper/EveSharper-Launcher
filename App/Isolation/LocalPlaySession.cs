@@ -14,18 +14,55 @@ internal sealed class LocalPlaySession : IAsyncDisposable
     readonly AppContainer container;
     readonly LocalProxy proxy;
     readonly Process relay;
-    readonly Process game;
-    readonly Task lifetime;
-    internal Task Completion => lifetime;
-    internal bool Playing => !lifetime.IsCompleted && !game.HasExited && !relay.HasExited;
+    readonly string client;
+    readonly SemaphoreSlim gate = new(1, 1);
+    readonly Dictionary<int, Process> games = new();
+    readonly TaskCompletionSource empty = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly TaskCompletionSource shutdown = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    bool stopping;
+    internal Task Completion { get; }
 
-    LocalPlaySession(AppContainer container, LocalProxy proxy, Process relay, Process game, Process? server)
+    LocalPlaySession(AppContainer container, LocalProxy proxy, Process relay, string client, Process game, Process? server)
     {
         this.container = container;
         this.proxy = proxy;
         this.relay = relay;
-        this.game = game;
-        lifetime = Monitor(server);
+        this.client = client;
+        games.Add(1, game);
+        _ = ObserveExit(1, game);
+        Completion = Monitor(server);
+    }
+
+    async Task ObserveExit(int slot, Process game)
+    {
+        await game.WaitForExitAsync().ConfigureAwait(false);
+        await gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            games.Remove(slot);
+            game.Dispose();
+            if (games.Count == 0) empty.TrySetResult();
+        }
+        finally { gate.Release(); }
+    }
+
+    internal async Task<bool> LaunchAnother(IReadOnlyList<string> arguments, CancellationToken token)
+    {
+        await gate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (stopping || empty.Task.IsCompleted || relay.HasExited) return false;
+            int slot = 1;
+            while (games.ContainsKey(slot)) slot++;
+            string profile = slot == 1 ? "EveSharper" : $"EveSharper-{slot}";
+            await Task.Run(() => PrepareWritableFolder(client, "settings_" + profile, container), token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            var game = OpenGame(client, container, profile, arguments);
+            games.Add(slot, game);
+            _ = ObserveExit(slot, game);
+            return true;
+        }
+        finally { gate.Release(); }
     }
 
     async Task Monitor(Process? server)
@@ -33,13 +70,18 @@ internal sealed class LocalPlaySession : IAsyncDisposable
         using var cancel = new CancellationTokenSource();
         try
         {
-            await Task.WhenAny(game.WaitForExitAsync(cancel.Token), relay.WaitForExitAsync(cancel.Token),
+            await Task.WhenAny(empty.Task, shutdown.Task, relay.WaitForExitAsync(cancel.Token),
                 server?.WaitForExitAsync(cancel.Token) ?? Task.Delay(Timeout.Infinite, cancel.Token)).ConfigureAwait(false);
         }
         finally
         {
             cancel.Cancel();
-            container.Dispose();
+            await gate.WaitAsync().ConfigureAwait(false);
+            try { stopping = true; container.Dispose(); }
+            finally { gate.Release(); }
+            await empty.Task.ConfigureAwait(false);
+            await relay.WaitForExitAsync().ConfigureAwait(false);
+            relay.Dispose();
             await proxy.DisposeAsync().ConfigureAwait(false);
         }
     }
@@ -114,11 +156,7 @@ internal sealed class LocalPlaySession : IAsyncDisposable
                 }
                 foreach (string name in new[] { "cache", "settings_EveSharper" })
                 {
-                    string dir = Path.Combine(tq, name);
-                    PlayerAssets.CheckClientPath(client, dir);
-                    Directory.CreateDirectory(dir);
-                    LocalProxy.GrantDirectory(dir, container.Identity, FileSystemRights.Modify, true);
-                    LocalProxy.RunAcl(dir, "/setintegritylevel", "(OI)(CI)L");
+                    PrepareWritableFolder(client, name, container);
                 }
             }, token);
             token.ThrowIfCancellationRequested();
@@ -142,16 +180,8 @@ internal sealed class LocalPlaySession : IAsyncDisposable
             token.ThrowIfCancellationRequested();
             if (server?.HasExited == true || relay.HasExited) throw new IOException("The local connection closed before EVE started.");
             progress.Report("Windows isolation verified. Opening EVE…");
-            var env = new Dictionary<string,string> {
-                ["EO_REMOTEFILECACHEFOLDER"] = Path.Combine(client, "ResFiles"),
-                ["EVE_PUBLIC_GATEWAY_ADDRESS"] = "127.0.0.1:26003", ["EVE_CLIENT_SENTRY_DSN"] = LocalClientSettings.CrashSink,
-                ["NO_PROXY"] = "127.0.0.1,localhost,::1", ["NO_GRPC_PROXY"] = "127.0.0.1,localhost,::1"
-            };
-            foreach (string key in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY" }) env[key] = "http://127.0.0.1:26002/";
-            string bin = Path.Combine(tq, "bin64");
-            game = container.Start(Path.Combine(bin, "exefile.exe"),
-                ["/settingsprofile=EveSharper", "/triPlatform=dx11", "/noconsole", "/LUA:OFF", .. extraArguments], bin, env);
-            return new LocalPlaySession(container, proxy, relay, game, server);
+            game = OpenGame(client, container, "EveSharper", extraArguments);
+            return new LocalPlaySession(container, proxy, relay, client, game, server);
         }
         catch
         {
@@ -163,15 +193,43 @@ internal sealed class LocalPlaySession : IAsyncDisposable
         }
     }
 
+    static void PrepareWritableFolder(string client, string name, AppContainer container)
+    {
+        string dir = Path.Combine(client, "tq", name);
+        PlayerAssets.CheckClientPath(client, dir);
+        Directory.CreateDirectory(dir);
+        LocalProxy.GrantDirectory(dir, container.Identity, FileSystemRights.Modify, true);
+        LocalProxy.RunAcl(dir, "/setintegritylevel", "(OI)(CI)L");
+    }
+
+    static Process OpenGame(string client, AppContainer container, string profile, IReadOnlyList<string> arguments)
+    {
+        var env = new Dictionary<string,string> {
+            ["EO_REMOTEFILECACHEFOLDER"] = Path.Combine(client, "ResFiles"),
+            ["EVE_PUBLIC_GATEWAY_ADDRESS"] = "127.0.0.1:26003", ["EVE_CLIENT_SENTRY_DSN"] = LocalClientSettings.CrashSink,
+            ["NO_PROXY"] = "127.0.0.1,localhost,::1", ["NO_GRPC_PROXY"] = "127.0.0.1,localhost,::1"
+        };
+        foreach (string key in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY" }) env[key] = "http://127.0.0.1:26002/";
+        string bin = Path.Combine(client, "tq", "bin64");
+        return container.Start(Path.Combine(bin, "exefile.exe"),
+            ["/settingsprofile=" + profile, "/triPlatform=dx11", "/noconsole", "/LUA:OFF", .. arguments], bin, env);
+    }
+
     public async ValueTask DisposeAsync()
     {
-        if (!lifetime.IsCompleted && !game.HasExited)
+        await gate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            game.CloseMainWindow();
-            if (await Task.WhenAny(lifetime, Task.Delay(1500)) != lifetime && !game.HasExited) game.Kill();
+            if (!stopping)
+            {
+                stopping = true;
+                foreach (var game in games.Values)
+                    try { game.CloseMainWindow(); } catch (InvalidOperationException) { }
+            }
         }
-        await lifetime;
-        game.Dispose();
-        relay.Dispose();
+        finally { gate.Release(); }
+        if (await Task.WhenAny(empty.Task, Task.Delay(1500)).ConfigureAwait(false) != empty.Task)
+            shutdown.TrySetResult();
+        await Completion.ConfigureAwait(false);
     }
 }

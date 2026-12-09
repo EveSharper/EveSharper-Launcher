@@ -7,29 +7,30 @@ namespace EveSharper.Launcher;
 [SupportedOSPlatform("windows")]
 internal sealed class JoinedClient
 {
-    readonly CancellationTokenSource disconnect = new();
+    readonly TaskCompletionSource disconnect = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly LocalPlaySession session;
     public Task Completion { get; }
 
     internal JoinedClient(LocalPlaySession session, FileStream clientLock)
     {
-        Completion = Observe(session, clientLock);
+        this.session = session;
+        Completion = Observe(clientLock);
     }
 
-    async Task Observe(LocalPlaySession session, FileStream clientLock)
+    public Task<bool> LaunchAnother(CancellationToken token) => session.LaunchAnother([], token);
+
+    async Task Observe(FileStream clientLock)
     {
         using (clientLock)
-        using (disconnect)
         {
-            var requested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var registration = disconnect.Token.Register(() => requested.TrySetResult());
-            try { await Task.WhenAny(session.Completion, requested.Task); }
+            try { await Task.WhenAny(session.Completion, disconnect.Task); }
             finally { await session.DisposeAsync(); }
         }
     }
 
     public Task Close()
     {
-        if (!Completion.IsCompleted) disconnect.Cancel();
+        disconnect.TrySetResult();
         return Completion;
     }
 }

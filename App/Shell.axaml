@@ -64,6 +64,10 @@
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="HorizontalContentAlignment" Value="Center"/><Setter Property="VerticalContentAlignment" Value="Center"/>
         </Style>
+        <Style Selector="Button.primary.sessionAction">
+            <Setter Property="Width" Value="NaN"/><Setter Property="MinWidth" Value="172"/>
+            <Setter Property="FontSize" Value="18"/><Setter Property="Padding" Value="18,0"/>
+        </Style>
         <Style Selector="Button.gold">
             <Setter Property="Background" Value="#F2BD73"/><Setter Property="Foreground" Value="#141A20"/>
             <Setter Property="BorderThickness" Value="0"/>
@@ -177,9 +181,6 @@
         <Grid x:Name="PlayArea" Grid.Row="1" Margin="28,0,28,26" RowDefinitions="Auto,Auto" RowSpacing="6" ColumnDefinitions="*,Auto" ColumnSpacing="16">
             <StackPanel x:Name="HostPanel" Grid.ColumnSpan="2">
                 <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="15" AutomationProperties.LiveSetting="Polite"/>
-                <WrapPanel>
-                    <Button x:Name="StopButton" Content="Stop server" IsVisible="False" Click="StopClick"/>
-                </WrapPanel>
             </StackPanel>
             <StackPanel x:Name="JoinPanel" IsVisible="False" Grid.ColumnSpan="2">
                 <TextBlock x:Name="JoinStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
@@ -207,6 +208,12 @@
             <Button x:Name="GameButton" Content="Install" Click="GameClick" Classes="gold primary"/>
             </StackPanel>
             <Button x:Name="JoinButton" Grid.Row="1" Grid.Column="1" IsVisible="False" Content="Install" Click="JoinClick" Classes="gold primary"/>
+            <Grid x:Name="RunningActions" Grid.Row="1" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10" IsVisible="False">
+                <TextBlock Text="World running" VerticalAlignment="Center" FontSize="15" Foreground="#D1DCE5"/>
+                <Button x:Name="StopButton" Grid.Column="1" Content="Stop server" Click="StopClick" Height="50" Margin="0" Padding="16,0"
+                        FontSize="15" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"/>
+                <Button x:Name="AnotherClient" Grid.Column="2" Content="Launch another client" Click="GameClick" Classes="gold primary sessionAction"/>
+            </Grid>
         </Grid>
         <Border x:Name="SettingsPanel" Grid.RowSpan="2" IsVisible="False" Padding="28,22" Background="#111820">
             <Grid RowDefinitions="Auto,*,Auto">
@@ -229,6 +236,15 @@
                                         <WrapPanel><RadioButton x:Name="PortableDatabase" GroupName="database" IsChecked="True" Content="Portable PostgreSQL" Margin="0,0,18,0"/>
                                             <RadioButton x:Name="DockerDatabase" GroupName="database" Content="Docker"/></WrapPanel>
                                         <TextBlock Classes="hint" x:Name="DatabaseHint"/>
+                                    </StackPanel></Border>
+                                    <Border Classes="settingGroup"><StackPanel Spacing="3">
+                                        <TextBlock Classes="settingTitle" Text="Starting market"/>
+                                        <WrapPanel>
+                                            <ComboBox x:Name="MarketChoice" MinWidth="190" AutomationProperties.Name="Market preset"
+                                                      SelectionChanged="MarketChoiceChanged" Margin="0,3,10,3"/>
+                                            <Button x:Name="ApplyMarket" Content="Apply preset" Click="ApplyMarketClick" IsVisible="False"/>
+                                        </WrapPanel>
+                                        <TextBlock x:Name="MarketHint" Classes="hint" Text="No market presets are available for this release."/>
                                     </StackPanel></Border>
                                     <Border Classes="settingGroup"><StackPanel Spacing="3">
                                         <TextBlock Classes="settingTitle" Text="Agent portraits"/>

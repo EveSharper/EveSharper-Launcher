@@ -255,7 +255,7 @@ internal sealed class PlayerWorld
         if (portraits != null && !Directory.Exists(Path.Combine(root,"portraits")))
         {
             progress.Report("Installing optional agent portraits…");
-            await Task.Run(() => PlayerAssets.ExtractPortraits(portraits, Path.Combine(root,"portraits"), token), token);
+            await InstallPortraitPack(token, portraits);
         }
         string downloads = Path.Combine(root, "downloads");
         await EnsureClient(token);
@@ -319,8 +319,23 @@ internal sealed class PlayerWorld
     internal async Task AddPortraits(CancellationToken token)
     {
         using var operation = Lock();
-        string pack = Path.Combine(root, "portraits.zip");
-        if (!File.Exists(pack)) throw new IOException("Place portraits.zip in this world’s installation folder first.");
+        await InstallPortraitPack(token);
+    }
+
+    internal Task<WorldAssetCatalog> AssetCatalog(CancellationToken token) =>
+        WorldAssetCatalog.Load(servers.Read() is { } build ? servers.Runtime(build.Folder) : null, root, progress, token);
+
+    async Task InstallPortraitPack(CancellationToken token, string? existing = null)
+    {
+        var catalog = await AssetCatalog(token);
+        string pack = catalog.Portraits is { } published
+            ? await WorldAssetCatalog.Obtain(published, root, progress, token)
+            : existing ?? Path.Combine(root, "portraits.zip");
+        if (existing == null || catalog.Portraits != null || string.Equals(Path.GetDirectoryName(Path.GetFullPath(pack)), root, StringComparison.OrdinalIgnoreCase))
+            PlayerAssets.CheckClientPath(root, pack);
+        if (!File.Exists(pack)) throw new IOException("This server release has no portrait download. Place portraits.zip in the installation folder.");
+        using var pinned = File.Open(pack, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (catalog.Portraits is { } verified) await WorldAssetCatalog.Verify(pinned, verified, token);
         await Task.Run(() => PlayerAssets.ExtractPortraits(pack, Path.Combine(root, "portraits"), token), token);
     }
 
@@ -639,7 +654,7 @@ internal sealed class PlayerWorld
         }
         if (openClient)
         {
-            if (localSession?.Playing == true) return;
+            if (localSession != null && await localSession.LaunchAnother(clientArguments ?? [], token)) return;
             try
             {
                 var previous = localSession;
@@ -681,8 +696,16 @@ internal sealed class PlayerWorld
         }
     }
 
-    public Task<string> SeedMarket(CancellationToken token) => OfflineTool((build) =>
-        ["seed-market", Store, Cache(build.Version)], token);
+    public async Task<string> ApplyMarketPreset(string id, CancellationToken token)
+    {
+        var catalog = await AssetCatalog(token);
+        var preset = catalog.MarketPresets.SingleOrDefault(x => x.Id == id)
+            ?? throw new InvalidOperationException("This preset is no longer available for this world.");
+        var path = await WorldAssetCatalog.Obtain(preset.File, root, progress, token);
+        using var pinned = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        await WorldAssetCatalog.Verify(pinned, preset.File, token);
+        return await OfflineTool(build => ["apply-market-preset", Store, Cache(build.Version), preset.Id, path], token);
+    }
 
     public Task Import(string account, string snapshot, CancellationToken token) => OfflineTool(build =>
         ["import-transfer", Store, account, Cache(build.Version), Path.GetFullPath(snapshot)], token);

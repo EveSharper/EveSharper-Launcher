@@ -35,6 +35,7 @@ var directory = Directory.CreateTempSubdirectory("evesharper-feed-");
 try
 {
     LocalClientSettingsChecks.Run(directory.FullName);
+    await WorldAssetCatalogChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) SetupRemovalChecks.Run(directory.FullName);
     const string launcherTag = "launcher-v9.9.9";
     var launcherBytes = "unpublished-test-fixture"u8.ToArray();

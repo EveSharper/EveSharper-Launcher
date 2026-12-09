@@ -11,5 +11,6 @@
     <Compile Include="../App/LocalClientSettings.cs" Link="LocalClientSettings.cs" />
     <Compile Include="../App/SetupRemoval.cs" Link="SetupRemoval.cs" />
     <Compile Include="../App/PlayerAssets.cs" Link="PlayerAssets.cs" />
+    <Compile Include="../App/WorldAssetCatalog.cs" Link="WorldAssetCatalog.cs" />
   </ItemGroup>
 </Project>
