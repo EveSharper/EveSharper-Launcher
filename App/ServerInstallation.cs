@@ -13,12 +13,85 @@ internal sealed class ServerInstallation(string root)
     static readonly string[] HostFiles = ["EveSharper.Host.exe", "EveSharper.Host.dll", "EveSharper.Host.runtimeconfig.json", "EveSharper.Host.deps.json"];
     internal sealed record ActiveBuild(Version Version, Guid Folder);
     string Receipt => Path.Combine(root, "active.json");
-    public string Runtime(Guid folder) => Path.Combine(root, "versions", folder.ToString("N"));
+    static readonly Guid LooseRoot = new("00000000-0000-0000-0000-000000000001");
+    static readonly Guid LooseParent = new("00000000-0000-0000-0000-000000000002");
+    public string Runtime(Guid folder) => folder == LooseRoot ? root : folder == LooseParent
+        ? Path.GetDirectoryName(root)! : Path.Combine(root, "versions", folder.ToString("N"));
+
+    static bool Complete(string path) => HostFiles.Concat(["EveSharper.Tools.dll", "appsettings.json"]).All(n => File.Exists(Path.Combine(path,n)));
+    internal static string? LooseServer(string folder) =>
+        new[] { Path.Combine(folder,"server"), folder }.FirstOrDefault(Complete);
+
+    internal async Task<bool> AdoptFromInstalled(string folder, ServerInstallation known, CancellationToken token)
+    {
+        if (Read() != null || LooseServer(folder) is not { } loose || known.Read() is not { } build) return false;
+        string original = known.Runtime(build.Folder);
+        foreach (string file in Directory.EnumerateFiles(original, "*", SearchOption.AllDirectories))
+        {
+            string target = Path.Combine(loose, Path.GetRelativePath(original,file));
+            PlayerAssets.CheckClientPath(loose, target);
+            if (!File.Exists(target) || new FileInfo(file).Length != new FileInfo(target).Length) return false;
+            using var a = File.OpenRead(file); using var b = File.OpenRead(target);
+            if (!await EqualBytes(a,b,token)) return false;
+        }
+        MarkAdopted(loose, build.Version);
+        return true;
+    }
+
+    static async Task<bool> EqualBytes(Stream a, Stream b, CancellationToken token)
+    {
+        var left = new byte[81920]; var right = new byte[left.Length];
+        int n;
+        while ((n = await a.ReadAsync(left, token)) > 0)
+        {
+            await b.ReadExactlyAsync(right.AsMemory(0,n), token);
+            if (!left.AsSpan(0,n).SequenceEqual(right.AsSpan(0,n))) return false;
+        }
+        return b.ReadByte() == -1;
+    }
+
+    void MarkAdopted(string loose, Version version)
+    {
+        Directory.CreateDirectory(root);
+        using var updateLock = new FileStream(Path.Combine(root,"update.lock"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+        if (Read() != null) return;
+        string pending = Path.Combine(root,Guid.NewGuid().ToString("N")+".json");
+        try { WriteReceipt(new ActiveBuild(version,Path.GetFullPath(loose) == Path.GetFullPath(root) ? LooseRoot : LooseParent),pending); File.Move(pending, Receipt); }
+        finally { File.Delete(pending); }
+    }
+
+    internal async Task AdoptVerifiedZip(string loose, Version version, Func<string,CancellationToken,Task> copy, CancellationToken token)
+    {
+        string zip = Path.Combine(Path.GetTempPath(), $"evesharper-check-{Guid.NewGuid():N}.zip");
+        try
+        {
+            await copy(zip, token);
+            using var archive = ZipFile.OpenRead(zip);
+            foreach (var entry in archive.Entries)
+            {
+                var parts = entry.FullName.Split('/');
+                if (parts.Any(p => !FilePart.IsMatch(p) || p.EndsWith('.') || DeviceName.IsMatch(p))) throw new IOException("Invalid server archive path.");
+                string file = Path.Combine(loose, Path.Combine(parts));
+                PlayerAssets.CheckClientPath(loose,file);
+                if (!File.Exists(file) || entry.Length != new FileInfo(file).Length) throw new IOException("Existing server files differ from the selected release: " + entry.FullName);
+                using var a = entry.Open(); using var b = File.OpenRead(file);
+                if (!await EqualBytes(a,b,token)) throw new IOException("Existing server files differ from the selected release: " + entry.FullName);
+            }
+            MarkAdopted(loose, version);
+        }
+        finally { File.Delete(zip); }
+    }
 
     public static ServerInstallation ForCurrentUser() => new(Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EveSharper", "Server"));
 
     public ActiveBuild? Read()
+    {
+        var active = Recorded();
+        return active != null && Complete(Runtime(active.Folder)) ? active : null;
+    }
+
+    ActiveBuild? Recorded()
     {
         FileStream stream;
         try { stream = new FileStream(Receipt, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
@@ -29,14 +102,13 @@ internal sealed class ServerInstallation(string root)
             var active = JsonSerializer.Deserialize<ActiveBuild>(stream);
             if (active?.Version == null || active.Version.Build < 0 || active.Version.Revision >= 0 || active.Folder == Guid.Empty)
                 throw new InvalidDataException("The installed server version record could not be read.");
-            CheckHost(Runtime(active.Folder));
             return active;
         }
     }
 
     static void CheckHost(string path)
     {
-        if (HostFiles.Any(name => !File.Exists(Path.Combine(path, name))))
+        if (!Complete(path))
             throw new InvalidDataException("The server runtime is missing required host files.");
     }
 
@@ -65,6 +137,7 @@ internal sealed class ServerInstallation(string root)
         Directory.CreateDirectory(root);
         using var updateLock = new FileStream(Path.Combine(root, "update.lock"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
         if (Read()?.Version >= version) return;
+        if (Recorded()?.Version > version) throw new IOException("Repair requires the installed server version or a newer signed release.");
         var id = Guid.NewGuid();
         string runtime = Runtime(id);
         string zip = Path.Combine(root, $"{id:N}.zip");

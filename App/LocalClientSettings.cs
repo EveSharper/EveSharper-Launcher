@@ -10,9 +10,11 @@ internal sealed record LocalClientSettings(string CryptoPack)
     internal const string LocalServer = "127.0.0.1";
     internal const string CrashSink = "http://local@127.0.0.1:26002/1";
 
-    public static LocalClientSettings? FromPackage(string runtime)
+    public static LocalClientSettings? FromPackage(string runtime) => FromFile(Path.Combine(runtime, "appsettings.json"));
+
+    internal static LocalClientSettings? FromFile(string path)
     {
-        using var settings = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(runtime, "appsettings.json")));
+        using var settings = JsonDocument.Parse(File.ReadAllBytes(path));
         var root = settings.RootElement;
         if (!root.TryGetProperty("EveSharper", out var server) ||
             !server.TryGetProperty("LocalPlaintext", out var mode) || !mode.GetBoolean()) return null;

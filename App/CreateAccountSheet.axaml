@@ -1,0 +1,12 @@
+<launcher:Sheet x:Class="EveSharper.Launcher.CreateAccountSheet" xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:launcher="using:EveSharper.Launcher">
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Spacing="6">
+            <TextBlock Text="Use this login when you play in this world." Foreground="#B8C6D0" TextWrapping="Wrap" Margin="0,0,0,8"/>
+            <TextBlock Text="Username"/><TextBox x:Name="Username" AutomationProperties.Name="Username"/>
+            <TextBlock Text="Password" Margin="0,5,0,0"/><TextBox x:Name="Password" PasswordChar="●" AutomationProperties.Name="Password"/>
+            <TextBlock Text="Confirm password" Margin="0,5,0,0"/><TextBox x:Name="RepeatPassword" PasswordChar="●" AutomationProperties.Name="Confirm password"/>
+            <TextBlock x:Name="Feedback" IsVisible="False" Foreground="#F2C483" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <Button x:Name="Submit" Content="Create account" Click="SubmitClick" Margin="0,12,0,0" HorizontalAlignment="Right" Padding="16,8" Classes="gold" FontWeight="SemiBold"/>
+        </StackPanel>
+    </ScrollViewer>
+</launcher:Sheet>

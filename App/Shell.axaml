@@ -1,22 +1,153 @@
 <Window x:Class="EveSharper.Launcher.Shell"
         xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="EveSharper Launcher" Width="1000" Height="630" MinWidth="740" MinHeight="525"
+        xmlns:local="using:EveSharper.Launcher"
+        Title="EveSharper Launcher" Icon="/Assets/EveSharper.ico" Width="1000" Height="630" MinWidth="740" MinHeight="525"
         WindowStartupLocation="CenterScreen" Background="#111820" Foreground="#EDF2F5"
         UseLayoutRounding="True">
+    <Window.Styles>
+        <Style Selector="ListBoxItem.section">
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="Height" Value="44"/>
+            <Setter Property="Foreground" Value="#CDD6DE"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Background="{TemplateBinding Background}" CornerRadius="3">
+                        <Grid ColumnDefinitions="3,*">
+                            <Border x:Name="SelectionBar" Width="2" Height="22" CornerRadius="1" Background="Transparent"/>
+                            <ContentPresenter Grid.Column="1" Margin="12,0,4,0" VerticalAlignment="Center"
+                                              Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"/>
+                        </Grid>
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+        <Style Selector="ListBoxItem.section:pointerover"><Setter Property="Background" Value="#202B34"/></Style>
+        <Style Selector="ListBoxItem.section:selected">
+            <Setter Property="Background" Value="#282923"/>
+            <Setter Property="Foreground" Value="#F2C483"/>
+        </Style>
+        <Style Selector="ListBoxItem.section:selected /template/ Border#SelectionBar">
+            <Setter Property="Background" Value="#ECC18A"/>
+        </Style>
+        <Style Selector="TextBlock.settingTitle"><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="16"/><Setter Property="Margin" Value="0,0,0,0"/></Style>
+        <Style Selector="TextBlock.hint"><Setter Property="Foreground" Value="#AFBEC8"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
+        <Style Selector="TextBlock#SettingsStatus:empty"><Setter Property="IsVisible" Value="False"/></Style>
+        <Style Selector="Button.browse">
+            <Setter Property="Background" Value="#253039"/>
+            <Setter Property="BorderBrush" Value="#455360"/>
+            <Setter Property="BorderThickness" Value="1,0,0,0"/>
+            <Setter Property="CornerRadius" Value="0,3,3,0"/>
+            <Setter Property="Padding" Value="14,0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+        <Style Selector="ListBox#AccountList ListBoxItem">
+            <Setter Property="HorizontalAlignment" Value="Stretch"/><Setter Property="Foreground" Value="#EDF2F5"/>
+            <Setter Property="Template"><ControlTemplate>
+                <Border Background="{TemplateBinding Background}" BorderBrush="#293540" BorderThickness="0,0,0,1">
+                    <Grid><Border x:Name="RosterMark" Width="2" HorizontalAlignment="Left" Background="Transparent"/>
+                        <ContentPresenter Margin="14,12" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" HorizontalContentAlignment="Stretch"/>
+                    </Grid>
+                </Border>
+            </ControlTemplate></Setter>
+        </Style>
+        <Style Selector="ListBox#AccountList ListBoxItem:pointerover"><Setter Property="Background" Value="#202B34"/></Style>
+        <Style Selector="ListBox#AccountList ListBoxItem:selected"><Setter Property="Background" Value="#242A2C"/></Style>
+        <Style Selector="ListBox#AccountList ListBoxItem:selected /template/ Border#RosterMark"><Setter Property="Background" Value="{DynamicResource SystemControlHighlightAccentBrush}"/></Style>
+        <Style Selector="Button.primary">
+            <Setter Property="Width" Value="172"/><Setter Property="Height" Value="50"/>
+            <Setter Property="VerticalAlignment" Value="Bottom"/><Setter Property="Margin" Value="0"/>
+            <Setter Property="Padding" Value="12,0"/><Setter Property="FontSize" Value="22"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+        <Style Selector="Button.gold">
+            <Setter Property="Background" Value="#F2BD73"/><Setter Property="Foreground" Value="#141A20"/>
+            <Setter Property="BorderThickness" Value="0"/>
+        </Style>
+        <Style Selector="Button.gold:not(:disabled):pointerover /template/ ContentPresenter">
+            <Setter Property="Background" Value="#F6C88A"/><Setter Property="Foreground" Value="#141A20"/>
+        </Style>
+        <Style Selector="Button.gold:not(:disabled):pressed /template/ ContentPresenter">
+            <Setter Property="Background" Value="#DCA763"/><Setter Property="Foreground" Value="#141A20"/>
+        </Style>
+        <Style Selector="Button.caption">
+            <Setter Property="Width" Value="44"/><Setter Property="Margin" Value="0"/><Setter Property="Padding" Value="0"/>
+            <Setter Property="VerticalAlignment" Value="Stretch"/><Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Cursor" Value="Arrow"/>
+            <Setter Property="Template"><ControlTemplate>
+                <Border Background="{TemplateBinding Background}">
+                    <ContentPresenter Content="{TemplateBinding Content}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+            </ControlTemplate></Setter>
+        </Style>
+        <Style Selector="Button.caption Path"><Setter Property="Width" Value="12"/><Setter Property="Height" Value="12"/><Setter Property="Stroke" Value="#D0D3D3"/><Setter Property="StrokeThickness" Value="1"/></Style>
+        <Style Selector="Button.caption:pointerover"><Setter Property="Background" Value="#242C33"/></Style>
+        <Style Selector="Button.caption:pressed"><Setter Property="Background" Value="#303A43"/></Style>
+        <Style Selector="Button.caption.close:pointerover"><Setter Property="Background" Value="#6A3533"/></Style>
+        <Style Selector="Button.caption.close:pressed"><Setter Property="Background" Value="#85423F"/></Style>
+        <Style Selector="Border.settingGroup">
+            <Setter Property="BorderBrush" Value="#434443"/>
+            <Setter Property="BorderThickness" Value="0,0,0,1"/>
+            <Setter Property="Padding" Value="2,12"/>
+        </Style>
+        <Style Selector="StackPanel#LauncherActivity[IsVisible=True] Path.spinner">
+            <Style.Animations><Animation Duration="0:0:1" IterationCount="Infinite"><KeyFrame Cue="0%"><Setter Property="RotateTransform.Angle" Value="0"/></KeyFrame><KeyFrame Cue="100%"><Setter Property="RotateTransform.Angle" Value="360"/></KeyFrame></Animation></Style.Animations>
+        </Style>
+        <Style Selector="Border#SheetFrame Button:not(.gold)"><Setter Property="Background" Value="#2C3032"/><Setter Property="BorderBrush" Value="#4C5051"/></Style>
+        <Style Selector="Border#SheetFrame TextBox"><Setter Property="Background" Value="#141719"/><Setter Property="BorderBrush" Value="#515554"/></Style>
+        <Style Selector="Border#SheetFrame DataGrid"><Setter Property="Background" Value="#16191B"/><Setter Property="RowBackground" Value="#1B1F21"/><Setter Property="HorizontalGridLinesBrush" Value="#343A3B"/><Setter Property="BorderBrush" Value="#3D4344"/></Style>
+        <Style Selector="Border#SheetFrame DataGridColumnHeader"><Setter Property="Background" Value="#292E30"/><Setter Property="Foreground" Value="#DBDCD8"/></Style>
+        <Style Selector="Button.sheetClose">
+            <Setter Property="MinWidth" Value="82"/><Setter Property="Height" Value="36"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Background" Value="#252B2E"/><Setter Property="Foreground" Value="#E2E5E5"/>
+            <Setter Property="BorderBrush" Value="#485156"/><Setter Property="Padding" Value="12,0"/><Setter Property="FontSize" Value="13"/>
+        </Style>
+    </Window.Styles>
     <Grid>
         <Grid.RowDefinitions>
-            <RowDefinition Height="58"/>
+            <RowDefinition Height="44"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-        <Border Background="#10161D" BorderThickness="0,0,0,1" BorderBrush="#293540" Padding="30,0">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <Path Data="M 2,20 L 13,4 18,11 24,3 30,11 19,28 13,21 9,27 Z" Stretch="Uniform" Fill="#F2BD73" Width="24" Height="26"/>
-                <TextBlock Text="EveSharper" FontSize="20" FontWeight="SemiBold" Margin="12,0"/>
-            </StackPanel>
+        <Border Background="#11161B" BorderThickness="0,0,0,1" BorderBrush="#343A40">
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto">
+                <Border x:Name="TitleGrip" Background="Transparent" PointerPressed="TitlePressed">
+                    <TextBlock Margin="24,0" VerticalAlignment="Center" FontFamily="Segoe UI, sans-serif" FontSize="16" LetterSpacing="2.1" IsHitTestVisible="False"><Run Text="EVE" FontWeight="Bold" Foreground="#E9B878"/><Run Text="SHARPER" FontWeight="SemiBold" Foreground="#EBECEA"/></TextBlock>
+                </Border>
+                <StackPanel x:Name="LauncherActivity" Grid.Column="1" IsVisible="False" Spacing="6" Orientation="Horizontal" VerticalAlignment="Center" ToolTip.Tip="Downloading and verifying the launcher update">
+                    <Path Classes="spinner" RenderTransform="rotate(0deg)" Data="M 6,1 A 5,5 0 1 1 1,6" Width="12" Height="12" Stroke="#D5B589" StrokeThickness="1.5" RenderTransformOrigin="50%,50%"/>
+                    <TextBlock Text="Updating…" Foreground="#B4BABD" FontSize="11" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+                </StackPanel>
+                <Button x:Name="ProjectLink" Grid.Column="2" Content="GitHub" Click="PageClick"
+                    AutomationProperties.Name="EveSharper launcher source on GitHub" ToolTip.Tip="View the launcher source on GitHub"
+                    VerticalAlignment="Center" Padding="9,4" Margin="9,0,12,0" MinHeight="26" FontSize="12"
+                    Foreground="#B1B6BA" Background="Transparent" BorderThickness="0"/>
+                <StackPanel x:Name="WindowButtons" Grid.Column="3" IsVisible="False" Orientation="Horizontal">
+                    <Button Classes="caption" Click="MinimizeClick" AutomationProperties.Name="Minimize"><Path Data="M 1,6 L 11,6"/></Button>
+                    <Button Classes="caption" x:Name="MaximizeButton" Click="MaximizeClick" AutomationProperties.Name="Maximize"><Path x:Name="MaximizeGlyph" Data="M 1.5,1.5 H 10.5 V 10.5 H 1.5 Z"/></Button>
+                    <Button Classes="caption close" Click="WindowCloseClick" AutomationProperties.Name="Close window"><Path Data="M 1.5,1.5 L 10.5,10.5 M 10.5,1.5 L 1.5,10.5"/></Button>
+                </StackPanel>
+            </Grid>
         </Border>
-        <Grid Grid.Row="1" ClipToBounds="True">
+        <Grid x:Name="Workspace" Grid.Row="1" Grid.RowSpan="2" ColumnDefinitions="190,*">
+        <Border Grid.Column="0" Background="#111820" BorderBrush="#293540" BorderThickness="0,0,1,0" Padding="12,20">
+            <DockPanel>
+                <ListBox x:Name="Navigation" Background="Transparent" BorderThickness="0" SelectedIndex="0"
+                         SelectionChanged="NavigationChanged" AutomationProperties.Name="Play mode">
+                    <ListBoxItem Classes="section" Content="Host a world"/>
+                    <ListBoxItem Classes="section" Content="Connect to a server"/>
+                    <ListBoxItem Classes="section" Content="Accounts"/>
+                    <ListBoxItem Classes="section" Content="Settings"/>
+                </ListBox>
+            </DockPanel>
+        </Border>
+        <Grid Grid.Column="1" RowDefinitions="*,Auto" Background="#111820">
+        <Grid x:Name="Artwork" Grid.RowSpan="2" ClipToBounds="True">
             <Image Source="/Assets/Orbit.png" Stretch="UniformToFill"/>
             <Rectangle>
                 <Rectangle.Fill>
@@ -27,27 +158,144 @@
                     </LinearGradientBrush>
                 </Rectangle.Fill>
             </Rectangle>
-            <StackPanel Margin="38" VerticalAlignment="Bottom" HorizontalAlignment="Left">
-                <TextBlock Text="EVE ONLINE  /  BUILD 3724492" Foreground="#F2BD73" FontSize="13" FontWeight="SemiBold"/>
-                <TextBlock Text="Local server" FontSize="48" FontWeight="SemiBold" Margin="0,5,0,0"/>
-            </StackPanel>
+            <Rectangle IsHitTestVisible="False">
+                <Rectangle.Fill>
+                    <LinearGradientBrush StartPoint="50%,0%" EndPoint="50%,100%">
+                        <GradientStop Color="#000B1219" Offset=".45"/>
+                        <GradientStop Color="#F50B1219" Offset="1"/>
+                    </LinearGradientBrush>
+                </Rectangle.Fill>
+            </Rectangle>
+            <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Top">
+                <TextBlock x:Name="HeroTitle" Text="Host a world" Margin="28,22,12,0"
+                           FontSize="36" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                <Border Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="12" Padding="7,3" CornerRadius="3" Background="#B610161D">
+                    <TextBlock x:Name="BuildLabel" Text="EVE 3724492" Foreground="#B4C0CA" FontSize="11"/>
+                </Border>
+            </Grid>
         </Grid>
-        <Border Grid.Row="2" Padding="32,20" Background="#151C23" BorderBrush="#33404C" BorderThickness="0,1,0,0">
-            <StackPanel>
-                <TextBlock x:Name="Status" Text="Checking for server updates…" TextWrapping="Wrap" FontSize="15" Margin="0,0,0,14" AutomationProperties.LiveSetting="Polite"/>
+        <Grid x:Name="PlayArea" Grid.Row="1" Margin="28,0,28,26" RowDefinitions="Auto,Auto" RowSpacing="6" ColumnDefinitions="*,Auto" ColumnSpacing="16">
+            <StackPanel x:Name="HostPanel" Grid.ColumnSpan="2">
+                <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="15" AutomationProperties.LiveSetting="Polite"/>
                 <WrapPanel>
-                    <Button x:Name="GameButton" Content="Install" Click="GameClick" Background="#F2BD73" Foreground="#141A20" FontWeight="SemiBold"/>
-                    <Button x:Name="ReleaseButton" Content="Check again" Click="ReleaseClick" Background="#F2BD73" Foreground="#141A20" FontWeight="SemiBold"/>
-                    <Button x:Name="SaveButton" Content="Save ZIP…" IsVisible="False" Click="SaveClick"/>
-                    <Button x:Name="LocalButton" Content="Open server ZIP…" Click="LocalClick"/>
-                    <Button x:Name="LoginButton" Content="Login details" IsVisible="False" Click="LoginClick"/>
-                    <Button x:Name="SettingsButton" Content="World setup" IsVisible="False" Click="SettingsClick"/>
                     <Button x:Name="StopButton" Content="Stop server" IsVisible="False" Click="StopClick"/>
-                    <Button x:Name="MarketButton" Content="Seed starter market" IsVisible="False" Click="MarketClick"/>
-                    <Button x:Name="TransferButton" Content="Character transfer" Click="TransferClick"/>
-                    <Button Content="Release page" Click="PageClick"/>
                 </WrapPanel>
             </StackPanel>
+            <StackPanel x:Name="JoinPanel" IsVisible="False" Grid.ColumnSpan="2">
+                <TextBlock x:Name="JoinStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+
+            </StackPanel>
+            <Grid x:Name="FolderSelector" Grid.Row="1" RowDefinitions="Auto,Auto" RowSpacing="5">
+                <TextBlock Text="Installation folder" Foreground="#D1DCE5" FontSize="13"/>
+                <Border Grid.Row="1" Height="50" BorderBrush="#5B6975" Background="#10171C" BorderThickness="1" CornerRadius="4">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBox x:Name="HostDestination" Watermark="Choose a folder or enter its path" AutomationProperties.Name="World installation folder" Background="Transparent" BorderThickness="0" Padding="10,0" VerticalContentAlignment="Center"/>
+                        <TextBox x:Name="JoinDestination" IsVisible="False" Watermark="Choose a folder or enter its path" AutomationProperties.Name="Client installation folder" Background="Transparent" BorderThickness="0" Padding="10,0" VerticalContentAlignment="Center"/>
+                        <Button Classes="browse" x:Name="BrowseDestination" Grid.Column="1" Content="Browse" Click="BrowseDestinationClick" Margin="0" VerticalAlignment="Stretch"/>
+                    </Grid>
+                </Border>
+            </Grid>
+            <Grid x:Name="EndpointSelector" IsVisible="False" Grid.Row="1" ColumnDefinitions="*,85" RowDefinitions="Auto,Auto" RowSpacing="5" ColumnSpacing="10">
+                <TextBlock Text="Server address" FontSize="13"/><TextBlock Grid.Column="1" Text="Port" FontSize="13"/>
+                <TextBox x:Name="ServerAddress" Grid.Row="1" Watermark="IP address or hostname" AutomationProperties.Name="Server address" Height="50" VerticalContentAlignment="Center"/>
+                <TextBox x:Name="ServerPort" Grid.Row="1" Grid.Column="1" Text="26000" AutomationProperties.Name="Server port" Height="50" VerticalContentAlignment="Center"/>
+            </Grid>
+            <StackPanel Grid.Row="1" Grid.Column="1" VerticalAlignment="Bottom" HorizontalAlignment="Right">
+                <Button Classes="gold" x:Name="ReleaseButton" IsVisible="False" Click="ReleaseClick" Content="Update" AutomationProperties.Name="Update Sharper server" ToolTip.Tip="Download and install the new Sharper server release"
+                        Height="27" MinHeight="0" MinWidth="84" Padding="12,0" Margin="0" HorizontalAlignment="Right" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                        Background="#302B24" Foreground="#F2C487" BorderBrush="#AD8656" BorderThickness="1,1,1,0" CornerRadius="4,4,0,0" FontSize="12" FontWeight="SemiBold"/>
+            <Button x:Name="GameButton" Content="Install" Click="GameClick" Classes="gold primary"/>
+            </StackPanel>
+            <Button x:Name="JoinButton" Grid.Row="1" Grid.Column="1" IsVisible="False" Content="Install" Click="JoinClick" Classes="gold primary"/>
+        </Grid>
+        <Border x:Name="SettingsPanel" Grid.RowSpan="2" IsVisible="False" Padding="28,22" Background="#111820">
+            <Grid RowDefinitions="Auto,*,Auto">
+                <TextBlock Text="Settings" FontSize="32" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Margin="0,0,6,0">
+                        <TabControl x:Name="SettingsTabs" SelectionChanged="SettingsTabChanged" Background="Transparent">
+                            <TabControl.Resources><SolidColorBrush x:Key="TabItemHeaderSelectedPipeFill" Color="{DynamicResource SystemAccentColor}"/></TabControl.Resources>
+                            <TabItem Header="Hosted">
+                                <StackPanel Margin="0,4,0,0">
+                                    <Border Classes="settingGroup"><StackPanel Spacing="3">
+                                        <TextBlock Classes="settingTitle" Text="Home network"/>
+                                        <CheckBox x:Name="ShareWorld" Content="Allow other players on my home network" IsCheckedChanged="ShareChanged"/>
+                                        <TextBlock Classes="hint" Text="Players on your network can join using this PC’s address while the world is running."/>
+                                        <ComboBox x:Name="ShareInterface" IsVisible="False" AutomationProperties.Name="Home network address"/>
+                                        <CheckBox x:Name="TrustLegacy" IsVisible="False" Content="Trust the legacy local gateway certificate on Windows"/>
+                                    </StackPanel></Border>
+                                    <Border Classes="settingGroup"><StackPanel Spacing="3">
+                                        <TextBlock Classes="settingTitle" Text="World database"/>
+                                        <WrapPanel><RadioButton x:Name="PortableDatabase" GroupName="database" IsChecked="True" Content="Portable PostgreSQL" Margin="0,0,18,0"/>
+                                            <RadioButton x:Name="DockerDatabase" GroupName="database" Content="Docker"/></WrapPanel>
+                                        <TextBlock Classes="hint" x:Name="DatabaseHint"/>
+                                    </StackPanel></Border>
+                                    <Border Classes="settingGroup"><StackPanel Spacing="3">
+                                        <TextBlock Classes="settingTitle" Text="Agent portraits"/>
+                                        <CheckBox x:Name="InstallPortraits" IsCheckedChanged="PortraitsChanged" Content="Use the optional portrait pack"/>
+                                        <TextBlock Classes="hint" x:Name="PortraitHint"/>
+                                    </StackPanel></Border>
+                                </StackPanel>
+                            </TabItem>
+                            <TabItem Header="Connect"/>
+                        </TabControl>
+                        <Button x:Name="RemoveSetup" Content="Remove installation…" Click="RemoveClick" Margin="14,16,0,4"
+                                Padding="14,7" HorizontalAlignment="Left" Background="Transparent" BorderBrush="#5E4F4F" Foreground="#E3C0B9"/>
+                    </StackPanel>
+                </ScrollViewer>
+                <TextBlock x:Name="SettingsStatus" Grid.Row="2" Classes="hint" AutomationProperties.LiveSetting="Polite"/>
+            </Grid>
+        </Border>
+        <Grid x:Name="AccountsPanel" Grid.RowSpan="2" Background="#111820" IsVisible="False" Margin="28,25" RowDefinitions="Auto,Auto,Auto,*,Auto">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                <TextBlock Text="Accounts" FontSize="32" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button x:Name="NewAccountButton" Content="Create" Click="NewAccountClick" Padding="16,7" Margin="0" Classes="gold" FontWeight="SemiBold"/>
+                    <Button x:Name="ImportAccountsButton" Content="Import" Click="ImportAccountsClick" Padding="16,7" Margin="0"/>
+                </StackPanel>
+            </Grid>
+            <TextBlock x:Name="AccountStatus" Grid.Row="1" TextWrapping="Wrap" Foreground="#B4C0CA" Margin="0,6,0,20" AutomationProperties.LiveSetting="Polite"/>
+            <Border Grid.Row="2" Background="#1B252E" BorderBrush="#394550" BorderThickness="0,0,0,1" Padding="14,9">
+                <Grid ColumnDefinitions="3*,2*" ColumnSpacing="14">
+                    <TextBlock Text="Account" Foreground="#AAB9C4" FontSize="13"/>
+                    <TextBlock Grid.Column="1" Text="Password" Foreground="#AAB9C4" FontSize="13"/>
+                </Grid>
+            </Border>
+            <Grid Grid.Row="3">
+                <ListBox x:Name="AccountList" Background="Transparent" BorderThickness="0" Padding="0" SelectionChanged="AccountSelected" AutomationProperties.Name="World accounts and characters">
+                    <ListBox.ItemTemplate><DataTemplate>
+                        <StackPanel Spacing="5">
+                            <Grid ColumnDefinitions="3*,2*" ColumnSpacing="14">
+                                <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                                <local:AccountPasswordField Grid.Column="1"/>
+                            </Grid>
+                            <ItemsControl ItemsSource="{Binding CharacterRows}" Margin="12,0,0,0">
+                                <ItemsControl.ItemTemplate><DataTemplate>
+                                    <Border BorderBrush="#48545A" BorderThickness="1,0,0,0" Padding="12,3">
+                                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                                            <TextBlock Text="{Binding}" Foreground="#AEBBC4" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                            <Button Grid.Column="1" Content="Retire…" Click="RetirePilotClick" ToolTip.Tip="Retire this character through EVE"
+                                                Padding="8,2" MinHeight="24" FontSize="12" Margin="0" Background="Transparent" BorderThickness="0" Foreground="#B6C2CB"/>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate></ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </DataTemplate></ListBox.ItemTemplate>
+                </ListBox>
+                <TextBlock x:Name="EmptyAccounts" Margin="14,20" VerticalAlignment="Top" Text="No accounts yet." Foreground="#AAB9C4" TextWrapping="Wrap" IsHitTestVisible="False"/>
+            </Grid>
+        </Grid>
+        </Grid>
+        </Grid>
+        <Border x:Name="SheetLayer" Grid.Row="1" Grid.RowSpan="2" IsVisible="False" Background="#A1080A0B" Padding="36,20">
+            <Border x:Name="SheetFrame" MaxWidth="780" Background="#1B1E20" BorderBrush="#474947" BorderThickness="1" CornerRadius="5" Padding="18">
+                <Grid RowDefinitions="Auto,*">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16"><TextBlock x:Name="SheetTitle" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                        <Button Grid.Column="1" Classes="sheetClose" Margin="0" Content="Close" Click="CloseSheetClick"/></Grid>
+                    <ContentControl x:Name="SheetBody" Grid.Row="1" Margin="0,12,0,0" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+                </Grid>
+            </Border>
         </Border>
     </Grid>
 </Window>

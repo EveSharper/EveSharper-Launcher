@@ -1,0 +1,20 @@
+<local:Sheet x:Class="EveSharper.Launcher.RemoveSetupSheet" xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:EveSharper.Launcher">
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Spacing="10">
+            <TextBlock Text="Installation folder" Foreground="#B8C6D0"/>
+            <Border Background="#14191D" BorderBrush="#394249" BorderThickness="1" CornerRadius="3" Padding="10,8">
+                <SelectableTextBlock x:Name="FolderLabel" TextWrapping="Wrap"/>
+            </Border>
+            <TextBlock x:Name="Instructions" Text="Choose what to remove. Downloaded ZIPs are kept." TextWrapping="Wrap"/>
+            <StackPanel>
+                <CheckBox x:Name="ClientChoice" Content="Client" IsCheckedChanged="ChoiceChanged"/>
+                <CheckBox x:Name="ServerChoice" Content="Server" IsCheckedChanged="ChoiceChanged"/>
+                <CheckBox x:Name="DatabaseChoice" Content="Database" IsCheckedChanged="ChoiceChanged"/>
+            </StackPanel>
+            <TextBlock x:Name="Warning" Foreground="#ECB99D" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <TextBlock Text="Type REMOVE to confirm."/>
+            <TextBox x:Name="Confirmation" AutomationProperties.Name="Type REMOVE to confirm" TextChanged="ConfirmationChanged"/>
+            <Button x:Name="Submit" Content="Remove selected" IsEnabled="False" Click="Accept" HorizontalAlignment="Right" Margin="0" Padding="16,8"/>
+        </StackPanel>
+    </ScrollViewer>
+</local:Sheet>

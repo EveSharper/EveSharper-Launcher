@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType><TargetFramework>net8.0</TargetFramework>
+    <ApplicationIcon>Assets/EveSharper.ico</ApplicationIcon>
     <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><StartupObject>EveSharper.Launcher.App</StartupObject>
     <NuGetAudit>false</NuGetAudit><Version>0.1.0</Version>
   </PropertyGroup>
@@ -16,6 +17,7 @@
     <EmbeddedResource Include="../LocalRelay/bin/$(Configuration)/net8.0/EveSharper.LocalRelay.dll;../LocalRelay/bin/$(Configuration)/net8.0/EveSharper.LocalRelay.runtimeconfig.json;../LocalRelay/bin/$(Configuration)/net8.0/EveSharper.LocalRelay.deps.json" LogicalName="Relay.%(Filename)%(Extension)" WithCulture="false"/>
     <EmbeddedResource Include="Transfer/VolumeReader.js" LogicalName="EveSharper.Transfer.VolumeReader.js"/>
     <AvaloniaResource Include="Assets/Orbit.png"/>
+    <AvaloniaResource Include="Assets/EveSharper.ico"/>
     <EmbeddedResource Include="$(PlayerSupportZip)" LogicalName="player-support.zip" Condition="'$(PlayerSupportZip)' != ''"/>
     <EmbeddedResource Include="server-channel.json" LogicalName="server-channel.json"/>
     <EmbeddedResource Include="retail-release.json" LogicalName="retail-release.json"/>

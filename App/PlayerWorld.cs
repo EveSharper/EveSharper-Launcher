@@ -15,6 +15,12 @@ using System.Runtime.Versioning;
 
 namespace EveSharper.Launcher;
 
+public sealed record WorldAccount(string Username, bool IsDisabled, string[]? Characters)
+{
+    public string DisplayName => IsDisabled ? Username + " (disabled)" : Username;
+    public string[] CharacterRows => Characters ?? [];
+}
+
 internal sealed class PlayerWorld
 {
     [SupportedOSPlatformGuard("windows")]
@@ -25,7 +31,7 @@ internal sealed class PlayerWorld
     readonly IProgress<string> progress;
     readonly string? supportZip;
     string Support => Path.Combine(root, "support-v1");
-    string Client => Path.Combine(root, "client");
+    string Client => PlayerAssets.ClientIn(root);
     string Store => Path.Combine(root, "player.store");
     string PgData => Path.Combine(root, "pgdata");
     string Certificates => Path.Combine(root, "_local", "certs");
@@ -45,10 +51,14 @@ internal sealed class PlayerWorld
             if (!Version.TryParse(value, out var parsed) || parsed.ToString() != value) throw new InvalidDataException("Invalid signed static cache revision.");
             revision = value;
         }
-        return Path.Combine(root, "cache", revision, "static.evescache");
+        var managed = Path.Combine(root, "cache", revision, "static.evescache");
+        var loose = Path.Combine(root, "static.evescache");
+        return !File.Exists(managed) && File.Exists(loose) ? loose : managed;
     }
     record Keys(string Db, string Game, int Port);
     Process? host;
+    WorldGateway? gateway;
+    public string? SharedAddress { get; private set; }
     LocalPlaySession? localSession;
     IPAddress? hostAddress;
     string? pipe;
@@ -62,10 +72,101 @@ internal sealed class PlayerWorld
         this.supportZip = supportZip;
     }
 
+    internal Task? ClientCompletion => SupportsLocalPlay ? localSession?.Completion : null;
     public bool Running => host is { HasExited: false };
-    public bool Ready => servers.Read() is { } build && File.Exists(Cache(build.Version)) &&
-        File.Exists(Path.Combine(root, "ready-" + build.Version)) && File.Exists(Store);
-    public string LoginPassword => ReadKeys().Game;
+    public bool ClientInstalled => File.Exists(Dotnet) && File.Exists(Path.Combine(root, ".evesharper-world")) &&
+        File.ReadAllText(Path.Combine(root, ".evesharper-world")) == "EveSharper world 1" && PlayerAssets.HasClient(Client) && !SetupRemoval.Removed(root, false);
+    public bool Ready => ClientInstalled && servers.Read() is { } build && File.Exists(Cache(build.Version)) &&
+        File.Exists(Path.Combine(root, "ready-" + build.Version)) && HasDatabase && !SetupRemoval.Removed(root, true);
+    internal bool HasDatabase => File.Exists(Store) && File.Exists(Path.Combine(root, "login.dat")) &&
+        (File.Exists(Path.Combine(PgData, "PG_VERSION")) || SavedDatabaseMode(root) == "docker");
+    internal string LoginPassword => ReadKeys().Game;
+    string PasswordPath(string username)
+    {
+        string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(username.ToUpperInvariant())));
+        string path = Path.Combine(root, "account-passwords", key + ".dat");
+        PlayerAssets.CheckClientPath(root, path);
+        return path;
+    }
+
+    internal bool HasPassword(string username) => File.Exists(PasswordPath(username)) ||
+        (username.Equals("pilot", StringComparison.OrdinalIgnoreCase) && HasLegacyPassword);
+
+    internal string? RevealPassword(string username)
+    {
+        if (!SupportsLocalPlay) return null;
+        string path = PasswordPath(username);
+        if (!File.Exists(path)) return username.Equals("pilot", StringComparison.OrdinalIgnoreCase) && HasLegacyPassword ? ReadKeys().Game : null;
+        byte[] bytes = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
+        try { return Encoding.UTF8.GetString(bytes); }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    void SavePassword(string username, string password)
+    {
+        if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
+        string path = PasswordPath(username);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        byte[] bytes = Encoding.UTF8.GetBytes(password);
+        try { PlayerAssets.ReplaceClientFile(path, ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser)); }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+    const string OwnerEmail = "pilot@localhost.invalid";
+    string AccountRecord => Path.Combine(root, "local-accounts.json");
+    internal string[] KnownAccounts => File.Exists(AccountRecord)
+        ? JsonSerializer.Deserialize<string[]>(File.ReadAllBytes(AccountRecord)) ?? []
+        : Ready && File.Exists(Path.Combine(root, "login.dat")) ? ["pilot"] : [];
+    internal bool HasLegacyPassword => File.Exists(Path.Combine(root, "login.dat")) && !File.Exists(Path.Combine(root, "account-setup-v2"));
+
+    async Task<string[]> ListAccounts((Version Version, string Runtime) build, CancellationToken token)
+    {
+        var output = await Tool(build.Runtime, ["list-eve-accounts", Store, OwnerEmail], token);
+        var accounts = System.Text.RegularExpressions.Regex.Matches(output, @"(?m)^\d+ (.+) GM=(?:True|False) disabled=False\s*$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase).Select(match => match.Groups[1].Value).ToArray();
+        PlayerAssets.ReplaceClientFile(AccountRecord, JsonSerializer.SerializeToUtf8Bytes(accounts));
+        return accounts;
+    }
+
+    internal async Task<WorldAccount[]> ReadRoster(CancellationToken token)
+    {
+        string[] command = ["list-world-roster", Store];
+        try
+        {
+            string output = Running ? await Tool(Active().Runtime, command, token) : await OfflineTool(_ => command, token);
+            // Tools may print database startup messages before the JSON line.
+            string? json = output.Split('\n').LastOrDefault(line => line.TrimStart().StartsWith('['));
+            return JsonSerializer.Deserialize<WorldAccount[]>(json ?? throw new InvalidDataException("Sharper did not return the account list.")) ??
+                throw new InvalidDataException("Sharper returned an empty response.");
+        }
+        catch (Exception ex) when (ex.Message.Contains("Select a launcher setup operation", StringComparison.OrdinalIgnoreCase))
+        {
+            return KnownAccounts.Select(name => new WorldAccount(name, false, null)).ToArray();
+        }
+    }
+
+    internal async Task CreateAccount(string username, string password, CancellationToken token)
+    {
+        if (!System.Text.RegularExpressions.Regex.IsMatch(username, @"^[A-Za-z0-9_-]{1,64}\z"))
+            throw new InvalidDataException("Use 1–64 letters, numbers, underscores or hyphens for your login.");
+        if (string.IsNullOrEmpty(password)) throw new InvalidDataException("Enter a password for this account.");
+        using var operation = Lock();
+        var build = Active();
+        bool started = await StartDatabase(token);
+        try
+        {
+            var existing = await ListAccounts(build, token);
+            if (existing.Contains(username, StringComparer.OrdinalIgnoreCase)) throw new IOException("That login already exists in this world.");
+            var info = ServerCommand(Path.Combine(build.Runtime, "EveSharper.Tools.dll"), "create-eve-account", Store, OwnerEmail, username);
+            info.Environment["EVESHARPER_EVE_PASSWORD"] = password;
+            await Run(info, token);
+            if (!(await ListAccounts(build, token)).Contains(username, StringComparer.OrdinalIgnoreCase))
+                throw new IOException("Sharper could not confirm the new account.");
+            try { SavePassword(username, password); }
+            catch (Exception ex) { throw new IOException("The account was created, but Windows could not save its password on this PC.", ex); }
+        }
+        finally { if (started) await StopDatabase(); }
+    }
+
 
     (Version Version, string Runtime) Active()
     {
@@ -76,44 +177,91 @@ internal sealed class PlayerWorld
         return (active.Version, runtime);
     }
 
+    public static void InspectFolder(string root)
+    {
+        if (SetupRemoval.PendingRemoval(root)) throw new IOException("Finish the interrupted removal in Settings first.");
+        var marker = Path.Combine(root, ".evesharper-world");
+        PlayerAssets.CheckClientPath(root, marker);
+        if (!Directory.Exists(root)) return;
+        if (File.Exists(marker) && File.ReadAllText(marker) != "EveSharper world 1")
+            throw new IOException("This installation uses an unknown world format.");
+        if (!File.Exists(Path.Combine(root,"login.dat")) && (File.Exists(Path.Combine(root,"player.store")) ||
+            Directory.Exists(Path.Combine(root,"pgdata")) || File.Exists(Path.Combine(root,DatabaseRecord))))
+            throw new IOException("Found an existing database without its connection details. Its files have been kept.");
+        if (File.Exists(marker))
+        {
+            string client = Path.Combine(root, "client");
+            if (Directory.Exists(client) && !PlayerAssets.MatchesBuild(client) && !PlayerAssets.CanRepairMissingBuild(root, client))
+                throw new IOException("This installation has an incomplete or different EVE client. Choose another folder to keep these files.");
+            return;
+        }
+        if (Directory.Exists(Path.Combine(root, "client")) && !PlayerAssets.MatchesBuild(Path.Combine(root, "client")))
+            throw new IOException("The existing client is incomplete or from a different build. Its files have been kept.");
+        if (File.Exists(Path.Combine(root,PlayerAssets.Client.Name)) || File.Exists(Path.Combine(root,PlayerAssets.Sde.Name)) ||
+            PlayerAssets.MatchesBuild(PlayerAssets.ClientIn(root)) || File.Exists(Path.Combine(root, "server", "active.json")) ||
+            File.Exists(Path.Combine(root, "static.evescache")) || File.Exists(Path.Combine(root, "support-v1","dotnet","dotnet.exe")) ||
+            File.Exists(Path.Combine(root, "downloads",PlayerAssets.Client.Name)) || File.Exists(Path.Combine(root, "downloads",PlayerAssets.Sde.Name)) ||
+            FindPackage(root) != null || ServerInstallation.LooseServer(root) != null) return;
+        foreach (var entry in new DirectoryInfo(root).EnumerateFileSystemInfos())
+        {
+            if (entry is FileInfo && (entry.Attributes & FileAttributes.ReparsePoint) == 0 &&
+                (entry.Name.Equals(PlayerAssets.Client.Name, StringComparison.OrdinalIgnoreCase) ||
+                 entry.Name.Equals(PlayerAssets.Sde.Name, StringComparison.OrdinalIgnoreCase))) continue;
+            throw new IOException("This folder contains other files. Choose an empty folder or an existing EveSharper installation.");
+        }
+    }
+
+    internal static string? FindPackage(string folder)
+    {
+        var releaseFolders = Directory.Exists(folder) ? Directory.GetDirectories(folder,"EveSharper-Server-*") : [];
+        foreach (string dir in new[] { folder, Path.Combine(folder, "server"), Path.Combine(folder, "downloads") }.Concat(releaseFolders.OrderDescending()))
+        {
+            if (!Directory.Exists(dir)) continue;
+            var files = Directory.GetFiles(dir, "EveSharper-Server-*-win-x64.zip");
+            if (files.Length == 0) continue;
+            var manifest = Path.Combine(dir, "evesharper-release.json");
+            if (!File.Exists(manifest) || !File.Exists(manifest + ".sig"))
+                throw new IOException("The server ZIP needs its release manifest and signature beside it.");
+            using var document = JsonDocument.Parse(File.ReadAllBytes(manifest));
+            string? name = document.RootElement.GetProperty("filename").GetString();
+            return files.SingleOrDefault(p => string.Equals(Path.GetFileName(p), name, StringComparison.OrdinalIgnoreCase))
+                ?? throw new IOException("The signed server ZIP named in the release manifest is missing.");
+        }
+        return null;
+    }
+
     public static void Claim(string root)
     {
+        InspectFolder(root);
         Directory.CreateDirectory(root);
         var marker = Path.Combine(root, ".evesharper-world");
-        if (File.Exists(marker) && File.ReadAllText(marker) == "EveSharper world 1") return;
-        if (Directory.EnumerateFileSystemEntries(root).Any()) throw new IOException("Choose a new, empty folder for the EveSharper world.");
+        if (File.Exists(marker)) return;
         using var output = new StreamWriter(new FileStream(marker, FileMode.CreateNew));
         output.Write("EveSharper world 1");
     }
 
     FileStream Lock() => new(Path.Combine(root, "world.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
-    public async Task Prepare(string? archives, bool trustWindows, CancellationToken token, string? portraits = null)
+    public async Task Prepare(bool trustWindows, CancellationToken token, string? portraits = null, string? databaseMode = null)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         Claim(root);
         using var operation = Lock();
-        string sourceFile = Path.Combine(root, "archive-folder.txt");
-        if (archives != null && Directory.Exists(archives))
-            File.WriteAllText(sourceFile,Path.GetFullPath(archives));
-        else if (archives == null && File.Exists(sourceFile) && Directory.Exists(File.ReadAllText(sourceFile)))
-            archives = File.ReadAllText(sourceFile);
+
         var build = Active();
         await EnsureSupport(token);
+        await CheckDatabaseMode(databaseMode, token);
+        PlayerAssets.CheckInstallSpace(root, root);
         if (portraits != null && !Directory.Exists(Path.Combine(root,"portraits")))
         {
             progress.Report("Installing optional agent portraits…");
             await Task.Run(() => PlayerAssets.ExtractPortraits(portraits, Path.Combine(root,"portraits"), token), token);
         }
         string downloads = Path.Combine(root, "downloads");
-        if (!Directory.Exists(Client))
-        {
-            string zip = await PlayerAssets.Obtain(PlayerAssets.Client, downloads, archives, progress, token);
-            await Task.Run(() => PlayerAssets.ExtractClient(zip, Client, progress, token), token);
-        }
+        await EnsureClient(token);
         progress.Report("Preparing the dedicated EVE client…");
         if (LocalClientSettings.FromPackage(build.Runtime) is { } local)
-            await PrepareLocalClient(local, archives, token);
+            await PrepareLocalClient(local, token);
         else
         {
             string[] setup = ["setup-client", Client];
@@ -123,7 +271,7 @@ internal sealed class PlayerWorld
         var cache = Cache(build.Version);
         if (!File.Exists(cache))
         {
-            var sde = await PlayerAssets.Obtain(PlayerAssets.Sde, downloads, archives, progress, token);
+            var sde = await PlayerAssets.Obtain(PlayerAssets.Sde, downloads, root, progress, token);
             string cacheDir = Path.GetDirectoryName(cache)!;
             Directory.CreateDirectory(cacheDir);
             string tables = Path.Combine(cacheDir, "tables");
@@ -138,40 +286,106 @@ internal sealed class PlayerWorld
             }
             finally { File.Delete(staged); }
         }
-        bool startedDb = await StartDatabase(token);
+        bool startedDb = await StartDatabase(token, databaseMode);
         try
         {
             progress.Report("Preparing your persistent world and pilot login…");
-            await Tool(build.Runtime, ["prepare-world", Store], token, gamePassword: true);
+            await PrepareAccounts(build, token);
             await Run(HostInfo(build, checkOnly: true), token);
         }
         finally { if (startedDb) await StopDatabase(); }
         File.WriteAllText(Path.Combine(root, "ready-" + build.Version), "3724492");
+        SetupRemoval.Installed(root, false);
+        SetupRemoval.Installed(root, true);
     }
 
-    Task PrepareLocalClient(LocalClientSettings settings, string? archives, CancellationToken token)
+    async Task PrepareAccounts((Version Version, string Runtime) build, CancellationToken token)
     {
-        string source = Path.Combine(root, "archive-folder.txt");
-        if (archives == null && File.Exists(source)) archives = File.ReadAllText(source);
-        string directory = archives != null && File.Exists(Path.Combine(archives, PlayerAssets.Client.Name))
-            ? archives : Path.Combine(root, "downloads");
+        string pending = Path.Combine(root, "account-owner.pending");
+        if (!File.Exists(Store) || File.Exists(pending))
+        {
+            if (!File.Exists(pending)) File.WriteAllText(pending, "1");
+            File.WriteAllText(Path.Combine(root, "account-setup-v2"), "1");
+            var init = ServerCommand(Path.Combine(build.Runtime, "EveSharper.Tools.dll"), "create-identity", Store, OwnerEmail);
+            init.Environment["EVESHARPER_IDENTITY_PASSWORD"] = ReadKeys().Game;
+            try { await Run(init, token); }
+            catch (IOException ex) when (ex.Message.Contains("is already taken", StringComparison.OrdinalIgnoreCase) &&
+                ex.Message.Contains(OwnerEmail, StringComparison.OrdinalIgnoreCase)) { }
+            File.Delete(pending);
+        }
+        await ListAccounts(build, token);
+    }
+
+    internal async Task AddPortraits(CancellationToken token)
+    {
+        using var operation = Lock();
+        string pack = Path.Combine(root, "portraits.zip");
+        if (!File.Exists(pack)) throw new IOException("Place portraits.zip in this world’s installation folder first.");
+        await Task.Run(() => PlayerAssets.ExtractPortraits(pack, Path.Combine(root, "portraits"), token), token);
+    }
+
+    public async Task InstallClient(CancellationToken token)
+    {
+        if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
+        Claim(root);
+        using var operation = Lock();
+
+        PlayerAssets.CheckInstallSpace(root, root, clientOnly: true);
+        await EnsureSupport(token);
+        await EnsureClient(token);
+        SetupRemoval.Installed(root, false);
+    }
+
+    async Task EnsureClient(CancellationToken token)
+    {
+        if (PlayerAssets.HasClient(Client)) return;
+        string zip = await PlayerAssets.Obtain(PlayerAssets.Client, Path.Combine(root, "downloads"), root, progress, token);
+        await Task.Run(() => PlayerAssets.ExtractClient(zip, Client, progress, token, PlayerAssets.CanRepairMissingBuild(root, Client)), token);
+        if (!PlayerAssets.HasClient(Client)) throw new InvalidDataException("The selected installation is missing files for EVE build 3724492.");
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal async Task<JoinedClient> Join(WorldEndpoint endpoint, CancellationToken token,
+        IReadOnlyList<string>? clientArguments = null)
+    {
+        if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
+        var local = new LocalClientSettings(endpoint.CryptoPack);
+        FileStream? clientLock = null;
+        try
+        {
+            Claim(root);
+            clientLock = Lock();
+
+            PlayerAssets.CheckInstallSpace(root, root, clientOnly: true);
+            await EnsureSupport(token);
+            await EnsureClient(token);
+            await PrepareLocalClient(local, token);
+            var session = await LocalPlaySession.Start(root, Dotnet, null, progress, clientArguments ?? [], token, endpoint);
+            return new JoinedClient(session, clientLock);
+        }
+        catch { clientLock?.Dispose(); throw; }
+    }
+
+    Task PrepareLocalClient(LocalClientSettings settings, CancellationToken token)
+    {
+        string directory = File.Exists(Path.Combine(root, PlayerAssets.Client.Name)) ? root : Path.Combine(root, "downloads");
         return Task.Run(() => settings.Prepare(Client, directory, Path.Combine(Certificates, "evesharper-ca-cert.pem")), token);
     }
 
-    public async Task ApplyClientSettings(string? archives, CancellationToken token)
+    public async Task ApplyClientSettings(CancellationToken token)
     {
         string marker = Path.Combine(root, ".evesharper-world");
         if (!File.Exists(marker) || File.ReadAllText(marker) != "EveSharper world 1" || !Directory.Exists(Client))
             throw new InvalidOperationException("Choose an existing EveSharper world with an installed client.");
         using var operation = Lock();
         var local = LocalSettings ?? throw new InvalidOperationException("This server package does not select the local client profile.");
-        await PrepareLocalClient(local, archives, token);
+        await PrepareLocalClient(local, token);
     }
 
     async Task EnsureSupport(CancellationToken token)
     {
-        if (File.Exists(Dotnet) && File.Exists(PgCtl)) return;
-        progress.Report("Installing the local database and .NET runtime…");
+        if (File.Exists(Dotnet)) return;
+        progress.Report("Installing the .NET runtime…");
         string temp = Support + "." + Guid.NewGuid().ToString("N");
         try
         {
@@ -181,7 +395,19 @@ internal sealed class PlayerWorld
                     ?? throw new FileNotFoundException("This launcher build is missing its player support archive.") : File.OpenRead(supportZip);
                 ZipFile.ExtractToDirectory(input, temp);
                 token.ThrowIfCancellationRequested();
-                Directory.Move(temp, Support);
+                if (!Directory.Exists(Support)) Directory.Move(temp, Support);
+                else
+                {
+                    foreach (string file in Directory.EnumerateFiles(temp, "*", SearchOption.AllDirectories))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        string target = Path.Combine(Support, Path.GetRelativePath(temp, file));
+                        PlayerAssets.CheckClientPath(root, target);
+                        if (File.Exists(target)) continue;
+                        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                        File.Move(file, target);
+                    }
+                }
             }, token);
         }
         finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
@@ -193,10 +419,12 @@ internal sealed class PlayerWorld
         string path = Path.Combine(root, "login.dat");
         if (!File.Exists(path))
         {
+            if (File.Exists(Store) || Directory.Exists(PgData) || File.Exists(Path.Combine(root,DatabaseRecord)))
+                throw new IOException("Restore login.dat for this existing database before continuing.");
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             var keys = new Keys(Convert.ToHexString(RandomNumberGenerator.GetBytes(24)),
-                "Es!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant(), ((IPEndPoint)listener.LocalEndpoint).Port);
+                "Es1!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant(), ((IPEndPoint)listener.LocalEndpoint).Port);
             var secured = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(keys), null, DataProtectionScope.CurrentUser);
             string pending = path + "." + Guid.NewGuid().ToString("N");
             try { File.WriteAllBytes(pending, secured); File.Move(pending, path); }
@@ -223,10 +451,9 @@ internal sealed class PlayerWorld
         return info;
     }
 
-    Task<string> Tool(string runtime, string[] args, CancellationToken token, bool gamePassword = false)
+    Task<string> Tool(string runtime, string[] args, CancellationToken token)
     {
         var info = ServerCommand(Path.Combine(runtime, "EveSharper.Tools.dll"), args);
-        if (gamePassword) info.Environment["EVESHARPER_EVE_PASSWORD"] = ReadKeys().Game;
         return Run(info, token);
     }
 
@@ -245,25 +472,64 @@ internal sealed class PlayerWorld
     }
 
     bool ownsRunningDatabase;
-    Task<string> StopDatabase() => Run(Command(PgCtl, "stop", "-m", "fast", "-w", "-D", PgData), CancellationToken.None);
+    string? probedRuntime, databaseOwner;
+    bool packageManagesDatabase;
+    const string DatabaseRecord = "postgres-world.json";
 
-    async Task<bool> StartDatabase(CancellationToken token)
+    internal static string? SavedDatabaseMode(string folder) => SetupRemoval.SavedDatabaseMode(folder);
+
+    async Task<bool> CheckDatabaseMode(string? mode, CancellationToken token)
     {
-        var keys = ReadKeys();
-        if (!File.Exists(Path.Combine(PgData, "PG_VERSION")))
+        string runtime = Active().Runtime;
+        if (runtime != probedRuntime)
         {
-            progress.Report("Initializing a private PostgreSQL database…");
-            string temp = PgData + "." + Guid.NewGuid().ToString("N");
-            string passFile = Path.Combine(Path.GetTempPath(), $"evesharper-init-{Guid.NewGuid():N}.txt");
-            try
+            using var config = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(runtime, "appsettings.json")));
+            if (config.RootElement.TryGetProperty("Launcher", out var launcher) && launcher.TryGetProperty("WorldDatabaseProtocol", out var protocol))
             {
-                using (var pw = new StreamWriter(new FileStream(passFile, FileMode.CreateNew))) pw.WriteLine(keys.Db);
-                await Run(Command(Path.Combine(Path.GetDirectoryName(PgCtl)!, "initdb.exe"), "-D", temp,
-                    "-U", "evesharper", "--auth=scram-sha-256", "--encoding=UTF8", "--locale=C", "--pwfile=" + passFile), token);
-                Directory.Move(temp, PgData);
+                if (!protocol.TryGetInt32(out int version) || version != 1)
+                    throw new InvalidDataException("This server package requires a newer launcher for database setup.");
+                packageManagesDatabase = true;
             }
-            finally { File.Delete(passFile); if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+            else
+            {
+                // Unmodified upstream Tools advertises its commands; older player builds have no database commands.
+                var info = Command(Dotnet, Path.Combine(runtime, "EveSharper.Tools.dll"));
+                info.Environment["DOTNET_ROOT"] = Path.GetDirectoryName(Dotnet)!;
+                string usage = await Run(info, token);
+                packageManagesDatabase = usage.Contains("database start [portable|docker]", StringComparison.Ordinal);
+            }
+            probedRuntime = runtime;
         }
+        var saved = SavedDatabaseMode(root);
+        if (saved != null && mode != null && saved != mode)
+            throw new InvalidOperationException($"This world already uses {saved} PostgreSQL. Choose a new folder for a different database.");
+        if (!packageManagesDatabase && (mode == "docker" || saved != "portable" || !File.Exists(PgCtl) ||
+            File.Exists(Path.Combine(root, DatabaseRecord))))
+            throw new InvalidOperationException("This server package cannot create a database. Place a Sharper release with database setup in your install folder.");
+        return packageManagesDatabase;
+    }
+
+    Task<string> StopDatabase() => databaseOwner is { } runtime
+        ? Tool(runtime, ["database", "stop", root], CancellationToken.None)
+        : Run(Command(PgCtl, "stop", "-m", "fast", "-w", "-D", PgData), CancellationToken.None);
+
+    async Task<bool> StartDatabase(CancellationToken token, string? mode = null)
+    {
+        if (await CheckDatabaseMode(mode, token))
+        {
+            string runtime = probedRuntime!;
+            var args = mode == null ? new[] { "database", "start", root } : ["database", "start", mode, root];
+            token.ThrowIfCancellationRequested();
+            string result = await Tool(runtime, args, CancellationToken.None);
+            if (result == "already-running") return false;
+            if (result != "started") throw new InvalidDataException("Sharper did not confirm database startup.");
+            databaseOwner = runtime;
+            if (token.IsCancellationRequested) { await StopDatabase(); token.ThrowIfCancellationRequested(); }
+            return true;
+        }
+        // Existing pre-package worlds keep their original binaries until their server is updated.
+        databaseOwner = null;
+        var keys = ReadKeys();
         var status = Command(PgCtl, "status", "-D", PgData);
         status.RedirectStandardOutput = status.RedirectStandardError = true;
         using var check = Process.Start(status)!;
@@ -300,7 +566,7 @@ internal sealed class PlayerWorld
     }
 
     public async Task Start(bool openClient, CancellationToken token, IPAddress? bindAddress = null,
-        IReadOnlyList<string>? clientArguments = null)
+        IReadOnlyList<string>? clientArguments = null, IPAddress? shareAddress = null)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         if (!Ready) throw new InvalidOperationException("Finish world setup before playing.");
@@ -319,7 +585,7 @@ internal sealed class PlayerWorld
             try
             {
                 var build = Active();
-                if (local != null) await PrepareLocalClient(local, null, token);
+                if (local != null) await PrepareLocalClient(local, token);
                 int[] requiredPorts = local != null ? RelayWire.Ports :
                     [443, 5222, 26000, 26001, 26002, 26003, 26004];
                 var busy = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
@@ -328,6 +594,8 @@ internal sealed class PlayerWorld
                     .Select(ep => ep.Port).Distinct().Order().ToArray();
                 if (busy.Length != 0) throw new IOException("Another service is using local ports " + string.Join(", ", busy) + ". Close the other server before pressing Play.");
                 ownsRunningDatabase = await StartDatabase(token);
+                if ((await ListAccounts(build, token)).Length == 0)
+                    throw new InvalidOperationException("Create a game account under Accounts before starting this world.");
                 var info = HostInfo(build, false);
                 info.Environment["EveSharper__GameBindHost"] = address.ToString();
                 info.Environment["EveSharper__ChatBindHost"] = address.ToString();
@@ -350,6 +618,11 @@ internal sealed class PlayerWorld
                 host.Start(); host.BeginOutputReadLine(); host.BeginErrorReadLine();
                 await ready.Task.WaitAsync(TimeSpan.FromMinutes(3), token);
                 hostAddress = address;
+                if (shareAddress != null && local != null)
+                {
+                    gateway = new WorldGateway(shareAddress, 26000, local.CryptoPack);
+                    SharedAddress = $"{shareAddress}:26000";
+                }
             }
             catch
             {
@@ -382,6 +655,7 @@ internal sealed class PlayerWorld
     {
         try
         {
+            if (gateway != null) { await gateway.DisposeAsync(); gateway = null; SharedAddress = null; }
             if (SupportsLocalPlay && localSession != null)
             {
                 var session = localSession;
@@ -410,8 +684,8 @@ internal sealed class PlayerWorld
     public Task<string> SeedMarket(CancellationToken token) => OfflineTool((build) =>
         ["seed-market", Store, Cache(build.Version)], token);
 
-    public Task Import(string snapshot, CancellationToken token) => OfflineTool(build =>
-        ["import-transfer", Store, "pilot", Cache(build.Version), Path.GetFullPath(snapshot)], token);
+    public Task Import(string account, string snapshot, CancellationToken token) => OfflineTool(build =>
+        ["import-transfer", Store, account, Cache(build.Version), Path.GetFullPath(snapshot)], token);
 
     async Task<string> OfflineTool(Func<(Version Version, string Runtime),string[]> arguments, CancellationToken token)
     {

@@ -134,11 +134,43 @@ internal static class PlayerAssets
         finally { File.Delete(partial); }
     }
 
-    public static void CheckInstallSpace(string world, string? sources)
+    internal static string ClientIn(string root)
     {
-        if (Directory.Exists(Path.Combine(world, "client"))) return;
-        long bytes = 52_452_111_953; // Expanded size of the pinned client archive.
-        foreach (var archive in new[] { Client, Sde })
+        foreach (var name in new[] { "client", "EVE Online - 3724492", "." })
+        {
+            string path = Path.GetFullPath(Path.Combine(root, name));
+            if (MatchesBuild(path)) return path;
+        }
+        return Path.Combine(root, "client");
+    }
+    internal static bool HasClient(string folder)
+    {
+        string tq = Path.Combine(folder, "tq");
+        return MatchesBuild(folder) && File.Exists(Path.Combine(tq,"bin64","exefile.exe")) &&
+            File.Exists(Path.Combine(tq,"bin64","blue.dll")) && File.Exists(Path.Combine(tq,"bin64","cacert.pem")) &&
+            File.Exists(Path.Combine(tq,"bin64","launchdarkly_stackless_client_sdk.pyd")) &&
+            File.Exists(Path.Combine(tq,"bin64","packages","certifi","cacert.pem")) && File.Exists(Path.Combine(tq,"code.ccp")) && File.Exists(Path.Combine(folder,"index_tranquility.txt")) &&
+            Directory.Exists(Path.Combine(folder,"ResFiles"));
+    }
+
+    internal static bool CanRepairMissingBuild(string root, string client) =>
+        SetupRemoval.Claimed(root) && !File.Exists(Path.Combine(client, "tq", "start.ini")) &&
+        (SetupRemoval.Removed(root, false) || SetupRemoval.HasServer(root) || File.Exists(Path.Combine(root, "client-installed")));
+
+    internal static bool MatchesBuild(string folder)
+    {
+        string ini = Path.Combine(folder,"tq","start.ini");
+        CheckClientPath(folder, ini);
+        if (!File.Exists(ini)) return false;
+        return new FileInfo(ini).Length < 65536 && File.ReadLines(ini).Any(line => line.Split('=', 2, StringSplitOptions.TrimEntries) is [var key, "3724492"] &&
+            key.Equals("build", StringComparison.OrdinalIgnoreCase));
+    }
+
+    public static void CheckInstallSpace(string world, string? sources, bool clientOnly = false)
+    {
+        if (HasClient(ClientIn(world))) return;
+        long bytes = MatchesBuild(ClientIn(world)) || CanRepairMissingBuild(world, ClientIn(world)) ? 0 : 52_452_111_953; // Expanded size of the pinned client archive.
+        foreach (var archive in clientOnly ? new[] { Client } : new[] { Client, Sde })
             if (!File.Exists(Path.Combine(world, "downloads", archive.Name)) &&
                 (sources == null || !File.Exists(Path.Combine(sources, archive.Name))))
                 bytes += archive.Bytes;
@@ -185,9 +217,34 @@ internal static class PlayerAssets
     }
 
     // Called with a hash-verified archive. Extract only into a new launcher-owned directory.
-    public static void ExtractClient(string zip, string folder, IProgress<string> progress, CancellationToken token)
+    public static void ExtractClient(string zip, string folder, IProgress<string> progress, CancellationToken token, bool restoreMissingBuild = false)
     {
-        if (Directory.Exists(folder)) throw new IOException("The client destination already exists.");
+        if (Directory.Exists(folder))
+        {
+            if (!MatchesBuild(folder) && !restoreMissingBuild) throw new IOException("The existing client does not identify itself as build 3724492.");
+            using var verified = ZipFile.OpenRead(zip);
+            var missing = new List<(ZipArchiveEntry Entry,string Target)>();
+            const string top = "EVE Online - 3724492/";
+            foreach (var e in verified.Entries)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!e.FullName.StartsWith(top, StringComparison.Ordinal)) throw new InvalidDataException("Unexpected client archive layout.");
+                if (e.Name.Length == 0) continue;
+                string target = Path.GetFullPath(Path.Combine(folder, e.FullName[top.Length..]));
+                CheckClientPath(folder, target);
+                if (!File.Exists(target)) missing.Add((e, target));
+            }
+            RequireSpace(folder, missing.Sum(pair => pair.Entry.Length));
+            foreach (var (entry,target) in missing)
+            {
+                token.ThrowIfCancellationRequested();
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                string temp = target + "." + Guid.NewGuid().ToString("N") + ".partial";
+                try { entry.ExtractToFile(temp); File.Move(temp,target); }
+                finally { File.Delete(temp); }
+            }
+            return;
+        }
         using var archive = ZipFile.OpenRead(zip);
         RequireSpace(Path.GetDirectoryName(folder)!, archive.Entries.Sum(e => e.Length));
         string staged = folder + "." + Guid.NewGuid().ToString("N");

@@ -16,7 +16,8 @@ internal sealed class LocalProxy : IAsyncDisposable
     readonly CancellationTokenSource stop = new();
     readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly HashSet<Task> clients = [];
-    readonly Process server;
+    readonly Process? server;
+    readonly WorldEndpoint? remote;
     readonly string folder;
     readonly Task accepting;
     internal string Endpoint { get; }
@@ -25,9 +26,11 @@ internal sealed class LocalProxy : IAsyncDisposable
     [DllImport("kernel32",CharSet=CharSet.Unicode)]
     static extern uint GetShortPathNameW(string path,StringBuilder output,uint length);
 
-    internal LocalProxy(SecurityIdentifier sid,Process server)
+    internal LocalProxy(SecurityIdentifier sid,Process? server, WorldEndpoint? remote)
     {
         this.server = server;
+        this.remote = remote;
+        if (server == null && remote == null) throw new ArgumentException("Missing world endpoint.");
         folder = Directory.CreateTempSubdirectory("es-").FullName;
         Endpoint = Path.Combine(folder,"s");
         try
@@ -120,12 +123,18 @@ internal sealed class LocalProxy : IAsyncDisposable
                 await wire.ReadAsync(new byte[1],token).ConfigureAwait(false);
                 return;
             }
-            if (!RelayWire.Ports.Contains(port) || server.HasExited) return;
+            if (!RelayWire.Ports.Contains(port) || server?.HasExited == true) return;
+            if (remote != null)
+            {
+                using var connection = await remote.Open(port, timeout.Token).ConfigureAwait(false);
+                await WorldEndpoint.Pump(wire, connection, token).ConfigureAwait(false);
+                return;
+            }
             using var upstream = new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp) { NoDelay=true };
             await upstream.ConnectAsync(RelayWire.HostAddress,port,timeout.Token).ConfigureAwait(false);
             await RelayWire.Bridge(ipc,upstream,token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException or InvalidOperationException) { }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException or InvalidOperationException or System.Security.Authentication.AuthenticationException) { }
     }
 
     void CleanEndpoint()

@@ -20,6 +20,8 @@ internal sealed record PreparedPilot(Selection Identity, JsonElement Character, 
     public string ItemsDisplay => Unavailable.Contains("assets") ? "—" : ItemCount.ToString();
     public string ImplantsDisplay => Unavailable.Contains("implants") ? "—" : ImplantCount.ToString();
     public string BlueprintsDisplay => Unavailable.Contains("blueprints") ? "—" : BlueprintCount.ToString();
+    public string SkillsAndItems => $"Skills {SkillsDisplay}   ·   Items {ItemsDisplay}";
+    public string ImplantsAndBlueprints => $"Implants {ImplantsDisplay}   ·   Blueprints {BlueprintsDisplay}";
     public string SourceName => Origin?.Label ?? "";
     public string Name => Identity.Name;
     public string Account => Identity.Account;

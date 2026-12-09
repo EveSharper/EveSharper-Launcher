@@ -35,6 +35,28 @@ var directory = Directory.CreateTempSubdirectory("evesharper-feed-");
 try
 {
     LocalClientSettingsChecks.Run(directory.FullName);
+    if (OperatingSystem.IsWindows()) SetupRemovalChecks.Run(directory.FullName);
+    const string launcherTag = "launcher-v9.9.9";
+    var launcherBytes = "unpublished-test-fixture"u8.ToArray();
+    files["/repos/community/launcher/releases/tags/" + launcherTag] = JsonSerializer.SerializeToUtf8Bytes(new {
+        draft = false, prerelease = false, tag_name = launcherTag,
+        assets = new[] { new { name = ServerFeed.LauncherFile, state = "uploaded", size = launcherBytes.Length,
+            browser_download_url = $"https://github.com/{repository}/releases/download/{launcherTag}/{ServerFeed.LauncherFile}",
+            digest = "sha256:" + Convert.ToHexString(SHA256.HashData(launcherBytes)).ToLowerInvariant() } }
+    });
+    files[ServerFeed.LauncherFile] = launcherBytes;
+    var launcher = await feed.NewLauncher(version, default) ?? throw new Exception("Launcher update missing");
+    if (launcher.Version != new Version(9,9,9) || await feed.NewLauncher(launcher.Version,default) != null ||
+        await feed.NewLauncher(new Version(10,0,0),default) != null) throw new Exception("Launcher version selection failed");
+    string exe = Path.Combine(directory.FullName, ServerFeed.LauncherFile);
+    await feed.DownloadLauncher(launcher,exe,default);
+    if (!File.ReadAllBytes(exe).SequenceEqual(launcherBytes)) throw new Exception("Incorrect launcher download");
+    File.Delete(exe);
+    files[ServerFeed.LauncherFile] = new byte[launcherBytes.Length];
+    try { await feed.DownloadLauncher(launcher,exe,default); throw new Exception("Accepted altered launcher"); }
+    catch (InvalidDataException) { }
+    if (File.Exists(exe)) throw new Exception("Retained rejected launcher");
+
     var output = Path.Combine(directory.FullName, filename);
     await feed.Download(version, output, default);
     if (!File.ReadAllBytes(output).SequenceEqual(bytes)) throw new Exception("Wrong downloaded bytes");
@@ -88,8 +110,20 @@ try
     using var offlineHttp = new HttpClient(new NoNetwork());
     var offlineFeed = new ServerFeed(offlineHttp, repository, repositoryId, signer.ExportSubjectPublicKeyInfoPem());
     var release = offlineFeed.OpenLocal(localZip);
+    var looseWorld = Path.Combine(directory.FullName, "existing-world");
+    var looseRuntime = Path.Combine(looseWorld,"server");
+    ZipFile.ExtractToDirectory(localZip,looseRuntime);
+    var looseInstallation = new ServerInstallation(looseRuntime);
+    await looseInstallation.AdoptVerifiedZip(looseRuntime, release.Version, release.Copy, default);
+    if (looseInstallation.Read() is not { } adopted || looseInstallation.Runtime(adopted.Folder) != looseRuntime ||
+        Directory.Exists(Path.Combine(looseRuntime,"versions"))) throw new Exception("Existing server was duplicated.");
+
     await offlineInstall.Install(release.Version,release.Copy,default);
     if (offlineInstall.Read()?.Version != newer) throw new Exception("Offline install failed");
+    File.Delete(Path.Combine(offlineInstall.Runtime(offlineInstall.Read()!.Folder), "EveSharper.Tools.dll"));
+    if (offlineInstall.Read() != null) throw new Exception("Partial server marked ready");
+    await offlineInstall.Install(release.Version,release.Copy,default);
+    if (offlineInstall.Read()?.Version != newer) throw new Exception("Signed same-version repair failed");
     File.WriteAllBytes(localZip,[0]);
     try { await release.Copy(output,default); throw new Exception("Accepted altered local ZIP"); }
     catch (InvalidDataException) { }
@@ -104,7 +138,7 @@ static byte[] Archive(string? extra = null, bool includeHost = true)
     using var stream = new MemoryStream();
     using (var zip = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
     {
-        var names = new List<string> { "EveSharper.Host.dll", "EveSharper.Host.deps.json", "EveSharper.Host.runtimeconfig.json", "runtimes/win/lib/mock.dll" };
+        var names = new List<string> { "EveSharper.Tools.dll", "appsettings.json", "EveSharper.Host.dll", "EveSharper.Host.deps.json", "EveSharper.Host.runtimeconfig.json", "runtimes/win/lib/mock.dll" };
         if (includeHost) names.Add("EveSharper.Host.exe");
         if (extra != null) names.Add(extra);
         foreach (var name in names)
@@ -131,7 +165,7 @@ sealed class Fixture(Dictionary<string, byte[]> files) : HttpMessageHandler
             throw new Exception("Unexpected credentials or transport");
         var key = uri.Host switch {
             "api.github.com" => uri.AbsolutePath,
-            "github.com" when uri.AbsolutePath.StartsWith("/community/launcher/releases/download/server-v") => uri.Segments[^1],
+            "github.com" when (uri.AbsolutePath.StartsWith("/community/launcher/releases/download/server-v") || uri.AbsolutePath.StartsWith("/community/launcher/releases/download/launcher-v")) => uri.Segments[^1],
             _ => throw new Exception("Unexpected download destination")
         };
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(files[key]) });

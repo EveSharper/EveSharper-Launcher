@@ -1,9 +1,28 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="EveSharper.Launcher.App" RequestedThemeVariant="Dark">
+    <Application.Resources>
+        <SolidColorBrush x:Key="SelectionInk" Color="#171A1D"/>
+        <StaticResource x:Key="CheckBoxCheckGlyphForegroundChecked" ResourceKey="SelectionInk"/>
+        <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPointerOver" ResourceKey="SelectionInk"/>
+        <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPressed" ResourceKey="SelectionInk"/>
+        <StaticResource x:Key="RadioButtonCheckGlyphFill" ResourceKey="SelectionInk"/>
+        <StaticResource x:Key="RadioButtonCheckGlyphFillPointerOver" ResourceKey="SelectionInk"/>
+        <StaticResource x:Key="RadioButtonCheckGlyphFillPressed" ResourceKey="SelectionInk"/>
+    </Application.Resources>
     <Application.Styles>
-        <FluentTheme/>
+        <FluentTheme>
+            <FluentTheme.Palettes>
+                <ColorPaletteResources x:Key="Dark" Accent="#B9A990"/>
+            </FluentTheme.Palettes>
+        </FluentTheme>
         <StyleInclude Source="avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml"/>
         <StyleInclude Source="avares://EveSharper.Launcher/Transfer/ImporterTheme.axaml"/>
+        <Style Selector="TextBox">
+            <Setter Property="SelectionForegroundBrush" Value="{StaticResource SelectionInk}"/>
+        </Style>
+        <Style Selector="SelectableTextBlock">
+            <Setter Property="SelectionForegroundBrush" Value="{StaticResource SelectionInk}"/>
+        </Style>
     </Application.Styles>
 </Application>

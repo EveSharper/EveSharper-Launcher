@@ -20,9 +20,6 @@ RUNTIME_FILES = (
     (f"{RUNTIME}/aspnetcore/Runtime/10.0.14/aspnetcore-runtime-10.0.14-win-x64.zip",
      "f26712cbc7a0c3de6c78c78d2ec80f5a96e3da97f3ce67e964a66bc2d8638cf02f67113c28be5431b2739b29732d918bc3210064b52c845fe914e56fcd058acb"),
 )
-POSTGRES = ("https://repo.maven.apache.org/maven2/io/zonky/test/postgres/"
-            "embedded-postgres-binaries-windows-amd64/17.12.0/"
-            "embedded-postgres-binaries-windows-amd64-17.12.0.jar")
 EXE = "EveSharper.Launcher.exe"
 
 
@@ -53,9 +50,8 @@ def build(output, version):
                     raise ValueError(f"Microsoft runtime checksum mismatch for {archive.name}")
             with ZipFile(archive) as package:
                 package.extractall(work / "runtime")
-        fetch(POSTGRES, work / "postgres.jar")
         support = work / "player-support.zip"
-        run(sys.executable, ROOT / "tools/player-support.py", work / "runtime", work / "postgres.jar", support)
+        run(sys.executable, ROOT / "tools/player-support.py", work / "runtime", support)
         run("dotnet", "publish", "App/EveSharper.Launcher.csproj", "-c", "Release", "-r", "win-x64",
             "--self-contained", "true", "-o", work / "publish", "-p:PublishSingleFile=true",
             "-p:IncludeNativeLibrariesForSelfExtract=true", "-p:EnableCompressionInSingleFile=true",

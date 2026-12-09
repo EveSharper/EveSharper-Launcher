@@ -27,22 +27,39 @@ internal sealed class Choice(Source source,Login login, Pilot? pilot) : INotifyP
     public void Set(bool? value) {Checked=value; PropertyChanged?.Invoke(this,new(nameof(Checked)));}
 }
 
-public partial class MainWindow : Window
+public partial class MainWindow : Sheet
 {
     readonly List<Choice> rows=[];
     CancellationTokenSource? active;
     bool busy, reviewing;
     readonly ProbeOptions? options;
     internal RetailImport RetailService { get; set; } = RetailImport.Installed();
-    string browseFolder=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    string? browseFolder;
     internal ImportPreview? Prepared { get; private set; }
-    internal Func<string,CancellationToken,Task>? ImportPilot { get; set; }
+    internal Func<string,CancellationToken,Task>? ImportPilot { get; private set; }
+    internal Action? RequestAccount { get; set; }
+    internal bool HasPreview => ReviewFooter.IsVisible;
+    internal override bool CanDismiss => !committing;
+    bool committing;
+    internal bool ImportAttempted { get; private set; }
+    string? destination;
+    internal void SetDestination(string? login, Func<string,CancellationToken,Task>? import)
+    {
+        destination = login;
+        TitleText.IsVisible = login != null;
+        TitleText.Text = $"Destination account · {login}";
+        ImportPilot = import;
+        ImportButton.IsVisible = reviewing && (import != null || RequestAccount != null);
+        ImportButton.Content = import == null ? "Create account to import" : "Import to account";
+        UpdateFooter();
+    }
+    Shell Owner => (Shell)TopLevel.GetTopLevel(this)!;
     internal IReadOnlyList<Choice> Choices => rows;
     public MainWindow()
     {
         InitializeComponent();
         AddHandler(DragDrop.DropEvent, Dropped);
-        Closed += (_, _) => active?.Cancel();
+        DetachedFromVisualTree += (_, _) => active?.Cancel();
         Retail.IsEnabled = PlayerWorld.SupportsLocalPlay;
         if (!Retail.IsEnabled) ToolTip.SetTip(Retail, "Retail sign-in requires the Windows x64 EveConsole helper.");
     }
@@ -63,22 +80,45 @@ public partial class MainWindow : Window
     }
     void RowsVisible(bool show)
     {
-        ImportButton.IsVisible = reviewing && ImportPilot != null;
+        ImportButton.IsVisible = reviewing && (ImportPilot != null || RequestAccount != null);
+        ReviewFooter.IsVisible = show;
+        if (TopLevel.GetTopLevel(this) is Shell shell) shell.SizeSheet(this);
         EmptyBox.IsVisible = !show;
-        RosterGrid.IsVisible = show && !reviewing;
-        PreviewGrid.IsVisible = show && reviewing;
+        TableHost.IsVisible = show;
+        TableHost.Content = null;
+        TableHost.ContentTemplate = show ? (Avalonia.Controls.Templates.IDataTemplate)Resources[reviewing ? "PreviewTable" : "SourceTable"]! : null;
+        if (show) TableHost.Content = reviewing ? Prepared?.Pilots : rows;
     }
     void ErrorState(Exception ex)
     {
-        rows.Clear(); RosterGrid.ItemsSource=null; PreviewGrid.ItemsSource=null; Prepared=null; reviewing=false;
+        rows.Clear(); Prepared=null; reviewing=false;
         EmptyText.Text=ex.Message; Status.Text="Could not read the selection."; RowsVisible(false);
     }
-    async void BrowseClick(object sender,RoutedEventArgs args)
+    async void BrowseFilesClick(object? sender, RoutedEventArgs args) => await BrowseInputs(folders: false);
+    async void BrowseFoldersClick(object? sender, RoutedEventArgs args) => await BrowseInputs(folders: true);
+
+    async Task BrowseInputs(bool folders)
     {
-        var picker=new InputPicker(browseFolder);
-        if(!await picker.ShowDialog<bool>(this))return;
-        browseFolder=picker.CurrentFolder;
-        await OpenInputs(picker.SelectedPaths);
+        try
+        {
+            var storage = Owner.StorageProvider;
+            using var start = browseFolder == null ? null : await storage.TryGetFolderFromPathAsync(browseFolder);
+            IReadOnlyList<IStorageItem> items = folders
+                ? await storage.OpenFolderPickerAsync(new FolderPickerOpenOptions {
+                    Title = "Choose character folders", AllowMultiple = true, SuggestedStartLocation = start })
+                : await storage.OpenFilePickerAsync(new FilePickerOpenOptions {
+                    Title = "Choose character files", AllowMultiple = true, SuggestedStartLocation = start,
+                    FileTypeFilter = [new FilePickerFileType("Character data") {
+                        Patterns = ["*.json", "*.zip", "*.sqlite", "*.sqlite3", "*.db"] }, FilePickerFileTypes.All] });
+            string[] paths;
+            try { paths = items.Select(item => item.TryGetLocalPath()).OfType<string>().ToArray(); }
+            finally { foreach (var item in items) item.Dispose(); }
+            if (items.Count == 0 || TopLevel.GetTopLevel(this) == null) return;
+            if (paths.Length != items.Count) { Status.Text = "Choose files or folders stored on this device."; return; }
+            browseFolder = Path.GetDirectoryName(paths[0]) ?? paths[0];
+            await OpenInputs(paths);
+        }
+        catch (Exception ex) { Status.Text = ex.Message; }
     }
     async void Dropped(object? sender,DragEventArgs args)
     {
@@ -94,9 +134,9 @@ public partial class MainWindow : Window
     {
         if (busy || !PlayerWorld.SupportsLocalPlay) return;
         var op = Begin();
-        rows.Clear(); RosterGrid.ItemsSource = null; PreviewGrid.ItemsSource = null;
+        rows.Clear();
         FolderLabel.Text = "EVE Online · Tranquility"; ToolTip.SetTip(FolderLabel, null);
-        TitleText.Text = "Import characters"; Status.Text = "Getting the retail helper…";
+        Status.Text = "Getting the retail helper…";
         EmptyText.Text = "EVE Console will open sign-in in your browser.";
         Retail.IsEnabled = false; Browse.IsEnabled = false; DragDrop.SetAllowDrop(this, false);
         CancelRetail.IsVisible = true;
@@ -114,7 +154,7 @@ public partial class MainWindow : Window
         }
         if (result == null) return;
         await OpenInputs([result.Snapshot]);
-        if (result.Incomplete && rows.Count > 0 && FolderLabel.Text == result.Snapshot) {
+        if (result.Incomplete && rows.Count > 0 && Equals(ToolTip.GetTip(FolderLabel),result.Snapshot)) {
             scanNotes = "EVE returned an incomplete export. Preview the character to see the unavailable sections.";
             SetNotes(scanNotes); Status.Text += " · Incomplete export";
         }
@@ -128,9 +168,9 @@ public partial class MainWindow : Window
     internal Task OpenFolder(string folder)=>OpenInputs([folder]);
     internal async Task OpenInputs(string[] inputs)
     {
-        var op=Begin(); rows.Clear(); RosterGrid.ItemsSource=null; PreviewGrid.ItemsSource=null;
-        FolderLabel.Text=inputs.Length==1?inputs[0]:$"{inputs.Length} locations"; ToolTip.SetTip(FolderLabel, string.Join(Environment.NewLine,inputs));
-        scanNotes=""; TitleText.Text="Import characters"; Status.Text="Finding character data…"; EmptyText.Text="Looking for accounts and characters…";
+        var op=Begin(); rows.Clear();
+        FolderLabel.Text=inputs.Length==1?Path.GetFileName(Path.TrimEndingDirectorySeparator(inputs[0])):$"{inputs.Length} locations"; ToolTip.SetTip(FolderLabel, string.Join(Environment.NewLine,inputs));
+        scanNotes=""; Status.Text="Finding character data…"; EmptyText.Text="Looking for accounts and characters…";
         try {
             var found=await ImportCatalog.Find(inputs,op.Token,options);
             op.Token.ThrowIfCancellationRequested();
@@ -149,7 +189,7 @@ public partial class MainWindow : Window
                     op.Token.ThrowIfCancellationRequested();
                     Status.Text="Reading "+src.Label+"…";
                     try {
-                        var accounts=await src.Format.Roster(src,op.Token);
+                        var accounts=await Task.Run(() => src.Format.Roster(src,op.Token), op.Token);
                         op.Token.ThrowIfCancellationRequested();
                         foreach(var login in accounts)
                         {
@@ -160,9 +200,11 @@ public partial class MainWindow : Window
                     catch(Exception ex) when(!op.IsCancellationRequested)
                     { notes.Add(src.Label+" could not be read: "+ex.Message); }
                 }
-                RosterGrid.ItemsSource=rows; RowsVisible(rows.Count>0);
+                RowsVisible(rows.Count>0);
                 EmptyText.Text=notes.Count>0?"No accounts could be loaded.":"The detected saves have no player accounts.";
-                Status.Text=$"{rows.Count(r=>r.Pilot==null)} accounts · {rows.Count(r=>r.Pilot!=null)} characters";
+                int accountCount = rows.Count(row => row.Pilot == null);
+                int characterCount = rows.Count - accountCount;
+                Status.Text = $"{accountCount} account{(accountCount == 1 ? "" : "s")} · {characterCount} character{(characterCount == 1 ? "" : "s")}";
                 scanNotes=string.Join(Environment.NewLine,notes);
                 SetNotes(scanNotes);
                 SelectionTools.IsVisible = rows.Any(c=>c.Pilot!=null);
@@ -189,7 +231,7 @@ public partial class MainWindow : Window
     void UpdateFooter()
     {
         if(busy) return;
-        if(reviewing) {Action.Content="Back to selection"; Action.IsEnabled=true; Footer.Text=ImportPilot == null ? "Preview · Set up and stop the local server to import." : "Destination account · pilot"; return;}
+        if(reviewing) {Action.Content="Back to selection"; Action.IsEnabled=true; Footer.Text=ImportPilot == null ? RequestAccount != null ? "Create your local login to receive the selected characters." : "Install a hosted world or stop its server to import." : $"{Prepared?.Pilots.Count ?? 0} selected"; return;}
         var chosen=rows.Where(c=>c.Pilot!=null && c.Checked==true).ToList();
         int accounts=chosen.Select(c=>(c.Source,c.Login.Id)).Distinct().Count();
         Footer.Text=chosen.Count==0?"No characters selected":$"{chosen.Count} selected · {accounts} account{(accounts==1?"":"s")}";
@@ -198,17 +240,19 @@ public partial class MainWindow : Window
     async void ActionClick(object sender,RoutedEventArgs args) => await PreviewOrBack();
     async void ImportClick(object sender, RoutedEventArgs args)
     {
-        if (busy || Prepared == null || ImportPilot == null) return;
+        if (busy || Prepared == null) return;
+        var import = ImportPilot;
+        if (import == null) { RequestAccount?.Invoke(); return; }
         var pilots = Prepared.Pilots.ToArray();
-        if (!await Dialogs.Confirm(this, "Character transfer", $"Import {pilots.Length} selected character(s) into the local pilot account?")) return;
+        if (!await Dialogs.Confirm(Owner, "Character transfer", $"Import {pilots.Length} selected character(s) into '{destination}'?")) return;
         string? world = null;
         if (pilots.Any(p => p.RetailEndpoints == null))
         {
-            world = await Dialogs.Prompt(this, "Source world", "Name this source world. Use the same name when importing from this save again.");
+            world = await Dialogs.Prompt(Owner, "Source world", "Name this source world. Use the same name when importing from this save again.");
             if (string.IsNullOrWhiteSpace(world)) return;
         }
         using var op = new CancellationTokenSource();
-        active = op; busy = true; IsEnabled = false;
+        active = op; busy = true; committing = true; IsEnabled = false;
         int completed = 0;
         try
         {
@@ -219,21 +263,22 @@ public partial class MainWindow : Window
                 try
                 {
                     await File.WriteAllBytesAsync(path, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(snapshot), op.Token);
-                    await ImportPilot(path, op.Token); completed++;
+                    ImportAttempted = true;
+                    await import(path, op.Token); completed++;
                 }
                 finally { File.Delete(path); }
             }
             Status.Text = $"Verified {completed} imported character(s) in your local world.";
         }
         catch (Exception ex) { Status.Text = $"{completed} of {pilots.Length} completed. {ex.Message}"; }
-        finally { active = null; busy = false; IsEnabled = true; }
+        finally { active = null; busy = false; committing = false; IsEnabled = true; }
     }
     internal async Task PreviewOrBack()
     {
         if(busy) return;
         if(reviewing)
         {
-            reviewing=false; Prepared=null; PreviewGrid.ItemsSource=null; TitleText.Text="Import characters"; Status.Text="Choose accounts or individual characters.";SetNotes(scanNotes);
+            reviewing=false; Prepared=null; Status.Text="Choose accounts or individual characters.";SetNotes(scanNotes);
             Action.Content="Preview selected"; SelectionTools.IsVisible = true; RowsVisible(true); UpdateFooter();return;
         }
         var chosen=rows.Where(c=>c.Pilot!=null && c.Checked==true).GroupBy(c=>c.Source).ToList();
@@ -244,12 +289,12 @@ public partial class MainWindow : Window
             foreach(var group in chosen)
             {
                 var selection=group.Select(c=>new Selection(c.Pilot!.Id,c.Login.Id,c.Login.Username,c.Pilot.Name)).ToList();
-                var part=await group.Key.Format.Prepare(group.Key,selection,op.Token);
+                var part=await Task.Run(() => group.Key.Format.Prepare(group.Key,selection,op.Token), op.Token);
                 op.Token.ThrowIfCancellationRequested();
                 batch.Pilots.AddRange(part.Pilots);
                 batch.MissingSections.AddRange(part.MissingSections.Select(s=>group.Key.Label+" · "+s));
             }
-            Prepared=batch; reviewing=true; PreviewGrid.ItemsSource=batch.Pilots; RowsVisible(true); TitleText.Text="Character preview";
+            Prepared=batch; reviewing=true; RowsVisible(true);
             Status.Text=batch.MissingSections.Count>0?"Some sections are unavailable. Review the import details below.":"Selected gameplay records loaded.";
             SetNotes(string.Join(Environment.NewLine,batch.MissingSections));
         }

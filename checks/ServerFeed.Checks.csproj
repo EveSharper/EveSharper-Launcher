@@ -9,6 +9,7 @@
     <Compile Include="../App/ServerFeed.cs" Link="ServerFeed.cs" />
     <Compile Include="../App/ServerInstallation.cs" Link="ServerInstallation.cs" />
     <Compile Include="../App/LocalClientSettings.cs" Link="LocalClientSettings.cs" />
+    <Compile Include="../App/SetupRemoval.cs" Link="SetupRemoval.cs" />
     <Compile Include="../App/PlayerAssets.cs" Link="PlayerAssets.cs" />
   </ItemGroup>
 </Project>

@@ -18,6 +18,9 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
         AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false
     });
     static readonly Regex StableTag = new(@"^server-v((?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2})$");
+    static readonly Regex LauncherTag = new(@"^launcher-v((?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2})\z");
+    internal sealed record LauncherAsset(Version Version, long Size, string Digest);
+    internal const string LauncherFile = "EveSharper.Launcher.exe";
     record Channel(string Repository, long RepositoryId);
     record Manifest(int Schema, string Product, string Repository, long RepositoryId, string Version,
         string Platform, string Tag, string Filename, long Bytes, string Sha256);
@@ -97,7 +100,8 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
         return true;
     }
 
-    public async Task<Version?> Latest(CancellationToken token)
+    public Task<Version?> Latest(CancellationToken token) => Latest(StableTag, token);
+    async Task<Version?> Latest(Regex tags, CancellationToken token)
     {
         if (!await CheckRepository(token)) return null;
         Version? newest = null;
@@ -108,12 +112,39 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
             foreach (var release in document.RootElement.EnumerateArray())
             {
                 if (release.GetProperty("draft").GetBoolean() || release.GetProperty("prerelease").GetBoolean()) continue;
-                var match = StableTag.Match(release.GetProperty("tag_name").GetString() ?? "");
+                var match = tags.Match(release.GetProperty("tag_name").GetString() ?? "");
                 if (match.Success && Version.TryParse(match.Groups[1].Value, out var version) && (newest == null || version > newest))
                     newest = version;
             }
             if (document.RootElement.GetArrayLength() < 100) return newest;
         }
+    }
+
+    internal async Task<LauncherAsset?> NewLauncher(Version current, CancellationToken token)
+    {
+        if (repositoryId <= 0) throw new InvalidDataException("Missing launcher release repository ID.");
+        var version = await Latest(LauncherTag, token);
+        if (version == null || version <= current) return null;
+        string tag = "launcher-v" + version;
+        using var release = await Get(new($"https://api.github.com/repos/{repository}/releases/tags/{tag}"), token);
+        using var doc = JsonDocument.Parse(await Bytes(release, 2 * 1024 * 1024, token));
+        var root = doc.RootElement;
+        if (root.GetProperty("draft").GetBoolean() || root.GetProperty("prerelease").GetBoolean() || root.GetProperty("tag_name").GetString() != tag)
+            throw new InvalidDataException("The launcher release changed.");
+        var asset = root.GetProperty("assets").EnumerateArray().Single(a => a.GetProperty("name").GetString() == LauncherFile);
+        var digest = asset.GetProperty("digest").GetString();
+        long size = asset.GetProperty("size").GetInt64();
+        if (asset.GetProperty("state").GetString() != "uploaded" || size is <= 0 or > MaxPackage ||
+            asset.GetProperty("browser_download_url").GetString() != $"{ReleasePage}/download/{tag}/{LauncherFile}" ||
+            digest == null || !Regex.IsMatch(digest, @"^sha256:[0-9a-f]{64}\z"))
+            throw new InvalidDataException("GitHub did not provide a verified launcher asset.");
+        return new(version, size, digest[7..]);
+    }
+
+    internal async Task DownloadLauncher(LauncherAsset asset, string destination, CancellationToken token)
+    {
+        using var response = await Get(new($"{ReleasePage}/download/launcher-v{asset.Version}/{LauncherFile}"),token);
+        await WriteVerified(response,asset.Size,asset.Digest,destination,token);
     }
 
     public async Task Download(Version version, string destination, CancellationToken token)
@@ -128,7 +159,7 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
         var sig = await Bytes(signature, 256, token);
         var m = VerifiedManifest(bytes, sig, version);
         using var package = await Get(Asset(name), token);
-        await WriteVerified(package, m, destination, token);
+        await WriteVerified(package, m.Bytes, m.Sha256, destination, token);
     }
 
     Manifest VerifiedManifest(byte[] bytes, byte[] sig, Version? selected)
@@ -167,12 +198,12 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
         async Task Copy(string destination, CancellationToken token)
         {
             using var local = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(File.OpenRead(zip)) };
-            await WriteVerified(local, m, destination, token);
+            await WriteVerified(local, m.Bytes, m.Sha256, destination, token);
         }
         return (Version.Parse(m.Version), Copy);
     }
 
-    static async Task WriteVerified(HttpResponseMessage package, Manifest m, string destination, CancellationToken token)
+    static async Task WriteVerified(HttpResponseMessage package, long size, string sha256, string destination, CancellationToken token)
     {
         string path = Path.GetFullPath(destination);
         string temp = Path.Combine(Path.GetDirectoryName(path)!, $".evesharper-{Guid.NewGuid():N}.partial");
@@ -181,12 +212,12 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
         {
             await using (file)
             {
-                if (await CopyLimited(package, file, m.Bytes, token) != m.Bytes)
-                    throw new InvalidDataException("The server download is incomplete.");
+                if (await CopyLimited(package, file, size, token) != size)
+                    throw new InvalidDataException("The release download is incomplete.");
                 file.Position = 0;
                 var digest = await SHA256.HashDataAsync(file, token);
-                if (!CryptographicOperations.FixedTimeEquals(digest, Convert.FromHexString(m.Sha256)))
-                    throw new InvalidDataException("The downloaded server failed the integrity check.");
+                if (!CryptographicOperations.FixedTimeEquals(digest, Convert.FromHexString(sha256)))
+                    throw new InvalidDataException("The downloaded release failed the integrity check.");
             }
             token.ThrowIfCancellationRequested();
             File.Move(temp, path);

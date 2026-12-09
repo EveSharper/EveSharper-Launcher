@@ -16,9 +16,10 @@ internal sealed class LocalPlaySession : IAsyncDisposable
     readonly Process relay;
     readonly Process game;
     readonly Task lifetime;
+    internal Task Completion => lifetime;
     internal bool Playing => !lifetime.IsCompleted && !game.HasExited && !relay.HasExited;
 
-    LocalPlaySession(AppContainer container, LocalProxy proxy, Process relay, Process game, Process server)
+    LocalPlaySession(AppContainer container, LocalProxy proxy, Process relay, Process game, Process? server)
     {
         this.container = container;
         this.proxy = proxy;
@@ -27,13 +28,13 @@ internal sealed class LocalPlaySession : IAsyncDisposable
         lifetime = Monitor(server);
     }
 
-    async Task Monitor(Process server)
+    async Task Monitor(Process? server)
     {
         using var cancel = new CancellationTokenSource();
         try
         {
             await Task.WhenAny(game.WaitForExitAsync(cancel.Token), relay.WaitForExitAsync(cancel.Token),
-                server.WaitForExitAsync(cancel.Token)).ConfigureAwait(false);
+                server?.WaitForExitAsync(cancel.Token) ?? Task.Delay(Timeout.Infinite, cancel.Token)).ConfigureAwait(false);
         }
         finally
         {
@@ -82,10 +83,10 @@ internal sealed class LocalPlaySession : IAsyncDisposable
         return folder;
     }
 
-    internal static async Task<LocalPlaySession> Start(string world, string dotnet, Process server,
-        IProgress<string> progress, IReadOnlyList<string> extraArguments, CancellationToken token)
+    internal static async Task<LocalPlaySession> Start(string world, string dotnet, Process? server,
+        IProgress<string> progress, IReadOnlyList<string> extraArguments, CancellationToken token, WorldEndpoint? remote = null)
     {
-        string client = Path.Combine(world, "client");
+        string client = PlayerAssets.ClientIn(world);
         string tq = Path.Combine(client, "tq");
         string relayDir = InstallRelay(world);
         string relayDll = Path.Combine(relayDir, "EveSharper.LocalRelay.dll");
@@ -97,10 +98,19 @@ internal sealed class LocalPlaySession : IAsyncDisposable
             progress.Report("Preparing Windows isolation for this EVE client…");
             await Task.Run(() =>
             {
-                foreach (string dir in new[] { relayDir, Path.GetDirectoryName(dotnet)!, client })
+                bool loose = Path.GetFullPath(client).Equals(Path.GetFullPath(world), StringComparison.OrdinalIgnoreCase);
+                string[] gameFolders = loose ? [tq, Path.Combine(client, "ResFiles")] : [client];
+                foreach (string dir in new[] { relayDir, Path.GetDirectoryName(dotnet)! }.Concat(gameFolders))
                 {
                     token.ThrowIfCancellationRequested();
                     LocalProxy.GrantDirectory(dir, container.Identity, FileSystemRights.ReadAndExecute, true);
+                }
+                if (loose)
+                {
+                    LocalProxy.GrantDirectory(client, container.Identity, FileSystemRights.Traverse, false);
+                    string index = Path.Combine(client, "index_tranquility.txt");
+                    PlayerAssets.CheckClientPath(client, index);
+                    LocalProxy.RunAcl(index, "/grant", "*" + container.Identity.Value + ":(R)");
                 }
                 foreach (string name in new[] { "cache", "settings_EveSharper" })
                 {
@@ -112,7 +122,7 @@ internal sealed class LocalPlaySession : IAsyncDisposable
                 }
             }, token);
             token.ThrowIfCancellationRequested();
-            proxy = new LocalProxy(container.Identity, server);
+            proxy = new LocalProxy(container.Identity, server, remote);
             using var probe = new TcpListener(IPAddress.Loopback, 0);
             probe.Start();
             string probePort = ((IPEndPoint)probe.LocalEndpoint).Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -130,7 +140,7 @@ internal sealed class LocalPlaySession : IAsyncDisposable
             await proxy.Ready;
             startup.Cancel();
             token.ThrowIfCancellationRequested();
-            if (server.HasExited || relay.HasExited) throw new IOException("The local connection closed before EVE started.");
+            if (server?.HasExited == true || relay.HasExited) throw new IOException("The local connection closed before EVE started.");
             progress.Report("Windows isolation verified. Opening EVE…");
             var env = new Dictionary<string,string> {
                 ["EO_REMOTEFILECACHEFOLDER"] = Path.Combine(client, "ResFiles"),

@@ -1,21 +1,53 @@
-<Window x:Class="EveSharper.Transfer.MainWindow" xmlns="https://github.com/avaloniaui"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="EveSharper · Import characters"
-    Width="930" Height="640" MinWidth="720" MinHeight="460" WindowStartupLocation="CenterScreen"
-    Background="#0C1015" Foreground="#EEF2F4" UseLayoutRounding="True" DragDrop.AllowDrop="True">
-    <Grid Background="#0C1015">
-        <Grid.RowDefinitions><RowDefinition Height="52"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-        <Border Background="#10161D" BorderBrush="#29333C" BorderThickness="0,0,0,1" Padding="24,0">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <Path Data="M 2,20 L 13,4 18,11 24,3 30,11 19,28 13,21 9,27 Z" Fill="#F2BD73" Stretch="Uniform" Width="24" Height="24" Margin="0,0,10,0"/>
-                <TextBlock Text="EveSharper" FontSize="18" FontWeight="SemiBold"/>
-            </StackPanel>
-        </Border>
-        <Grid Grid.Row="1" Margin="28,22,28,16">
+<launcher:Sheet xmlns:launcher="using:EveSharper.Launcher" x:Class="EveSharper.Transfer.MainWindow" xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" DragDrop.AllowDrop="True">
+    <launcher:Sheet.Resources>
+        <DataTemplate x:Key="SourceTable">
+                <DataGrid x:Name="RosterGrid" ItemsSource="{Binding}" AutomationProperties.Name="Accounts and characters">
+                    <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="Account / character" Width="3*"><DataGridTemplateColumn.CellTemplate><DataTemplate>
+                            <CheckBox IsChecked="{Binding Checked,Mode=OneWay}" IsEnabled="{Binding Enabled}" Click="TickClick" AutomationProperties.Name="{Binding AccessibleName}" VerticalAlignment="Center" HorizontalAlignment="Left" Margin="{Binding Indent}" Foreground="#E2E9F0" FontWeight="{Binding Weight}">
+                                <TextBlock Text="{Binding AccessibleName}" Margin="6,0,0,0" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding AccessibleName}"/>
+                            </CheckBox>
+                        </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Characters / ID" Binding="{Binding Detail}" Width="1.5*"/>
+                        <DataGridTemplateColumn Header="Source" Width="2.5*"><DataGridTemplateColumn.CellTemplate><DataTemplate>
+                            <TextBlock Text="{Binding SourceName}" ToolTip.Tip="{Binding Source.Location}" Margin="8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                        </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
+        </DataTemplate>
+        <DataTemplate x:Key="PreviewTable">
+                <DataGrid x:Name="PreviewGrid" RowHeight="56" ItemsSource="{Binding}" AutomationProperties.Name="Selected character data">
+                    <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="Character" Width="2*"><DataGridTemplateColumn.CellTemplate><DataTemplate>
+                            <StackPanel Margin="10,0" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}"/>
+                                <TextBlock Text="{Binding Account}" Foreground="#AAB9C4" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding SourceName}"/>
+                            </StackPanel>
+                        </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
+                        <DataGridTemplateColumn Header="Character data" Width="3*"><DataGridTemplateColumn.CellTemplate><DataTemplate>
+                            <StackPanel Margin="10,0" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding SkillsAndItems}"/>
+                                <TextBlock Text="{Binding ImplantsAndBlueprints}" Foreground="#B8C6D0"/>
+                            </StackPanel>
+                        </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
+        </DataTemplate>
+    </launcher:Sheet.Resources>
+    <Grid RowDefinitions="*,Auto">
+        <Grid Margin="0,6,0,8">
             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-            <TextBlock x:Name="TitleText" Text="Import characters" FontSize="28" FontWeight="SemiBold" />
+            <TextBlock x:Name="TitleText" Text="Choose an import source." Foreground="#B8C6D0" TextWrapping="Wrap" />
             <DockPanel Grid.Row="1" Margin="0,14,0,8">
-                <Button x:Name="Browse" Click="BrowseClick" Content="Browse…" ToolTip.Tip="Choose files or folders" DockPanel.Dock="Left"/>
-                <Button x:Name="Retail" Click="RetailClick" Content="Import retail" ToolTip.Tip="Sign in with EVE Console" DockPanel.Dock="Left"/>
+                <Button x:Name="Browse" Content="Import file or folder" DockPanel.Dock="Left">
+                    <Button.Flyout>
+                        <MenuFlyout Placement="BottomEdgeAlignedLeft">
+                            <MenuItem Header="Choose files…" Click="BrowseFilesClick"/>
+                            <MenuItem Header="Choose folders…" Click="BrowseFoldersClick"/>
+                        </MenuFlyout>
+                    </Button.Flyout>
+                </Button>
+                <Button x:Name="Retail" Click="RetailClick" Content="Import retail character" ToolTip.Tip="Sign in with EVE Console" DockPanel.Dock="Left"/>
                 <Button x:Name="CancelRetail" Click="CancelRetailClick" Content="Cancel" IsVisible="False" DockPanel.Dock="Left"/>
                 <TextBlock x:Name="FolderLabel" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="6,0,0,0"/>
             </DockPanel>
@@ -30,40 +62,17 @@
                 <TextBlock x:Name="Status" VerticalAlignment="Center" Margin="0,0,8,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
             </DockPanel>
             <Grid Grid.Row="4">
-                <DataGrid x:Name="RosterGrid" IsVisible="False" AutomationProperties.Name="Accounts and characters">
-                    <DataGrid.Columns>
-                        <DataGridTemplateColumn Header="Account / character" Width="3*"><DataGridTemplateColumn.CellTemplate><DataTemplate>
-                            <CheckBox IsChecked="{Binding Checked,Mode=OneWay}" IsEnabled="{Binding Enabled}" Click="TickClick" AutomationProperties.Name="{Binding AccessibleName}" VerticalAlignment="Center" HorizontalAlignment="Left" Margin="{Binding Indent}" Foreground="#E2E9F0" FontWeight="{Binding Weight}">
-                                <TextBlock Text="{Binding AccessibleName}" Margin="6,0,0,0" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding AccessibleName}"/>
-                            </CheckBox>
-                        </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
-                        <DataGridTextColumn Header="Characters / ID" Binding="{Binding Detail}" Width="1.5*"/>
-                        <DataGridTemplateColumn Header="Source" Width="2.5*"><DataGridTemplateColumn.CellTemplate><DataTemplate>
-                            <TextBlock Text="{Binding SourceName}" ToolTip.Tip="{Binding Source.Location}" Margin="8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                        </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
-                    </DataGrid.Columns>
-                </DataGrid>
-                <DataGrid x:Name="PreviewGrid" IsVisible="False" AutomationProperties.Name="Selected character data">
-                    <DataGrid.Columns>
-                        <DataGridTextColumn Header="Source" Binding="{Binding SourceName}" Width="2.5*"/>
-                        <DataGridTextColumn Header="Account" Binding="{Binding Account}" Width="2*"/>
-                        <DataGridTextColumn Header="Character" Binding="{Binding Name}" Width="3*"/>
-                        <DataGridTextColumn Header="Skills" Binding="{Binding SkillsDisplay}" Width="*"/>
-                        <DataGridTextColumn Header="Items" Binding="{Binding ItemsDisplay}" Width="*"/>
-                        <DataGridTextColumn Header="Implants" Binding="{Binding ImplantsDisplay}" Width="*"/>
-                        <DataGridTextColumn Header="Blueprints" Binding="{Binding BlueprintsDisplay}" Width="1.25*"/>
-                    </DataGrid.Columns>
-                </DataGrid>
-                <Border x:Name="EmptyBox" Background="#131A21" BorderBrush="#303B46" BorderThickness="1" CornerRadius="4">
-                    <TextBlock x:Name="EmptyText" Text="Drop a folder, character export or ZIP here." TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24" Foreground="{StaticResource Muted}" FontSize="15"/>
+                <ContentControl x:Name="TableHost" IsVisible="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+                <Border x:Name="EmptyBox" VerticalAlignment="Top">
+                    <TextBlock x:Name="EmptyText" Text="You can also drop a character file here." TextWrapping="Wrap" TextAlignment="Left" HorizontalAlignment="Left" Margin="0,5" Foreground="{StaticResource Muted}" FontSize="15"/>
                 </Border>
             </Grid>
         </Grid>
-        <Border Grid.Row="2" Background="#151C23" BorderBrush="#2B3740" BorderThickness="0,1,0,0" Padding="28,14">
-            <DockPanel><Button x:Name="Action" Margin="12,0,0,0" DockPanel.Dock="Right" Content="Preview selected" Click="ActionClick" Padding="18,9" FontWeight="SemiBold" Background="#F3BE72" Foreground="#17150F" BorderBrush="#F3BE72" IsEnabled="False"/>
-                <Button x:Name="ImportButton" DockPanel.Dock="Right" Content="Import to pilot" IsVisible="False" Click="ImportClick"/>
+        <Border x:Name="ReviewFooter" IsVisible="False" Grid.Row="1" Background="Transparent" BorderBrush="#2B3740" BorderThickness="0,1,0,0" Padding="0,12,0,0">
+            <DockPanel><Button x:Name="ImportButton" DockPanel.Dock="Right" Content="Import to account" Margin="8,0,0,0" IsVisible="False" Click="ImportClick" Classes="gold" FontWeight="SemiBold"/>
+                <Button x:Name="Action" Margin="8,0,0,0" DockPanel.Dock="Right" Content="Preview selected" Click="ActionClick" Padding="16,8" IsEnabled="False"/>
                 <TextBlock x:Name="Footer" Text="No characters selected" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="#BECBD5"/>
             </DockPanel>
         </Border>
     </Grid>
-</Window>
+</launcher:Sheet>
