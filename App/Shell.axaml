@@ -178,15 +178,15 @@
                 </Border>
             </Grid>
         </Grid>
-        <Grid x:Name="PlayArea" Grid.Row="1" Margin="28,0,28,26" RowDefinitions="Auto,Auto" RowSpacing="6" ColumnDefinitions="*,Auto" ColumnSpacing="16">
-            <StackPanel x:Name="HostPanel" Grid.ColumnSpan="2">
+        <Grid x:Name="PlayArea" Grid.Row="1" Margin="28,0,28,26" RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,Auto" ColumnSpacing="16">
+            <StackPanel x:Name="HostPanel" Grid.ColumnSpan="2" VerticalAlignment="Center">
                 <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="15" AutomationProperties.LiveSetting="Polite"/>
             </StackPanel>
-            <StackPanel x:Name="JoinPanel" IsVisible="False" Grid.ColumnSpan="2">
+            <StackPanel x:Name="JoinPanel" IsVisible="False" Grid.ColumnSpan="2" Margin="0,0,0,6">
                 <TextBlock x:Name="JoinStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
 
             </StackPanel>
-            <Grid x:Name="FolderSelector" Grid.Row="1" RowDefinitions="Auto,Auto" RowSpacing="5">
+            <Grid x:Name="FolderSelector" Grid.Row="2" RowDefinitions="Auto,Auto" RowSpacing="5">
                 <TextBlock Text="Installation folder" Foreground="#D1DCE5" FontSize="13"/>
                 <Border Grid.Row="1" Height="50" BorderBrush="#5B6975" Background="#10171C" BorderThickness="1" CornerRadius="4">
                     <Grid ColumnDefinitions="*,Auto">
@@ -196,20 +196,21 @@
                     </Grid>
                 </Border>
             </Grid>
-            <Grid x:Name="EndpointSelector" IsVisible="False" Grid.Row="1" ColumnDefinitions="*,85" RowDefinitions="Auto,Auto" RowSpacing="5" ColumnSpacing="10">
+            <Grid x:Name="EndpointSelector" IsVisible="False" Grid.Row="2" ColumnDefinitions="*,85" RowDefinitions="Auto,Auto" RowSpacing="5" ColumnSpacing="10">
                 <TextBlock Text="Server address" FontSize="13"/><TextBlock Grid.Column="1" Text="Port" FontSize="13"/>
                 <TextBox x:Name="ServerAddress" Grid.Row="1" Watermark="IP address or hostname" AutomationProperties.Name="Server address" Height="50" VerticalContentAlignment="Center"/>
                 <TextBox x:Name="ServerPort" Grid.Row="1" Grid.Column="1" Text="26000" AutomationProperties.Name="Server port" Height="50" VerticalContentAlignment="Center"/>
             </Grid>
-            <StackPanel Grid.Row="1" Grid.Column="1" VerticalAlignment="Bottom" HorizontalAlignment="Right">
-                <Button Classes="gold" x:Name="ReleaseButton" IsVisible="False" Click="ReleaseClick" Content="Update" AutomationProperties.Name="Update Sharper server" ToolTip.Tip="Download and install the new Sharper server release"
+            <Button Grid.Row="1" Grid.Column="1" Classes="gold" x:Name="ReleaseButton" IsVisible="False" Click="ReleaseClick" Content="Update" AutomationProperties.Name="Update Sharper server" ToolTip.Tip="Download and install the new Sharper server release"
                         Height="27" MinHeight="0" MinWidth="84" Padding="12,0" Margin="0" HorizontalAlignment="Right" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
                         Background="#302B24" Foreground="#F2C487" BorderBrush="#AD8656" BorderThickness="1,1,1,0" CornerRadius="4,4,0,0" FontSize="12" FontWeight="SemiBold"/>
-            <Button x:Name="GameButton" Content="Install" Click="GameClick" Classes="gold primary"/>
-            </StackPanel>
-            <Button x:Name="JoinButton" Grid.Row="1" Grid.Column="1" IsVisible="False" Content="Install" Click="JoinClick" Classes="gold primary"/>
-            <Grid x:Name="RunningActions" Grid.Row="1" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10" IsVisible="False">
-                <TextBlock Text="World running" VerticalAlignment="Center" FontSize="15" Foreground="#D1DCE5"/>
+            <Button x:Name="GameButton" Grid.Row="2" Grid.Column="1" Content="Install" Click="GameClick" Classes="gold primary"/>
+            <Button x:Name="JoinButton" Grid.Row="2" Grid.Column="1" IsVisible="False" Content="Install" Click="JoinClick" Classes="gold primary"/>
+            <Grid x:Name="RunningActions" Grid.Row="2" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10" IsVisible="False">
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Ellipse x:Name="RunningDot" Width="7" Height="7" Fill="#B9A990" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                    <TextBlock x:Name="RunningLabel" Text="World running" VerticalAlignment="Center" FontSize="15" Foreground="#D1DCE5"/>
+                </StackPanel>
                 <Button x:Name="StopButton" Grid.Column="1" Content="Stop server" Click="StopClick" Height="50" Margin="0" Padding="16,0"
                         FontSize="15" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"/>
                 <Button x:Name="AnotherClient" Grid.Column="2" Content="Launch another client" Click="GameClick" Classes="gold primary sessionAction"/>
@@ -308,7 +309,7 @@
             <Border x:Name="SheetFrame" MaxWidth="780" Background="#1B1E20" BorderBrush="#474947" BorderThickness="1" CornerRadius="5" Padding="18">
                 <Grid RowDefinitions="Auto,*">
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16"><TextBlock x:Name="SheetTitle" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap"/>
-                        <Button Grid.Column="1" Classes="sheetClose" Margin="0" Content="Close" Click="CloseSheetClick"/></Grid>
+                        <Button x:Name="SheetClose" Grid.Column="1" Classes="sheetClose" Margin="0" Content="Close" Click="CloseSheetClick"/></Grid>
                     <ContentControl x:Name="SheetBody" Grid.Row="1" Margin="0,12,0,0" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
                 </Grid>
             </Border>

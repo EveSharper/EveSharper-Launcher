@@ -264,6 +264,10 @@ public partial class Shell : Window
         bool install = connect ? !clientReady && joined == null : !hostReady;
         Artwork.IsVisible = PlayArea.IsVisible = !settings && !accounts;
         AccountsPanel.IsVisible = accounts;
+        bool statusBesidePlay = !connect && hostReady && !world.Running;
+        Grid.SetRow(HostPanel, statusBesidePlay ? 2 : 0);
+        Grid.SetColumnSpan(HostPanel, statusBesidePlay ? 1 : 2);
+        HostPanel.Margin = statusBesidePlay ? default : new Thickness(0,0,0,6);
         HostPanel.IsVisible = !connect;
         RunningActions.IsVisible = !connect && world.Running;
         GameButton.IsVisible = !connect && !world.Running;
@@ -542,7 +546,7 @@ public partial class Shell : Window
     {
         await Run(async () =>
         {
-            if (!await Dialogs.Confirm(this, "Stop your world?", "Everyone will be disconnected. EVE windows opened for this world on this PC will close.")) return;
+            if (!await Dialogs.Confirm(this, "Stop your world?", "Everyone will be disconnected. EVE windows opened for this world on this PC will close.", "Stop server")) return;
             await world.Stop();
             Status.Text = "Local server stopped.";
         });
@@ -752,8 +756,9 @@ public partial class Shell : Window
     internal void SizeSheet(Sheet? sheet)
     {
         bool sourcePicker = sheet is EveSharper.Transfer.MainWindow { HasPreview: false };
-        bool compact = sheet is CreateAccountSheet or RemoveSetupSheet or RetirePilotSheet || sourcePicker;
-        SheetFrame.MaxWidth = sourcePicker || sheet is RemoveSetupSheet or RetirePilotSheet ? 550 : compact ? 440 : 780;
+        bool compact = sheet is MessageSheet or CreateAccountSheet or RemoveSetupSheet or RetirePilotSheet || sourcePicker;
+        SheetClose.IsVisible = sheet is not MessageSheet;
+        SheetFrame.MaxWidth = sheet is MessageSheet ? 400 : sourcePicker || sheet is RemoveSetupSheet or RetirePilotSheet ? 550 : compact ? 440 : 780;
         SheetFrame.VerticalAlignment = compact ? Avalonia.Layout.VerticalAlignment.Center : Avalonia.Layout.VerticalAlignment.Stretch;
     }
 
