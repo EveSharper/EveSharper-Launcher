@@ -1,4 +1,5 @@
 using System.Net;
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -34,7 +35,21 @@ if (await feed.Latest(default) != version) throw new Exception("Incorrect stable
 var directory = Directory.CreateTempSubdirectory("evesharper-feed-");
 try
 {
+    var packageFolder = Directory.CreateDirectory(Path.Combine(directory.FullName, "host-package")).FullName;
+    var host = new ProcessStartInfo { UseShellExecute = false, WorkingDirectory = directory.FullName };
+    host.Environment["DOTNET_CONTENTROOT"] = directory.FullName;
+    host.Environment["ASPNETCORE_ENVIRONMENT"] = "Development";
+    host.Environment["DOTNET_EveSharper__StorePath"] = "wrong-world";
+    host.Environment["EVESHARPER_EveSharper__PlayTicketPipe"] = "developer-pipe";
+    host.Environment["EVESHARPER_STORE_SERVER"] = "existing-world";
+    ServerInstallation.UseHostConfiguration(host, packageFolder);
+    if (host.WorkingDirectory != directory.FullName || host.Environment["DOTNET_CONTENTROOT"] != packageFolder ||
+        host.Environment["ASPNETCORE_CONTENTROOT"] != packageFolder || host.Environment["EVESHARPER_STORE_SERVER"] != "existing-world" ||
+        host.Environment.ContainsKey("DOTNET_EveSharper__StorePath") || host.Environment.ContainsKey("EVESHARPER_EveSharper__PlayTicketPipe") ||
+        host.Environment.ContainsKey("ASPNETCORE_ENVIRONMENT"))
+        throw new Exception("Host setup lost the world or used configuration outside its installed server package.");
     LocalClientSettingsChecks.Run(directory.FullName);
+    await WorldTransportChecks.Run(directory.FullName);
     await WorldAssetCatalogChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) SetupRemovalChecks.Run(directory.FullName);
     const string launcherTag = "launcher-v9.9.9";

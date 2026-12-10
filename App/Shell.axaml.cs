@@ -37,7 +37,8 @@ public partial class Shell : Window
     TaskCompletionSource? operation;
     bool closing;
     JoinedClient? joined;
-    sealed record Connection(string Folder, string? Address = null, int Port = 26000);
+    sealed record Connection(string Folder, string? Address = null, int Port = 26000, bool? RequireTls = null);
+    string? sharingCertPath, sharingKeyPath;
     readonly string connectionFile;
     readonly string worldFile;
     string? packagePath;
@@ -61,17 +62,14 @@ public partial class Shell : Window
         if (Argument("--server-root") is { } isolatedServer) installation = new ServerInstallation(Path.GetFullPath(isolatedServer));
         previousInstallation = installation;
         string profileDirectory = Argument("--server-root") is { } path ? Path.GetFullPath(path) : Path.GetDirectoryName(SettingsFile)!;
+        preferences = new LauncherPreferences(profileDirectory);
         worldFile = Path.Combine(profileDirectory, "world-path.txt");
         worldPath = Argument("--world") ?? (File.Exists(worldFile) ? File.ReadAllText(worldFile) : Path.Combine(profileDirectory, "World"));
         worldPath = Path.GetFullPath(worldPath);
         installation = InstallationFor(worldPath, previousInstallation);
         connectionFile = Path.Combine(profileDirectory, "connection.json");
-        var interfaces = WorldGateway.LanAddresses().Select(a => a.ToString()).ToArray();
+        var interfaces = WorldSharing.LanAddresses().Select(a => a.ToString()).ToArray();
         ShareInterface.ItemsSource = interfaces;
-        var sharing = Path.Combine(worldPath, "share-address.txt");
-        var savedInterface = File.Exists(sharing) ? File.ReadAllText(sharing) : null;
-        ShareInterface.SelectedItem = interfaces.Contains(savedInterface) ? savedInterface : interfaces.FirstOrDefault();
-        ShareWorld.IsChecked = File.Exists(sharing) && !string.IsNullOrWhiteSpace(File.ReadAllText(sharing));
         var saved = new Connection(Directory.Exists(Path.Combine(worldPath, "client")) ? worldPath :
             Path.Combine(profileDirectory, "Client"));
         try
@@ -81,22 +79,36 @@ public partial class Shell : Window
         }
         catch (Exception ex) when (ex is IOException or JsonException) { JoinStatus.Text = "Choose your connection settings again."; }
         connectionFolder = saved.Folder;
-        HostDestination.Text = worldPath;
-        JoinDestination.Text = connectionFolder;
-        ServerAddress.Text = saved.Address;
-        ServerPort.Text = (saved.Port is > 0 and <= 65535 ? saved.Port : 26000).ToString();
+        HostDestination.Text = Argument("--world") != null ? worldPath : preferences.Get("host.folder") ?? worldPath;
+        JoinDestination.Text = preferences.Get("join.folder") ?? connectionFolder;
+        ServerAddress.Text = preferences.Get("join.address") ?? saved.Address;
+        ServerPort.Text = preferences.Get("join.port") ?? (saved.Port is > 0 and <= 65535 ? saved.Port : 26000).ToString();
+        BindPreferences(saved);
+        SelectHostPreferences();
         JoinButton.IsEnabled = PlayerWorld.SupportsLocalPlay;
         if (!PlayerWorld.SupportsLocalPlay) JoinStatus.Text = PlayerWorld.PlatformNotice;
         packagePath = Argument("--package");
         progress = new StatusProgress(this);
         world = new PlayerWorld(worldPath, installation, progress);
-        HostDestination.LostFocus += (_, _) => UpdateDatabaseChoice();
+        HostDestination.LostFocus += (_, _) => { SelectHostPreferences(); UpdateSettings(); };
         Deactivated += (_, _) => ConcealPasswords();
         Opened += OnLoaded;
         Closing += async (_, e) =>
         {
             if (SheetBody.Content is Sheet open) { e.Cancel = true; if (open.CanDismiss) open.Close(false); return; }
             if (closing) { e.Cancel = true; return; }
+            preferenceTimer.Stop();
+            if (!discardUnsaved)
+            {
+                try { preferences.FlushAsync().GetAwaiter().GetResult(); }
+                catch (Exception ex)
+                {
+                    e.Cancel = true;
+                    if (await Dialogs.Confirm(this, "Settings could not be saved", ex.Message, "Close without saving"))
+                    { discardUnsaved = true; Close(); }
+                    return;
+                }
+            }
             if (!rosterRead.IsCompleted) { e.Cancel = true; await rosterRead; Close(); return; }
             if (!busy && !world.Running && joined == null) return;
             e.Cancel = true;
@@ -169,10 +181,10 @@ public partial class Shell : Window
         try
         {
             bool staged = await Task.Run(() => LauncherUpdates.ForUser().Stage(feed, LauncherUpdates.RunningVersion, lifetime.Token, activity));
-            if (staged) ToolTip.SetTip(ProjectLink, "GitHub · Launcher update ready for next start");
+            if (staged) ToolTip.SetTip(ProjectLink, "GitHub Â· Launcher update ready for next start");
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-        catch (Exception ex) { ToolTip.SetTip(ProjectLink, "GitHub · Launcher update deferred: " + ex.Message); }
+        catch (Exception ex) { ToolTip.SetTip(ProjectLink, "GitHub Â· Launcher update deferred: " + ex.Message); }
         finally { LauncherActivity.IsVisible = false; }
     }
 
@@ -207,7 +219,7 @@ public partial class Shell : Window
         if (busy) return;
         busy = true;
         operation = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        FolderSelector.IsEnabled = false;
+        FolderSelector.IsEnabled = EndpointSelector.IsEnabled = false;
         SettingsPanel.IsEnabled = false;
         JoinButton.IsEnabled = RunningActions.IsEnabled = false;
         ReleaseButton.IsEnabled = GameButton.IsEnabled = AccountsPanel.IsEnabled = false;
@@ -245,7 +257,7 @@ public partial class Shell : Window
     }
 
     void UpdateBuildLabel() => BuildLabel.Text = Navigation.SelectedIndex != 1 && installed != null
-        ? $"EVE 3724492 · Server {installed}" : "EVE 3724492";
+        ? $"EVE 3724492 Â· Server {installed}" : "EVE 3724492";
 
     void NavigationChanged(object? sender, SelectionChangedEventArgs e)
     {
@@ -276,6 +288,8 @@ public partial class Shell : Window
         JoinPanel.IsVisible = JoinButton.IsVisible = connect;
         SettingsPanel.IsVisible = settings;
         EndpointSelector.IsVisible = connect && !install;
+        UseConnectionLink.IsVisible = connect && !install && joined == null;
+        UseConnectionLink.IsEnabled = !busy;
         EndpointSelector.IsEnabled = joined == null && !busy;
         FolderSelector.IsVisible = install;
         FolderSelector.IsEnabled = !busy && PlayerWorld.SupportsLocalPlay && joined == null && !world.Running;
@@ -316,7 +330,7 @@ public partial class Shell : Window
             if (folder == null) return;
             string path = folder.TryGetLocalPath() ?? throw new IOException("Choose a folder stored on this device.");
             field.Text = path;
-            if (!connect) UpdateDatabaseChoice();
+            if (!connect) { SelectHostPreferences(); UpdateSettings(); }
             if (!connect && File.Exists(Path.Combine(path, ".evesharper-world")))
                 Status.Text = "Existing world found. Install will check and reuse it.";
             else (connect ? JoinStatus : Status).Text = "";
@@ -332,7 +346,7 @@ public partial class Shell : Window
         return Path.GetFullPath(path);
     }
     Connection CurrentConnection(string folder) => new(folder, ServerAddress.Text?.Trim(),
-        int.TryParse(ServerPort.Text, out int port) && port is > 0 and <= 65535 ? port : 26000);
+        int.TryParse(ServerPort.Text, out int port) && port is > 0 and <= 65535 ? port : 26000, JoinTls.IsChecked != false);
 
     async void JoinClick(object? sender, RoutedEventArgs e)
     {
@@ -351,8 +365,10 @@ public partial class Shell : Window
             if (!clientReady) { await InstallClientAt(SelectedDestination(JoinDestination)); return; }
             if (!int.TryParse(ServerPort.Text, out int port) || port is < 1 or > 65535)
                 throw new IOException("Enter a server port from 1 to 65535.");
-            var endpoint = await WorldEndpoint.Connect(ServerAddress.Text?.Trim(), port, lifetime.Token);
             var profile = CurrentConnection(connectionFolder);
+            bool tls = profile.RequireTls != false;
+            string? pin = tls ? preferences.Get(LauncherPreferences.Endpoint(profile.Address,port.ToString())+".pin") : null;
+            var endpoint = await WorldEndpoint.ConnectWithPin(profile.Address, port, tls, lifetime.Token,pin);
             var client = new PlayerWorld(profile.Folder, installation, new Progress<string>(message => JoinStatus.Text = message));
             var game = await client.Join(endpoint, lifetime.Token);
             joined = game;
@@ -361,6 +377,21 @@ public partial class Shell : Window
             _ = ObserveJoined(game);
             SaveProfile(connectionFile, JsonSerializer.SerializeToUtf8Bytes(profile));
         }, connecting: true);
+    }
+
+    async void ConnectionLinkClick(object? sender, RoutedEventArgs e)
+    {
+        string Key(WorldConnectionLink c)=>LauncherPreferences.Endpoint(c.Address,c.Port.ToString());
+        var sheet=new WorldConnectionSheet(c=>preferences.Get(Key(c)+".pin"));
+        if (!await ShowSheet(sheet,"Use connection details") || sheet.Selection is not {} choice) return;
+        ServerAddress.Text=choice.Address;
+        ServerPort.Text=choice.Port.ToString();
+        JoinTls.IsChecked=choice.Tls;
+        Remember(Key(choice),choice.Tls);
+        Remember(Key(choice)+".pin",choice.Pin ?? "");
+        try { await preferences.FlushAsync(); }
+        catch (Exception ex) { JoinStatus.Text="Could not save server details: "+ex.Message; return; }
+        JoinStatus.Text="Server details saved.";
     }
 
     static void SaveProfile(string file, byte[] contents)
@@ -392,12 +423,12 @@ public partial class Shell : Window
     {
         var version = available;
         if (version == null || installed == null || installed >= version) { await Run(Refresh); return; }
-        ReleaseButton.Content = "Updating…";
+        ReleaseButton.Content = "Updatingâ€¦";
         try
         {
             await Run(async () =>
             {
-                Status.Text = $"Installing server {version}…";
+                Status.Text = $"Installing server {version}â€¦";
                 await InstallSelected(version);
                 installed = installation.Read()!.Version;
                 Status.Text = $"Server {installed} is installed.";
@@ -420,7 +451,7 @@ public partial class Shell : Window
         var current = installation.Read()!;
         if (updateWorld && current.Version == version)
         {
-            try { await world.Prepare(false,lifetime.Token); }
+            try { await world.Prepare(lifetime.Token); }
             catch { installation.RestoreAfterFailedSetup(previous!,current); throw; }
         }
         installed = current.Version;
@@ -440,7 +471,7 @@ public partial class Shell : Window
             string? mode = PlayerWorld.SavedDatabaseMode(destination) ?? (DockerDatabase.IsChecked == true ? "docker" : null);
             string? portraits = InstallPortraits.IsChecked == true && !Directory.Exists(Path.Combine(destination, "portraits"))
                 ? Path.Combine(destination, "portraits.zip") : null;
-            await InstallWorldAt(destination, TrustLegacy.IsChecked == true, portraits, mode);
+            await InstallWorldAt(destination, portraits, mode);
         });
     }
 
@@ -449,18 +480,18 @@ public partial class Shell : Window
         if (world.Running)
         {
             await world.Start(true, lifetime.Token);
-            Status.Text = world.SharedAddress is { } shared ? $"Friends can join {shared}." : "";
+            Status.Text = world.SharingHint;
             if (world.ClientCompletion is { } group) _ = FollowClientWindow(group, hosted: true);
             return;
         }
-        Status.Text = "Starting your local world…";
+        Status.Text = "Starting your local worldâ€¦";
         System.Net.IPAddress? share = null;
         if (ShareWorld.IsChecked == true && !System.Net.IPAddress.TryParse(ShareInterface.SelectedItem as string, out share))
             throw new IOException("Choose your home network address in Settings.");
-        var sharing = Path.Combine(worldPath, "share-address.txt");
-        SaveProfile(sharing, System.Text.Encoding.UTF8.GetBytes(share?.ToString() ?? ""));
-        await world.Start(true, lifetime.Token, shareAddress: share);
-        Status.Text = world.SharedAddress is { } address ? $"Friends can join {address}." : "";
+        var sharing = new WorldSharing(share?.ToString(), ShareTls.IsChecked == true, sharingCertPath, sharingKeyPath);
+        SaveProfile(Path.Combine(worldPath, "world-sharing.json"), JsonSerializer.SerializeToUtf8Bytes(sharing));
+        await world.Start(true, lifetime.Token, shareAddress: share, sharing: sharing);
+        Status.Text = world.SharingHint;
         if (world.ClientCompletion is { } session) _ = FollowClientWindow(session, hosted: true);
     }
 
@@ -485,7 +516,7 @@ public partial class Shell : Window
                     if (WindowState == WindowState.Minimized) WindowState = restoreState;
                     Activate();
                     if (hosted && completion.IsCompletedSuccessfully)
-                        Status.Text = world.SharedAddress is { } address ? $"Friends can join {address}." : "";
+                        Status.Text = world.SharingHint;
                     UpdateButtons();
                 }
             }
@@ -501,7 +532,7 @@ public partial class Shell : Window
             await Run(StartHostedGame);
     }
 
-    async Task InstallWorldAt(string folder, bool trust, string? portraits = null, string? mode = null)
+    async Task InstallWorldAt(string folder, string? portraits = null, string? mode = null)
     {
         PlayerWorld.InspectFolder(folder);
         var selected = InstallationFor(folder, previousInstallation);
@@ -533,12 +564,14 @@ public partial class Shell : Window
         }
         var target = new PlayerWorld(folder, selected, progress);
         if (!target.Ready || portraits != null || mode != null)
-            await target.Prepare(trust, lifetime.Token, portraits, mode);
+            await target.Prepare(lifetime.Token, portraits, mode);
         SaveProfile(worldFile, System.Text.Encoding.UTF8.GetBytes(folder));
+        bool switchedWorld = !string.Equals(worldPath, folder, StringComparison.OrdinalIgnoreCase);
         worldPath = folder; world = target;
+        if (switchedWorld) SelectHostPreferences();
         installation = selected; installed = selected.Read()?.Version;
 
-        if (world.KnownAccounts.Length == 0) { Navigation.SelectedIndex = 2; AccountStatus.Text = "Your world is installed. Create the account you’ll use to play or import characters."; }
+        if (world.KnownAccounts.Length == 0) { Navigation.SelectedIndex = 2; AccountStatus.Text = "Your world is installed. Create the account youâ€™ll use to play or import characters."; }
         Status.Text = "Your world is ready to play.";
     }
 
@@ -557,9 +590,13 @@ public partial class Shell : Window
         if (world == null) return;
         try
         {
-            string target = hostReady ? worldPath : SelectedDestination(HostDestination);
-            string? mode = PlayerWorld.SavedDatabaseMode(target);
-            if (mode != null) { DockerDatabase.IsChecked = mode == "docker"; PortableDatabase.IsChecked = mode == "portable"; }
+            string? path = hostReady ? worldPath : HostDestination.Text?.Trim();
+            string? mode = !string.IsNullOrEmpty(path) && Path.IsPathFullyQualified(path) && Directory.Exists(path)
+                ? PlayerWorld.SavedDatabaseMode(path) : null;
+            bool docker = (mode ?? preferences.Get("install.database")) == "docker";
+            bool restore = updatingSettings; updatingSettings = true;
+            try { DockerDatabase.IsChecked = docker; PortableDatabase.IsChecked = !docker; }
+            finally { updatingSettings = restore; }
             PortableDatabase.IsEnabled = DockerDatabase.IsEnabled = mode == null;
             DatabaseHint.Text = mode == null ? "Portable runs on this PC. Docker requires a running Docker engine." : "This world already uses " + (mode == "docker" ? "Docker." : "portable PostgreSQL.");
         }
@@ -568,21 +605,23 @@ public partial class Shell : Window
 
     void UpdateSettings()
     {
+        SelectHostPreferences();
         UpdateDatabaseChoice();
         UpdateCatalog();
         updatingSettings = true;
-        if (hostReady) InstallPortraits.IsChecked = Directory.Exists(Path.Combine(worldPath, "portraits"));
+        bool portraitsInstalled = hostReady && Directory.Exists(Path.Combine(worldPath, "portraits"));
+        InstallPortraits.IsChecked = portraitsInstalled || preferences.GetBool(hostReady ? worldKey + "portraits" : "install.portraits", false);
         updatingSettings = false;
         bool idle = !world.Running && joined == null && PlayerWorld.SupportsLocalPlay;
         ShareWorld.IsEnabled = idle;
+        SharingOptions.IsEnabled = idle;
         InstallPortraits.IsEnabled = idle && (!hostReady || !Directory.Exists(Path.Combine(worldPath, "portraits")));
         UpdateRemovalAction(idle);
-        PortraitHint.Text = hostReady && InstallPortraits.IsChecked == true ? "Installed. Sharper serves these NPC portraits when you play." :
+        PortraitHint.Text = portraitsInstalled ? "Installed. Sharper serves these NPC portraits when you play." :
+            hostReady && InstallPortraits.IsChecked == true ? "Selected, but the pack is not installed. Switch this off and on to retry." :
             assets.Portraits != null ? "Download the optional agent pictures for this world." :
             hostReady ? "Place portraits.zip in your world folder, then enable this option to install the NPC pictures." :
             "Place portraits.zip in the folder beside Install, then enable this option before installing your world.";
-        try { TrustLegacy.IsVisible = installation.Read() != null && world.LocalSettings == null; }
-        catch (Exception ex) { TrustLegacy.IsVisible = false; SettingsStatus.Text = ex.Message; }
     }
 
     WorldAssetCatalog assets = WorldAssetCatalog.Empty;
@@ -621,12 +660,21 @@ public partial class Shell : Window
     {
         var choices = new List<MarketOption> { new(null, "No starter orders") };
         choices.AddRange(assets.MarketPresets.Select(p => new MarketOption(p.Id, p.Name)));
-        MarketChoice.ItemsSource = choices;
-        MarketChoice.SelectedIndex = 0;
+        bool previous = updatingSettings; updatingSettings = true;
+        try
+        {
+            MarketChoice.ItemsSource = choices;
+            MarketChoice.SelectedItem = choices.FirstOrDefault(c => c.Id == preferences.Get(worldKey + "market")) ?? choices[0];
+        }
+        finally { updatingSettings = previous; }
         MarketHint.Text = choices.Count == 1 ? "No market presets are available for this release." : "Apply a preset while the world is stopped.";
     }
 
-    void MarketChoiceChanged(object? sender, SelectionChangedEventArgs e) => UpdateMarketAction();
+    void MarketChoiceChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (MarketChoice?.SelectedItem is MarketOption option) Remember(worldKey + "market", option.Id);
+        UpdateMarketAction();
+    }
     void UpdateMarketAction()
     {
         if (ApplyMarket == null) return;
@@ -659,7 +707,9 @@ public partial class Shell : Window
 
     async void PortraitsChanged(object? sender, RoutedEventArgs e)
     {
-        if (updatingSettings || !hostReady || InstallPortraits.IsChecked != true || busy) return;
+        if (updatingSettings || !preferencesReady || loadingPreferences) return;
+        Remember(hostReady ? worldKey + "portraits" : "install.portraits", InstallPortraits.IsChecked == true);
+        if (!hostReady || InstallPortraits.IsChecked != true || busy) return;
         await Run(async () =>
         {
             await world.AddPortraits(lifetime.Token);
@@ -696,7 +746,7 @@ public partial class Shell : Window
                 !SetupRemoval.Removed(worldPath, false) && !SetupRemoval.Removed(worldPath, true) && !SetupRemoval.DatabaseRemoved(worldPath);
             if (host && !world.ClientInstalled)
             {
-                Status.Text = "Repairing hosted client…";
+                Status.Text = "Repairing hosted clientâ€¦";
                 await world.InstallClient(lifetime.Token);
                 Status.Text = "";
             }
@@ -704,9 +754,9 @@ public partial class Shell : Window
             {
                 if (!File.Exists(Path.Combine(worldPath, "login.dat")) || !File.Exists(Path.Combine(worldPath, "player.store")) ||
                     !world.HasDatabase)
-                    throw new IOException("Restore the existing world’s database and login files before repairing its server.");
-                Status.Text = "Repairing hosted installation…";
-                await InstallWorldAt(worldPath, false);
+                    throw new IOException("Restore the existing worldâ€™s database and login files before repairing its server.");
+                Status.Text = "Repairing hosted installationâ€¦";
+                await InstallWorldAt(worldPath);
             }
             if (host && world.Ready && world.LocalSettings != null && !world.Running)
                 await world.ApplyClientSettings(lifetime.Token);
@@ -715,7 +765,7 @@ public partial class Shell : Window
                 (!host || !Path.GetFullPath(connectionFolder).Equals(Path.GetFullPath(worldPath), StringComparison.OrdinalIgnoreCase)))
             {
                 var client = new PlayerWorld(connectionFolder, installation, new Progress<string>(m => JoinStatus.Text = m));
-                if (!client.ClientInstalled) { JoinStatus.Text = "Repairing client…"; await InstallClientAt(connectionFolder); }
+                if (!client.ClientInstalled) { JoinStatus.Text = "Repairing clientâ€¦"; await InstallClientAt(connectionFolder); }
             }
         });
     }
@@ -752,11 +802,67 @@ public partial class Shell : Window
         }
     }
 
-    void ShareChanged(object? sender, RoutedEventArgs e) { if (ShareInterface != null) ShareInterface.IsVisible = ShareWorld.IsChecked == true; }
+    void LoadSharing(string[] interfaces)
+    {
+        var path = Path.Combine(hostPreferencePath, "world-sharing.json");
+        WorldSharing? saved = null;
+        try
+        {
+            if (File.Exists(path)) saved = JsonSerializer.Deserialize<WorldSharing>(File.ReadAllBytes(path)) ?? throw new JsonException();
+            else if (File.Exists(Path.Combine(hostPreferencePath, "share-address.txt")))
+                saved = new(File.ReadAllText(Path.Combine(hostPreferencePath, "share-address.txt")).Trim(), false, null, null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        { SettingsStatus.Text = "Could not read this world's older sharing settings."; }
+        string? address = preferences.Get(worldKey + "interface") ?? saved?.Address;
+        bool found = address != null && interfaces.Contains(address);
+        bool enabled = preferences.GetBool(worldKey + "sharing", saved?.Address != null);
+        loadingPreferences = true;
+        try
+        {
+            // A missing saved interface must never silently become another adapter.
+            ShareInterface.SelectedItem = found ? address : address == null && !enabled ? interfaces.FirstOrDefault() : null;
+            sharingCertPath = preferences.Get(worldKey + "certificate") ?? saved?.CertificateFile;
+            sharingKeyPath = preferences.Get(worldKey + "key") ?? saved?.KeyFile;
+            ShareTls.IsChecked = preferences.GetBool(worldKey + "tls", saved?.RequireTls == true);
+            ShareWorld.IsChecked = enabled;
+        }
+        finally { loadingPreferences = false; }
+        ShowSharingFiles();
+    }
+
+    void ShowSharingFiles()
+    {
+        ShareCertificate.Content = sharingCertPath == null ? "Choose certificate fileâ€¦" : $"Certificate Â· {Path.GetFileName(sharingCertPath)}";
+        ShareKey.Content = sharingKeyPath == null ? "Choose private key fileâ€¦" : $"Private key Â· {Path.GetFileName(sharingKeyPath)}";
+    }
+
+    async void SharingFileClick(object? sender, RoutedEventArgs e)
+    {
+        bool key = ReferenceEquals(sender, ShareKey);
+        var files = await StorageProvider.OpenFilePickerAsync(new() { Title = key ? "Choose private key (PEM)" : "Choose certificate (PEM)", AllowMultiple = false });
+        if (files.FirstOrDefault()?.TryGetLocalPath() is not { } path) return;
+        SelectSharingFile(key, path);
+    }
+
+    void SelectSharingFile(bool key, string path)
+    {
+        if (key) sharingKeyPath = path; else sharingCertPath = path;
+        Remember(worldKey + (key ? "key" : "certificate"), path);
+        ShowSharingFiles();
+    }
+
+    void ShareChanged(object? sender, RoutedEventArgs e)
+    {
+        if (SharingOptions == null || SharePlainHint == null || ShareCertificateOptions == null) return;
+        SharingOptions.IsVisible = ShareWorld.IsChecked == true;
+        ShareCertificateOptions.IsVisible = ShareTls.IsChecked == true;
+        SharePlainHint.IsVisible = !ShareCertificateOptions.IsVisible;
+    }
     internal void SizeSheet(Sheet? sheet)
     {
         bool sourcePicker = sheet is EveSharper.Transfer.MainWindow { HasPreview: false };
-        bool compact = sheet is MessageSheet or CreateAccountSheet or RemoveSetupSheet or RetirePilotSheet || sourcePicker;
+        bool compact = sheet is MessageSheet or CreateAccountSheet or RemoveSetupSheet or RetirePilotSheet or WorldConnectionSheet || sourcePicker;
         SheetClose.IsVisible = sheet is not MessageSheet;
         SheetFrame.MaxWidth = sheet is MessageSheet ? 400 : sourcePicker || sheet is RemoveSetupSheet or RetirePilotSheet ? 550 : compact ? 440 : 780;
         SheetFrame.VerticalAlignment = compact ? Avalonia.Layout.VerticalAlignment.Center : Avalonia.Layout.VerticalAlignment.Stretch;
@@ -798,7 +904,7 @@ public partial class Shell : Window
     {
         try
         {
-            EmptyAccounts.Text = "Reading accounts…";
+            EmptyAccounts.Text = "Reading accountsâ€¦";
             var accounts = await Task.Run(() => target.ReadRoster(lifetime.Token), lifetime.Token);
             if (target != world) return;
             SetRoster(accounts, select);
@@ -845,12 +951,15 @@ public partial class Shell : Window
     {
         if (!hostReady || world.Running) return;
         var target = world;
+        string draft = worldKey + "new-account-name";
         var form = new CreateAccountSheet(async (login, password) =>
         {
             await rosterRead;
             await target.CreateAccount(login, password, lifetime.Token);
         });
+        form.RememberUsername(preferences.Get(draft), value => Remember(draft, value));
         if (!await ShowSheet(form, "Create account")) return;
+        Remember(draft, "");
         BeginRosterRead(form.Login);
         await rosterRead;
         UpdateButtons();

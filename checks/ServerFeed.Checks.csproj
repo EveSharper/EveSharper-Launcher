@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../App/WorldSharing.cs;../App/WorldEndpoint.cs;../LocalRelay/RelayWire.cs" />
     <Compile Include="../App/ServerFeed.cs" Link="ServerFeed.cs" />
     <Compile Include="../App/ServerInstallation.cs" Link="ServerInstallation.cs" />
     <Compile Include="../App/LocalClientSettings.cs" Link="LocalClientSettings.cs" />

@@ -12,6 +12,15 @@ public partial class CreateAccountSheet : Sheet
     public CreateAccountSheet() => InitializeComponent();
     internal CreateAccountSheet(Func<string,string,Task> create) : this() => this.create = create;
 
+    internal void RememberUsername(string? value, Action<string> remember)
+    {
+        Username.Text = value ?? "";
+        Username.PropertyChanged += (_, change) =>
+        {
+            if (change.Property == Avalonia.Controls.TextBox.TextProperty) remember(Username.Text ?? "");
+        };
+    }
+
     async void SubmitClick(object? sender, RoutedEventArgs args)
     {
         if (saving || create == null) return;

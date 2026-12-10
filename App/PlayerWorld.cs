@@ -37,10 +37,9 @@ internal sealed class PlayerWorld
     string Certificates => Path.Combine(root, "_local", "certs");
     string PgCtl => Path.Combine(Support, "postgres", "bin", "pg_ctl.exe");
     string Dotnet => Path.Combine(Support, "dotnet", "dotnet.exe");
-    static bool UsesLocalPlaintext(string runtime) => LocalClientSettings.FromPackage(runtime) != null;
     public LocalClientSettings? LocalSettings => servers.Read() is { } build
         ? LocalClientSettings.FromPackage(servers.Runtime(build.Folder)) : null;
-    string Cache(Version version)
+    string Cache(Version version, bool managedOnly = false)
     {
         var active = servers.Read() ?? throw new InvalidDataException("Missing installed server.");
         using var settings = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(servers.Runtime(active.Folder),"appsettings.json")));
@@ -53,12 +52,15 @@ internal sealed class PlayerWorld
         }
         var managed = Path.Combine(root, "cache", revision, "static.evescache");
         var loose = Path.Combine(root, "static.evescache");
-        return !File.Exists(managed) && File.Exists(loose) ? loose : managed;
+        return !managedOnly && !File.Exists(managed) && File.Exists(loose) ? loose : managed;
     }
     record Keys(string Db, string Game, int Port);
     Process? host;
-    WorldGateway? gateway;
+    bool sharedTls;
     public string? SharedAddress { get; private set; }
+    internal string SharingHint => SharedAddress is not { } address ? "" : !sharedTls
+        ? $"Friends can join {address} with TLS off."
+        : "Friends can join with TLS on. Share a name or IP on your certificate and port 26000.";
     LocalPlaySession? localSession;
     IPAddress? hostAddress;
     string? pipe;
@@ -202,11 +204,19 @@ internal sealed class PlayerWorld
             File.Exists(Path.Combine(root, "static.evescache")) || File.Exists(Path.Combine(root, "support-v1","dotnet","dotnet.exe")) ||
             File.Exists(Path.Combine(root, "downloads",PlayerAssets.Client.Name)) || File.Exists(Path.Combine(root, "downloads",PlayerAssets.Sde.Name)) ||
             FindPackage(root) != null || ServerInstallation.LooseServer(root) != null) return;
+        string downloads = Path.Combine(root, "downloads");
+        if (Directory.Exists(downloads))
+        {
+            PlayerAssets.CheckClientPath(root, downloads);
+            if (Directory.EnumerateFiles(downloads, "evesharper-static-*.evescache", SearchOption.TopDirectoryOnly).Any()) return;
+        }
         foreach (var entry in new DirectoryInfo(root).EnumerateFileSystemInfos())
         {
             if (entry is FileInfo && (entry.Attributes & FileAttributes.ReparsePoint) == 0 &&
                 (entry.Name.Equals(PlayerAssets.Client.Name, StringComparison.OrdinalIgnoreCase) ||
-                 entry.Name.Equals(PlayerAssets.Sde.Name, StringComparison.OrdinalIgnoreCase))) continue;
+                 entry.Name.Equals(PlayerAssets.Sde.Name, StringComparison.OrdinalIgnoreCase) ||
+                 entry.Name.Equals("static-cache-url.txt", StringComparison.OrdinalIgnoreCase) ||
+                 (entry.Name.StartsWith("evesharper-static-", StringComparison.OrdinalIgnoreCase) && entry.Extension.Equals(".evescache", StringComparison.OrdinalIgnoreCase)))) continue;
             throw new IOException("This folder contains other files. Choose an empty folder or an existing EveSharper installation.");
         }
     }
@@ -242,50 +252,33 @@ internal sealed class PlayerWorld
 
     FileStream Lock() => new(Path.Combine(root, "world.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
-    public async Task Prepare(bool trustWindows, CancellationToken token, string? portraits = null, string? databaseMode = null)
+    public async Task Prepare(CancellationToken token, string? portraits = null, string? databaseMode = null)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         Claim(root);
         using var operation = Lock();
 
         var build = Active();
+        var local = LocalClientSettings.FromPackage(build.Runtime) ?? throw new InvalidDataException("This server package requires legacy client setup. Install a release that supports isolated local play.");
         await EnsureSupport(token);
+        var toolPath = Path.Combine(build.Runtime, "EveSharper.Tools.dll");
+        var usage = await Run(Command(Dotnet, toolPath), token);
+        if (!usage.Contains("setup-cache <cache-file>", StringComparison.Ordinal))
+            throw new InvalidDataException("This server package does not support verified cache setup. Install an updated server package.");
         await CheckDatabaseMode(databaseMode, token);
-        PlayerAssets.CheckInstallSpace(root, root);
+        PlayerAssets.CheckInstallSpace(root, root, clientOnly: true);
         if (portraits != null && !Directory.Exists(Path.Combine(root,"portraits")))
         {
             progress.Report("Installing optional agent portraits…");
             await InstallPortraitPack(token, portraits);
         }
-        string downloads = Path.Combine(root, "downloads");
         await EnsureClient(token);
         progress.Report("Preparing the dedicated EVE client…");
-        if (LocalClientSettings.FromPackage(build.Runtime) is { } local)
-            await PrepareLocalClient(local, token);
-        else
-        {
-            string[] setup = ["setup-client", Client];
-            await Tool(build.Runtime, trustWindows ? [.. setup, "--trust"] : setup, token);
-            await Tool(build.Runtime, [.. setup, "--check"], token);
-        }
-        var cache = Cache(build.Version);
-        if (!File.Exists(cache))
-        {
-            var sde = await PlayerAssets.Obtain(PlayerAssets.Sde, downloads, root, progress, token);
-            string cacheDir = Path.GetDirectoryName(cache)!;
-            Directory.CreateDirectory(cacheDir);
-            string tables = Path.Combine(cacheDir, "tables");
-            progress.Report("Reading static data from the EVE client and SDE…");
-            await Tool(build.Runtime, ["extract-static", sde, Client, tables], token);
-            string staged = cache + "." + Guid.NewGuid().ToString("N");
-            try
-            {
-                progress.Report("Building the server’s static data cache…");
-                await Tool(build.Runtime, ["build-cache", tables, Path.Combine(tables, "manifest.json"), staged], token);
-                File.Move(staged, cache);
-            }
-            finally { File.Delete(staged); }
-        }
+        await PrepareLocalClient(local, token);
+        progress.Report("Preparing the server’s game data…");
+        string cache = Cache(build.Version, managedOnly: true);
+        PlayerAssets.CheckClientPath(root, cache);
+        await Run(Command(Dotnet, toolPath, "setup-cache", cache, root, Client), token);
         bool startedDb = await StartDatabase(token, databaseMode);
         try
         {
@@ -564,10 +557,18 @@ internal sealed class PlayerWorld
     ProcessStartInfo HostInfo((Version Version, string Runtime) build, bool checkOnly)
     {
         var info = ServerCommand(Path.Combine(build.Runtime, "EveSharper.Host.dll"));
+        ServerInstallation.UseHostConfiguration(info, build.Runtime);
         info.Environment["EveSharper__StorePath"] = Store;
         info.Environment["EveSharper__StaticCachePath"] = Cache(build.Version);
-        if (UsesLocalPlaintext(build.Runtime))
-            info.Environment["EveSharper__LocalPlaintext"] = "true";
+        if (LocalClientSettings.FromPackage(build.Runtime) is { } profile)
+        {
+            if (profile.ExplicitTlsSetting)
+            {
+                info.Environment["EveSharper__UseTls"] = "false";
+                info.Environment["EveSharper__GatewayBindHost"] = RelayWire.HostAddress.ToString();
+            }
+            else info.Environment["EveSharper__LocalPlaintext"] = "true";
+        }
         else
         {
             info.Environment["EveSharper__ChatCertificatePath"] = Path.Combine(Certificates, "chat-cert.pem");
@@ -581,7 +582,7 @@ internal sealed class PlayerWorld
     }
 
     public async Task Start(bool openClient, CancellationToken token, IPAddress? bindAddress = null,
-        IReadOnlyList<string>? clientArguments = null, IPAddress? shareAddress = null)
+        IReadOnlyList<string>? clientArguments = null, IPAddress? shareAddress = null, WorldSharing? sharing = null)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         if (!Ready) throw new InvalidOperationException("Finish world setup before playing.");
@@ -599,6 +600,8 @@ internal sealed class PlayerWorld
             playLock = Lock();
             try
             {
+                if (shareAddress != null && (local == null || sharing?.Address != shareAddress.ToString()))
+                    throw new InvalidOperationException("Choose a supported server package and a home network interface before sharing.");
                 var build = Active();
                 if (local != null) await PrepareLocalClient(local, token);
                 int[] requiredPorts = local != null ? RelayWire.Ports :
@@ -614,6 +617,8 @@ internal sealed class PlayerWorld
                 var info = HostInfo(build, false);
                 info.Environment["EveSharper__GameBindHost"] = address.ToString();
                 info.Environment["EveSharper__ChatBindHost"] = address.ToString();
+                var expectedListener = WorldSharing.ConfigureServer(info, sharing, shareAddress);
+                bool listenerReady = false;
                 pipe = "EveSharper-Play-" + Guid.NewGuid().ToString("N");
                 info.Environment["EveSharper__PlayShutdownPipe"] = pipe;
                 info.RedirectStandardOutput = info.RedirectStandardError = true;
@@ -623,7 +628,13 @@ internal sealed class PlayerWorld
                 {
                     if (args.Data == null) return;
                     lock (logs) { if (logs.Count < 60) logs.Enqueue(args.Data); }
-                    if (args.Data.Contains("Application started.", StringComparison.Ordinal)) ready.TrySetResult();
+                    if (expectedListener != null && args.Data == expectedListener) listenerReady = true;
+                    if (args.Data.Contains("Application started.", StringComparison.Ordinal))
+                    {
+                        if (expectedListener != null && !listenerReady)
+                            ready.TrySetException(new IOException("Sharper did not confirm the player connection. Install a server package with player connection support before sharing."));
+                        else ready.TrySetResult();
+                    }
                     if (args.Data.Contains(" logged in from ", StringComparison.Ordinal)) progress.Report("Pilot logged in to Sharper.");
                     if (args.Data.Contains("Native chat authenticated and bound character ", StringComparison.Ordinal)) progress.Report("In-game chat connected.");
                 }
@@ -635,7 +646,7 @@ internal sealed class PlayerWorld
                 hostAddress = address;
                 if (shareAddress != null && local != null)
                 {
-                    gateway = new WorldGateway(shareAddress, 26000, local.CryptoPack);
+                    sharedTls = sharing!.RequireTls;
                     SharedAddress = $"{shareAddress}:26000";
                 }
             }
@@ -670,7 +681,7 @@ internal sealed class PlayerWorld
     {
         try
         {
-            if (gateway != null) { await gateway.DisposeAsync(); gateway = null; SharedAddress = null; }
+            SharedAddress = null; sharedTls = false;
             if (SupportsLocalPlay && localSession != null)
             {
                 var session = localSession;

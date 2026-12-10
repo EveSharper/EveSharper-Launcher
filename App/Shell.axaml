@@ -125,7 +125,7 @@
                 </Border>
                 <StackPanel x:Name="LauncherActivity" Grid.Column="1" IsVisible="False" Spacing="6" Orientation="Horizontal" VerticalAlignment="Center" ToolTip.Tip="Downloading and verifying the launcher update">
                     <Path Classes="spinner" RenderTransform="rotate(0deg)" Data="M 6,1 A 5,5 0 1 1 1,6" Width="12" Height="12" Stroke="#D5B589" StrokeThickness="1.5" RenderTransformOrigin="50%,50%"/>
-                    <TextBlock Text="Updating…" Foreground="#B4BABD" FontSize="11" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+                    <TextBlock Text="Updatingâ€¦" Foreground="#B4BABD" FontSize="11" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
                 </StackPanel>
                 <Button x:Name="ProjectLink" Grid.Column="2" Content="GitHub" Click="PageClick"
                     AutomationProperties.Name="EveSharper launcher source on GitHub" ToolTip.Tip="View the launcher source on GitHub"
@@ -184,7 +184,8 @@
             </StackPanel>
             <StackPanel x:Name="JoinPanel" IsVisible="False" Grid.ColumnSpan="2" Margin="0,0,0,6">
                 <TextBlock x:Name="JoinStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
-
+                <Button x:Name="UseConnectionLink" Content="Use connection details…" Click="ConnectionLinkClick" HorizontalAlignment="Right"
+                        Background="Transparent" BorderThickness="0" Foreground="#E8C697" Padding="4" FontSize="13"/>
             </StackPanel>
             <Grid x:Name="FolderSelector" Grid.Row="2" RowDefinitions="Auto,Auto" RowSpacing="5">
                 <TextBlock Text="Installation folder" Foreground="#D1DCE5" FontSize="13"/>
@@ -197,7 +198,7 @@
                 </Border>
             </Grid>
             <Grid x:Name="EndpointSelector" IsVisible="False" Grid.Row="2" ColumnDefinitions="*,85" RowDefinitions="Auto,Auto" RowSpacing="5" ColumnSpacing="10">
-                <TextBlock Text="Server address" FontSize="13"/><TextBlock Grid.Column="1" Text="Port" FontSize="13"/>
+                <TextBlock Text="Server address" FontSize="13" VerticalAlignment="Center"/><TextBlock Grid.Column="1" Text="Port" FontSize="13" VerticalAlignment="Center"/>
                 <TextBox x:Name="ServerAddress" Grid.Row="1" Watermark="IP address or hostname" AutomationProperties.Name="Server address" Height="50" VerticalContentAlignment="Center"/>
                 <TextBox x:Name="ServerPort" Grid.Row="1" Grid.Column="1" Text="26000" AutomationProperties.Name="Server port" Height="50" VerticalContentAlignment="Center"/>
             </Grid>
@@ -227,10 +228,18 @@
                                 <StackPanel Margin="0,4,0,0">
                                     <Border Classes="settingGroup"><StackPanel Spacing="3">
                                         <TextBlock Classes="settingTitle" Text="Home network"/>
-                                        <CheckBox x:Name="ShareWorld" Content="Allow other players on my home network" IsCheckedChanged="ShareChanged"/>
-                                        <TextBlock Classes="hint" Text="Players on your network can join using this PC’s address while the world is running."/>
-                                        <ComboBox x:Name="ShareInterface" IsVisible="False" AutomationProperties.Name="Home network address"/>
-                                        <CheckBox x:Name="TrustLegacy" IsVisible="False" Content="Trust the legacy local gateway certificate on Windows"/>
+                                        <CheckBox x:Name="ShareWorld" Content="Allow other players to join" IsCheckedChanged="ShareChanged"/>
+                                        <TextBlock Classes="hint" Text="Players on your network can join using this PCâ€™s address while the world is running."/>
+                                        <StackPanel x:Name="SharingOptions" IsVisible="False" Spacing="6">
+                                            <ComboBox x:Name="ShareInterface" AutomationProperties.Name="Home network address"/>
+                                            <CheckBox x:Name="ShareTls" Content="Encrypt player connections (TLS)" IsCheckedChanged="ShareChanged"/>
+                                            <TextBlock x:Name="SharePlainHint" Classes="hint" TextWrapping="Wrap" Text="Without TLS, people on the network path can read sign-in traffic and chat."/>
+                                            <StackPanel x:Name="ShareCertificateOptions" IsVisible="False" Spacing="4">
+                                                <TextBlock Classes="hint" TextWrapping="Wrap" Text="Players must connect with a name or IP covered by your certificate."/>
+                                                <Button x:Name="ShareCertificate" Content="Choose certificate fileâ€¦" Click="SharingFileClick"/>
+                                                <Button x:Name="ShareKey" Content="Choose private key fileâ€¦" Click="SharingFileClick"/>
+                                            </StackPanel>
+                                        </StackPanel>
                                     </StackPanel></Border>
                                     <Border Classes="settingGroup"><StackPanel Spacing="3">
                                         <TextBlock Classes="settingTitle" Text="World database"/>
@@ -254,9 +263,15 @@
                                     </StackPanel></Border>
                                 </StackPanel>
                             </TabItem>
-                            <TabItem Header="Connect"/>
+                            <TabItem Header="Connect">
+                                <Border Classes="settingGroup" Margin="0,4,0,0"><StackPanel Spacing="4">
+                                    <TextBlock Classes="settingTitle" Text="Server connection"/>
+                                    <CheckBox x:Name="JoinTls" Content="Require TLS" IsChecked="True"/>
+                                    <TextBlock Classes="hint" TextWrapping="Wrap" Text="New server addresses use TLS by default. Your choice is remembered for each address and port."/>
+                                </StackPanel></Border>
+                            </TabItem>
                         </TabControl>
-                        <Button x:Name="RemoveSetup" Content="Remove installation…" Click="RemoveClick" Margin="14,16,0,4"
+                        <Button x:Name="RemoveSetup" Content="Remove installationâ€¦" Click="RemoveClick" Margin="14,16,0,4"
                                 Padding="14,7" HorizontalAlignment="Left" Background="Transparent" BorderBrush="#5E4F4F" Foreground="#E3C0B9"/>
                     </StackPanel>
                 </ScrollViewer>
@@ -291,7 +306,7 @@
                                     <Border BorderBrush="#48545A" BorderThickness="1,0,0,0" Padding="12,3">
                                         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
                                             <TextBlock Text="{Binding}" Foreground="#AEBBC4" TextWrapping="Wrap" VerticalAlignment="Center"/>
-                                            <Button Grid.Column="1" Content="Retire…" Click="RetirePilotClick" ToolTip.Tip="Retire this character through EVE"
+                                            <Button Grid.Column="1" Content="Retireâ€¦" Click="RetirePilotClick" ToolTip.Tip="Retire this character through EVE"
                                                 Padding="8,2" MinHeight="24" FontSize="12" Margin="0" Background="Transparent" BorderThickness="0" Foreground="#B6C2CB"/>
                                         </Grid>
                                     </Border>

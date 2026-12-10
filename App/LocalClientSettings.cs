@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace EveSharper.Launcher;
 
-internal sealed record LocalClientSettings(string CryptoPack)
+internal sealed record LocalClientSettings(string CryptoPack, bool ExplicitTlsSetting = false)
 {
     internal const string LocalServer = "127.0.0.1";
     internal const string CrashSink = "http://local@127.0.0.1:26002/1";
@@ -16,7 +16,9 @@ internal sealed record LocalClientSettings(string CryptoPack)
     {
         using var settings = JsonDocument.Parse(File.ReadAllBytes(path));
         var root = settings.RootElement;
-        if (!root.TryGetProperty("EveSharper", out var server) ||
+        if (!root.TryGetProperty("EveSharper", out var server)) return null;
+        bool explicitTls = server.TryGetProperty("UseTls", out var tls);
+        if (explicitTls ? tls.GetBoolean() :
             !server.TryGetProperty("LocalPlaintext", out var mode) || !mode.GetBoolean()) return null;
 
         // The signed 0.1.2 package selected Placebo through its setup tool.
@@ -24,7 +26,7 @@ internal sealed record LocalClientSettings(string CryptoPack)
             ? value.GetString() : "Placebo";
         if (pack is not ("Placebo" or "CryptoAPI"))
             throw new InvalidDataException("This server package requests an unsupported client crypto mode.");
-        return new(pack);
+        return new(pack, explicitTls);
     }
 
     public void Prepare(string client, string archiveDirectory, string previousAuthority)

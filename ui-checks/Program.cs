@@ -1,0 +1,174 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text.Json;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Threading;
+using EveSharper.Launcher;
+
+internal static class Program
+{
+    const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+    [STAThread] static int Main(string[] args)
+    {
+        if (args.Length == 0)
+        {
+            // Run the real Shell twice against temporary launcher files. Never read or edit a player profile.
+            var dir = Directory.CreateTempSubdirectory("evesharper-prefs-check-");
+            try
+            {
+                var preconfigured = Directory.CreateDirectory(Path.Combine(dir.FullName, "preconfigured"));
+                File.WriteAllText(Path.Combine(preconfigured.FullName, "static-cache-url.txt"), "https://mirror.example/cache");
+                var inspect = typeof(App).Assembly.GetType("EveSharper.Launcher.PlayerWorld", true)!
+                    .GetMethod("InspectFolder", BindingFlags.Static | BindingFlags.Public)!;
+                inspect.Invoke(null, new object[] { preconfigured.FullName });
+                File.WriteAllText(Path.Combine(preconfigured.FullName, "other.txt"), "keep");
+                try { inspect.Invoke(null, new object[] { preconfigured.FullName }); throw new Exception("Unrelated install folder accepted."); }
+                catch (TargetInvocationException error) when (error.InnerException is IOException) { }
+                foreach (string phase in new[] { "edit", "reopen" })
+                {
+                    var start = new ProcessStartInfo("dotnet") { UseShellExecute = false };
+                    foreach (var arg in new[] { typeof(Program).Assembly.Location, "--server-root", dir.FullName, phase }) start.ArgumentList.Add(arg);
+                    using var child = Process.Start(start)!; child.WaitForExit(); if (child.ExitCode != 0) return child.ExitCode;
+                }
+                Console.WriteLine("Passed launcher preference checks in two separate processes."); return 0;
+            }
+            finally { dir.Delete(true); }
+        }
+        if (args is not ["--server-root", var dirName, var step] || !Path.GetFileName(dirName).StartsWith("evesharper-prefs-check-") ||
+            !string.Equals(Path.GetFullPath(Path.GetDirectoryName(dirName)!), Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath())), OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
+            throw new Exception("Run this check without arguments.");
+        string profile = Path.GetFullPath(dirName), old = Path.Combine(profile,"previous"), draft=Path.Combine(profile,"uninstalled world");
+        string activeClient = Path.Combine(profile,"old-client"), clientDraft=Path.Combine(profile,"client draft");
+        string shared = Path.Combine(profile,"launcher-preferences.json");
+        AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
+        if (step=="edit")
+        {
+            File.WriteAllText(Path.Combine(profile,"world-path.txt"),old);
+            File.WriteAllBytes(Path.Combine(profile,"connection.json"),JsonSerializer.SerializeToUtf8Bytes(new{Folder=activeClient,Address="old.invalid",Port=26000,RequireTls=false}));
+        }
+        var win=new Shell();
+        T C<T>(string name) where T:Control => win.FindControl<T>(name) ?? throw new Exception(name);
+        void Set(string name,string text)=>C<TextBox>(name).Text=text;
+        bool On(string name)=>C<CheckBox>(name).IsChecked==true;
+        void Flag(string name,bool value)=>C<CheckBox>(name).IsChecked=value;
+        void Call(string name,params object?[] values)=>typeof(Shell).GetMethod(name,Hidden)!.Invoke(win,values);
+        void Must(bool ok,string detail){if(!ok)throw new Exception(detail);}
+        void Pump(Func<bool> done)
+        {
+            var limit=Stopwatch.StartNew();
+            if (done()) return;
+            var frame = new DispatcherFrame();
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
+            timer.Tick += (_, _) => { if (done() || limit.Elapsed > TimeSpan.FromSeconds(8)) frame.Continue = false; };
+            timer.Start();
+            try { Dispatcher.UIThread.PushFrame(frame); } finally { timer.Stop(); }
+            Must(done(), "Timed out waiting for the UI");
+        }
+        string cert=Path.Combine(profile,"example.crt"),key=Path.Combine(profile,"private-test.key");
+        void Catalog()
+        {
+            var field=typeof(Shell).GetField("assets",Hidden)!;
+            var data=JsonSerializer.Deserialize("""{"Schema":1,"ClientBuild":3724492,"MarketPresets":[{"Id":"test","Name":"Test market","File":null}],"Portraits":null}""",field.FieldType);
+            field.SetValue(win,data);Call("ShowMarketChoices");
+        }
+        string[] interfaces = ["192.0.2.20","192.0.2.21"];
+        void Interfaces()
+        {
+            C<ComboBox>("ShareInterface").ItemsSource = interfaces;
+            Call("LoadSharing",(object)interfaces);
+        }
+        void AccountDraft(bool first)
+        {
+            // Open and cancel the real account form without provisioning a server or creating an account.
+            typeof(Shell).GetField("hostReady",Hidden)!.SetValue(win,true);
+            Call("NewAccountClick",null,new Avalonia.Interactivity.RoutedEventArgs());
+            var form=(CreateAccountSheet)C<ContentControl>("SheetBody").Content!;
+            var name=form.FindControl<TextBox>("Username")!;
+            var pass=form.FindControl<TextBox>("Password")!;
+            var repeat=form.FindControl<TextBox>("RepeatPassword")!;
+            if(first)
+            {
+                name.Text="QA account draft";pass.Text=repeat.Text="fake password must stay in memory";
+            }
+            else Must(name.Text=="QA account draft" && string.IsNullOrEmpty(pass.Text) && string.IsNullOrEmpty(repeat.Text),"Account draft or password handling failed.");
+            Call("CloseSheetClick",null,new Avalonia.Interactivity.RoutedEventArgs());
+            Pump(()=>C<ContentControl>("SheetBody").Content==null);
+            typeof(Shell).GetField("hostReady",Hidden)!.SetValue(win,false);
+        }
+        if(step=="edit")
+        {
+            Must(!On("JoinTls"),"Older connection setting lost.");
+            Set("HostDestination",draft);Set("JoinDestination",clientDraft);Call("UpdateSettings");
+            Interfaces();Flag("ShareWorld",true);C<ComboBox>("ShareInterface").SelectedItem=interfaces[1];
+            Flag("ShareTls",true);
+            C<RadioButton>("DockerDatabase").IsChecked=true;Flag("InstallPortraits",true);
+            Call("SelectSharingFile",false,cert);Call("SelectSharingFile",true,key);
+            Catalog();C<ComboBox>("MarketChoice").SelectedIndex=1;
+            AccountDraft(true);
+            var two=new Shell(); // Both windows loaded the same older settings.
+            two.FindControl<TextBox>("ServerAddress")!.Text="should-survive.invalid";
+            two.Close();
+            Set("ServerPort","12x");
+            Pump(()=>File.Exists(shared) && File.ReadAllText(shared).Contains("12x"));
+            Must(File.ReadAllText(shared).Contains("should-survive.invalid"),"A second window's unrelated edit was overwritten.");
+            Set("ServerAddress","nearly.typed.");Flag("JoinTls",false);
+            win.Close(); // Last text and TLS edit have not waited for the timer.
+            Must(!Directory.Exists(draft) && !Directory.Exists(clientDraft),"Typing a path created an installation.");
+        }
+        else
+        {
+            Must(C<TextBox>("HostDestination").Text==draft && C<TextBox>("JoinDestination").Text==clientDraft,"Draft folders not restored.");
+            Must(C<TextBox>("ServerAddress").Text=="nearly.typed." && C<TextBox>("ServerPort").Text=="12x" && !On("JoinTls"),"Typed endpoint or its TLS choice lost on close.");
+            Call("UpdateSettings");Interfaces();Catalog();
+            Must(On("ShareWorld") && On("ShareTls") && (string?)C<ComboBox>("ShareInterface").SelectedItem==interfaces[1],"Host settings not restored.");
+            AccountDraft(false);
+            Must(!File.ReadAllText(shared).Contains("fake password"),"A password was saved.");
+            Must(C<RadioButton>("DockerDatabase").IsChecked==true && On("InstallPortraits") && C<ComboBox>("MarketChoice").SelectedIndex==1,"Install or market choices lost on refresh.");
+            Must(C<Button>("ShareCertificate").Content!.ToString()!.Contains("example.crt") && C<Button>("ShareKey").Content!.ToString()!.Contains("private-test.key"),"Selected certificate paths were lost.");
+            Set("HostDestination",old);Call("UpdateSettings");Must(!On("ShareWorld"),"Another world inherited the draft's choices.");
+            Set("HostDestination",draft);Call("UpdateSettings");Must(On("ShareWorld")&&On("ShareTls"),"Switching world folders lost settings.");
+            // Use the real modal and save its result in this disposable preferences folder.
+            const string samplePin="0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+            Call("ConnectionLinkClick",null,new Avalonia.Interactivity.RoutedEventArgs());
+            var linkModal=(UserControl)C<ContentControl>("SheetBody").Content!;
+            var linkPanel=(StackPanel)linkModal.Content!;
+            var paste=linkPanel.Children.OfType<TextBox>().Single();
+            var use=linkPanel.Children.OfType<Button>().Single();
+            paste.Text="evesharper://test.invalid:26000?tls=off&pin="+samplePin;
+            Must(!use.IsEnabled,"Plaintext with a fingerprint was accepted.");
+            paste.Text="evesharper://test.invalid:26009?tls=on&pin="+samplePin;
+            Pump(()=>use.IsEnabled);
+            use.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Pump(()=>C<ContentControl>("SheetBody").Content==null && C<TextBlock>("JoinStatus").Text=="Server details saved.");
+            Must(On("JoinTls") && C<TextBox>("ServerAddress").Text=="test.invalid" && C<TextBox>("ServerPort").Text=="26009","Pasted host settings did not reach Connect.");
+            win.Close();win=new Shell();
+            Must(On("JoinTls") && C<TextBox>("ServerAddress").Text=="test.invalid" && File.ReadAllText(shared).Contains(samplePin),"Pasted server not remembered after restart.");
+            Flag("ShareWorld",false);win.Close();win=new Shell();Call("UpdateSettings");Interfaces();
+            Must(!On("ShareWorld") && On("ShareTls") && (string?)C<ComboBox>("ShareInterface").SelectedItem==interfaces[1],"Closing without Play forgot sharing was turned off or lost its options.");
+            Set("ServerAddress","127.0.0.1"); Must(On("JoinTls"),"A new host inherited plaintext.");
+            Set("ServerPort",""); win.Close();
+            win=new Shell();Must(C<TextBox>("ServerPort").Text=="","An explicitly empty port became the default port.");
+            if(OperatingSystem.IsWindows())
+            {
+                // Refuse the TLS handshake on an ephemeral test service. No game files or public hosts are touched.
+                using var server=new TcpListener(IPAddress.Loopback,0);server.Start();
+                int port=((IPEndPoint)server.LocalEndpoint).Port;Set("ServerPort",port.ToString());
+                Flag("JoinTls",false);win.Close();win=new Shell();Must(!On("JoinTls"),"Explicit setting lost.");
+                Flag("JoinTls",true);
+                var accepted=Task.Run(async()=>{using var client=await server.AcceptTcpClientAsync();});
+                typeof(Shell).GetField("clientReady",Hidden)!.SetValue(win,true);
+                Call("JoinClick",null,new Avalonia.Interactivity.RoutedEventArgs());
+                Pump(()=>!(bool)typeof(Shell).GetField("busy",Hidden)!.GetValue(win)!);
+                Must(accepted.IsCompletedSuccessfully && C<TextBlock>("JoinStatus").Text?.Contains("TLS")==true,"Expected loopback TLS failure.");
+                win.Close();win=new Shell();
+                Must(On("JoinTls") && C<TextBox>("ServerPort").Text==port.ToString(),"Failed connection discarded the selected protection.");
+            }
+            Must(File.ReadAllText(Path.Combine(profile,"world-path.txt"))==old && File.ReadAllText(Path.Combine(profile,"connection.json")).Contains("old-client"),"A draft changed the active installation.");
+            win.Close();
+        }
+        return 0;
+    }
+}

@@ -2,30 +2,36 @@
 
 The EveSharper desktop launcher uses C# and Avalonia. On Windows x64 it sets up a local world for EVE client **3724492** and static data export **3720952**. The launcher UI also targets macOS and Linux. Local Play, world setup and EveConsole retail sign-in require the Windows x64 build for now. Saved character files can be opened for preview on the other platforms.
 
+## Server game data
+
+Hosting uses the cache verified by Sharper. Put a matching published cache in the install folder to use it offline. Sharper can download it or, on Windows, rebuild it from the original client and matching export if unavailable. Connecting to a remote world needs no server cache.
+
+To use a different cache mirror, put its full download URL on one line in `static-cache-url.txt` in the folder selected under **Host a world**. Sharper reads it the next time it needs to download the cache. Remove the file to use Archive.org again.
+
 ## Set up and play
 
 1. Download and double-click **EveSharper.Launcher.exe** for Windows x64. The executable runs on its own. [Download the latest launcher](https://github.com/EveSharper/EveSharper-Launcher/releases/latest/download/EveSharper.Launcher.exe)
 2. Under **Host a world**, select the install folder. **Install** checks for a compatible client, signed server release and static data already there. A fresh client needs 33.2 GB for its download and 52.5 GB to extract. A prepared world keeps its game database.
-3. On a new world, **Accounts → Create** sets your local EVE username and password. Sign into EVE to create a fresh character, or import characters from retail or an EveJS file or folder in **Accounts**. Select the destination account, choose **Import**, then choose **Import file or folder** or **Import retail character**. The account list shows the characters saved on each account when the server supports the roster command. Retail uses the official sign-in in your browser. Older worlds keep their original pilot account.
-4. **Host a world → Play** starts the database, Sharper and the first EVE window. **Launch another client** opens another window on the same server with its own EVE settings profile. Close windows in EVE. Closing the last one brings the launcher back and leaves the world online. **Stop server** asks for confirmation before ending the session.
+3. On a new world, **Accounts â†’ Create** sets your local EVE username and password. Sign into EVE to create a fresh character, or import characters from retail or an EveJS file or folder in **Accounts**. Select the destination account, choose **Import**, then choose **Import file or folder** or **Import retail character**. The account list shows the characters saved on each account when the server supports the roster command. Retail uses the official sign-in in your browser. Older worlds keep their original pilot account.
+4. **Host a world â†’ Play** starts the database, Sharper and the first EVE window. **Launch another client** opens another window on the same server with its own EVE settings profile. Close windows in EVE. Closing the last one brings the launcher back and leaves the world online. **Stop server** asks for confirmation before ending the session.
 
 The Windows player launcher checks for a newer stable launcher release on startup. It downloads in the background, verifies the GitHub asset checksum and tests the new executable. The next time you open your usual launcher shortcut it starts the verified version. A small indicator beside GitHub appears during a launcher download. An available Sharper server update appears above Play on the hosted world. Install the first version with this feature manually if you previously downloaded an older launcher.
 
-**Connect to a server** installs only EVE and the connection helper. Once installed, enter the host's address and port (default 26000) and press **Play**. Use an account issued on that world. A successful connection saves the address for next time.
+**Connect to a server** installs EVE and its connection helper. Enter the host's address and port (default 26000). **Settings â†’ Connect â†’ Require TLS** is on by default. Turn it off only for a host that explicitly offers plaintext. Press **Play** and sign in to EVE with your world account. A successful connection saves the address and choice. Editing the address or port turns TLS back on. Certificate errors stop the connection.
 
-To let others join a hosted world on your home network, enable **Settings → Hosted → Allow other players on my home network**, select the network interface and start the world. The launcher shows the address to share. The isolated client connects through a gateway which only forwards Sharper’s six service ports. The server advertises its client login mode. A public address uses TLS with normal certificate and hostname verification. A separate host can run the launcher’s gateway alongside a compatible Sharper backend listening on 127.0.0.2:
+To host on your home network, enable **Settings â†’ Hosted â†’ Allow other players on my home network**, select the interface and start the world. The launcher passes those settings to Sharper. **Sharper owns the incoming port** and reports when it is ready. Turning the option off leaves the world playable on this PC. Sharing settings take effect on the next world start. Older server packages can still host locally. Sharing requires a package that supports player connections.
 
-```text
-EveSharper.Launcher --world-gateway <listen-IP> <port> <appsettings.json> [certificate.pem private-key.pem]
-```
+For encrypted play, enable **Encrypt player connections** and select the certificate and matching private key in PEM format. Sharper reads those files. Give players the name or IP on the certificate. For unencrypted play, players can use the address shown and turn off **Require TLS**. Anyone on the network path can read unencrypted traffic.
 
-A public host needs a reachable port and a publicly trusted certificate for the address its players enter. On a private address the gateway supports home-network traffic without certificate setup. A TLS TCP reverse proxy may also serve a loopback gateway.
+A dedicated host runs EveSharper.Host with its own `ExternalPlayerListener` settings. No graphical launcher is required on the server. Sharper owns player login, available services and access checks. The account gateway, web proxy, report receiver and database remain private. Neither the player launcher nor Sharper creates firewall rules.
 
-Both install modes use the folder selected beside **Install**. Existing game files and matching ZIPs in that folder or its downloads subfolder are reused. **Settings → Hosted** holds home-network sharing, the world database choice and optional portraits. For portraits, put the optional pack in the installation folder as `portraits.zip`. Docker requires a running local Linux container engine.
+The launcher remembers your edits as you type, even if you close it before pressing **Play** or **Install**. New server addresses default to TLS. Returning to a saved address and port restores the protection you chose there. A folder you are typing stays separate from the installed world until setup succeeds. Sharing and certificate selections belong to each world. Remembering a market preset does not seed the market.
 
-**Settings → Remove installation** shows the target folder. Choose the components and type **REMOVE** to confirm. Hosted offers the client, server and stopped portable database independently. Connect offers the local client. A shared client serves both modes. Docker volumes stay with Docker. The launcher recycles the selected setup files and preserves the downloaded archives.
+Both install modes use the folder selected beside **Install**. Existing game files and matching ZIPs in that folder or its downloads subfolder are reused. **Settings â†’ Hosted** holds home-network sharing, the world database choice and optional portraits. For portraits, put the optional pack in the installation folder as `portraits.zip`. Docker requires a running local Linux container engine.
 
-The Accounts page groups characters beneath their login. Click the masked password and press Ctrl+C to copy. Windows protects saved passwords for its current user. Accounts without a locally saved password show that directly. **Retire…** leads to EVE’s character-selection screen, where the account owner starts the biomass timer and confirms retirement after the wait.
+**Settings â†’ Remove installation** shows the target folder. Choose the components and type **REMOVE** to confirm. Hosted offers the client, server and stopped portable database independently. Connect offers the local client. A shared client serves both modes. Docker volumes stay with Docker. The launcher recycles the selected setup files and preserves the downloaded archives.
+
+The Accounts page groups characters beneath their login. Click the masked password and press Ctrl+C to copy. Windows protects saved passwords for its current user. Accounts without a locally saved password show that directly. **Retireâ€¦** leads to EVEâ€™s character-selection screen, where the account owner starts the biomass timer and confirms retirement after the wait.
 
 First-time hosting needs a server release with both player provisioning and the portable/Docker database commands. An existing portable world created by an earlier launcher can continue using its installed binaries with its original server.
 
@@ -61,13 +67,15 @@ Pull requests and pushes to `main` build and test the launcher on a GitHub-hoste
 
 ## Server downloads
 
-On startup the standalone launcher checks for a stable `server-vX.Y.Z` release. First installation becomes available when the team publishes its first signed player-compatible server package. Server releases use GitHub’s `make_latest: false` so the player download link continues to select the launcher. The launcher build workflow has access only to this public repository.
+On startup the standalone launcher checks for a stable `server-vX.Y.Z` release. First installation becomes available when the team publishes its first signed player-compatible server package. Server releases use GitHubâ€™s `make_latest: false` so the player download link continues to select the launcher. The launcher build workflow has access only to this public repository.
 
 For an offline server package, put the signed server ZIP and its two verification files in the chosen install folder or its server subfolder. Keep `evesharper-release.json` and its `.sig` beside the ZIP. Both local and online installs verify the same signature, size and SHA-256 before extraction.
 
 The online channel reads GitHub Releases anonymously and pins the community repository name and numeric ID. **Update** installs a new version alongside the old runtime. Compatible updates reuse the client and static cache. A failed world preparation reselects the previous runtime. New worlds keep their server runtime in the chosen folder. Existing worlds can reuse their previously installed server. World data lives in the folder selected during setup.
 
 The official channel and public verification key are included in `App/server-channel.json` and `App/release-key.pem`. New server versions appear under the community repository's Releases tab. [Public releases](https://github.com/EveSharper/EveSharper-Launcher/releases)
+
+Run the Windows close-and-reopen checks with `dotnet run --project ui-checks/Preferences.Checks.csproj`. These use disposable profiles.
 
 Run the download verification checks with `dotnet run --project checks/ServerFeed.Checks.csproj`.
 

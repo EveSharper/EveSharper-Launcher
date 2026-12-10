@@ -35,5 +35,10 @@ internal static class LocalClientSettingsChecks
         File.WriteAllText(file, """{"EveSharper":{"LocalPlaintext":true},"Launcher":{"ClientCryptoPack":"unknown"}}""");
         try { LocalClientSettings.FromPackage(package); throw new Exception("Accepted unsupported crypto pack."); }
         catch (InvalidDataException) { }
+        File.WriteAllText(file, """{"EveSharper":{"UseTls":false},"Launcher":{"ClientCryptoPack":"CryptoAPI"}}""");
+        if (LocalClientSettings.FromPackage(package) is not { ExplicitTlsSetting: true, CryptoPack: "CryptoAPI" })
+            throw new Exception("Explicit server transport was ignored.");
+        File.WriteAllText(file, """{"EveSharper":{"UseTls":true,"LocalPlaintext":true}}""");
+        if (LocalClientSettings.FromPackage(package) != null) throw new Exception("Legacy flag downgraded explicit TLS.");
     }
 }

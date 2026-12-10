@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Text.Json;
@@ -19,6 +20,27 @@ internal sealed class ServerInstallation(string root)
         ? Path.GetDirectoryName(root)! : Path.Combine(root, "versions", folder.ToString("N"));
 
     static bool Complete(string path) => HostFiles.Concat(["EveSharper.Tools.dll", "appsettings.json"]).All(n => File.Exists(Path.Combine(path,n)));
+    internal static void UseHostConfiguration(ProcessStartInfo info, string runtime)
+    {
+        // Sharper and its embedded web servers each construct a .NET host. They must read
+        // the same installed package even when the launcher was started from a developer shell.
+        foreach (string key in info.Environment.Keys.ToArray())
+        {
+            string name = key.Replace("__", ":");
+            if (name.StartsWith("DOTNET_", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("ASPNETCORE_", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("EVESHARPER_", StringComparison.OrdinalIgnoreCase))
+                name = name[(name.IndexOf('_') + 1)..];
+            if (name.StartsWith("EveSharper:", StringComparison.OrdinalIgnoreCase) ||
+                name.ToUpperInvariant() is "CONTENTROOT" or "ENVIRONMENT" or "APPLICATIONNAME" or "WEBROOT" or
+                    "HOSTINGSTARTUPASSEMBLIES" or "HOSTINGSTARTUPEXCLUDEASSEMBLIES" or "PREVENTHOSTINGSTARTUP" or "STATICWEBASSETS")
+                info.Environment.Remove(key);
+        }
+        string folder = Path.GetFullPath(runtime);
+        info.Environment["DOTNET_CONTENTROOT"] = folder;
+        info.Environment["ASPNETCORE_CONTENTROOT"] = folder;
+    }
+
     internal static string? LooseServer(string folder) =>
         new[] { Path.Combine(folder,"server"), folder }.FirstOrDefault(Complete);
 
