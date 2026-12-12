@@ -41,7 +41,7 @@ def build(output, version):
         raise SystemExit(f"Choose a new output directory: {output}")
     with tempfile.TemporaryDirectory(prefix="EveSharper-build-") as directory:
         work = Path(directory)
-        run("dotnet", "run", "--project", "checks/ServerFeed.Checks.csproj", "-c", "Release")
+        run("dotnet", "run", "--project", "checks/Launcher.Checks.csproj", "-c", "Release")
         for url, expected in RUNTIME_FILES:
             archive = work / url.rsplit("/", 1)[1]
             fetch(url, archive)

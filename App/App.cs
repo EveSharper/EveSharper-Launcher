@@ -21,6 +21,12 @@ public sealed partial class App : Application
             try { VerifyBundle(); return 0; }
             catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
         }
+        if (Cli.Handles(args))
+        {
+            // The launcher is a window app; a command run from a terminal writes to that terminal unless its output is redirected.
+            if (!Console.IsOutputRedirected) AttachConsole(AttachParentProcess);
+            return Cli.Run(args);
+        }
         if (LauncherUpdates.ForUser().StartInstalled(args)) return 0;
         return AppBuilder.Configure<App>().UsePlatformDetect().StartWithClassicDesktopLifetime(args);
     }
@@ -30,7 +36,7 @@ public sealed partial class App : Application
         var assembly = typeof(App).Assembly;
         Stream Resource(string name) => assembly.GetManifestResourceStream(name)
             ?? throw new InvalidDataException($"Missing launcher resource {name}.");
-        if (!ServerFeed.Installed().TrustConfigured) throw new InvalidDataException("Missing server release configuration.");
+        if (!LauncherFeed.Installed().Configured) throw new InvalidDataException("Missing launcher release configuration.");
         foreach (var name in new[] { "Relay.EveSharper.LocalRelay.dll", "Relay.EveSharper.LocalRelay.deps.json",
             "Relay.EveSharper.LocalRelay.runtimeconfig.json", "retail-release.json", "ThirdPartyNotices.txt" })
         {
@@ -40,11 +46,15 @@ public sealed partial class App : Application
         using var support = Resource("player-support.zip");
         using var archive = new ZipArchive(support);
         if (archive.Entries.Any(e => e.FullName.StartsWith("postgres/", StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidDataException("PostgreSQL belongs in the server package.");
+            throw new InvalidDataException("The player runtime must not carry PostgreSQL; worlds run their database in Docker.");
         foreach (var name in new[] { "dotnet/dotnet.exe", "dotnet/shared/Microsoft.NETCore.App/10.0.14/coreclr.dll",
             "dotnet/shared/Microsoft.AspNetCore.App/10.0.14/Microsoft.AspNetCore.dll" })
             if (archive.GetEntry(name) is not { Length: > 0 }) throw new InvalidDataException($"Missing player runtime {name}.");
     }
+
+    const int AttachParentProcess = -1;
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern bool AttachConsole(int processId);
 
     public override void Initialize() => AvaloniaXamlLoader.Load(this);
 

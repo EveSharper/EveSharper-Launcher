@@ -253,7 +253,7 @@ internal sealed class PlayerWorld
     {
         string path = Path.Combine(root, "owner.dat");
         if (File.Exists(path)) return;
-        string password = "Es1!" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+        string password = "Es1!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         var result = await commands.Run(stack.Tool(env, new Dictionary<string, string> { ["EVESHARPER_IDENTITY_PASSWORD"] = password },
             "create-identity", ComposeStack.StoreInContainer, OwnerEmail), token);
         if (result.ExitCode != 0 && !result.Output.Contains("already taken", StringComparison.OrdinalIgnoreCase))
@@ -349,14 +349,18 @@ internal sealed class PlayerWorld
         localSession = await LocalPlaySession.Start(root, Dotnet, plan, IPAddress.Parse(env.Bind ?? RelayWire.HostAddress.ToString()), progress, extra, token);
     }
 
+    // Closes the game this launcher opened; the world keeps running.
+    internal async Task CloseClient()
+    {
+        if (!SupportsLocalPlay || localSession == null) return;
+        var session = localSession;
+        localSession = null;
+        await session.DisposeAsync();
+    }
+
     public async Task Stop()
     {
-        if (SupportsLocalPlay && localSession != null)
-        {
-            var session = localSession;
-            localSession = null;
-            await session.DisposeAsync();
-        }
+        await CloseClient();
         if (Env is { } env && Source.Current(root) != null)
         {
             progress.Report("Stopping the world…");

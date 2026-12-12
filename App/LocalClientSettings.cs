@@ -1,33 +1,15 @@
 using System.IO;
 using System.Text;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace EveSharper.Launcher;
 
-internal sealed record LocalClientSettings(string CryptoPack, bool ExplicitTlsSetting = false)
+// Connect writes the two client files itself, with the same keys and values as Sharper's configure-client defaults,
+// because a player who only connects has no Docker and no Sharper tools.
+internal sealed record LocalClientSettings(string CryptoPack)
 {
     internal const string LocalServer = "127.0.0.1";
     internal const string CrashSink = "http://local@127.0.0.1:26002/1";
-
-    public static LocalClientSettings? FromPackage(string runtime) => FromFile(Path.Combine(runtime, "appsettings.json"));
-
-    internal static LocalClientSettings? FromFile(string path)
-    {
-        using var settings = JsonDocument.Parse(File.ReadAllBytes(path));
-        var root = settings.RootElement;
-        if (!root.TryGetProperty("EveSharper", out var server)) return null;
-        bool explicitTls = server.TryGetProperty("UseTls", out var tls);
-        if (explicitTls ? tls.GetBoolean() :
-            !server.TryGetProperty("LocalPlaintext", out var mode) || !mode.GetBoolean()) return null;
-
-        // The signed 0.1.2 package selected Placebo through its setup tool.
-        string? pack = root.TryGetProperty("Launcher", out var launcher) && launcher.TryGetProperty("ClientCryptoPack", out var value)
-            ? value.GetString() : "Placebo";
-        if (pack is not ("Placebo" or "CryptoAPI"))
-            throw new InvalidDataException("This server package requests an unsupported client crypto mode.");
-        return new(pack, explicitTls);
-    }
 
     public void Prepare(string client, string archiveDirectory, string previousAuthority)
     {

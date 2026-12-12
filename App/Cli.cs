@@ -1,0 +1,395 @@
+using System.IO;
+using System.Runtime.Versioning;
+
+namespace EveSharper.Launcher;
+
+// Every launcher action as a command: EveSharper.Launcher.exe [--folder <install folder>] <command> ...
+// Progress goes to standard error, results to standard output. Exit codes: 0 done, 1 failed, 2 usage error.
+internal static class Cli
+{
+    internal const string Usage = """
+        EveSharper.Launcher [--folder <install folder>] [--support-zip <player-support.zip>] <command>
+
+          prepare [world options] [--install-docker] [--static-cache <file>] [--sde <zip>]
+                                    the whole first-time setup the Install button runs
+          docker status | start | install
+          source show | set --github <owner/repo[@ref]> | set --folder <path> | fetch
+          image build
+          tools extract
+          cache build [--sde <zip>] [--client <folder>] | import <file>
+          client install | configure
+          world setup [world options] | start | stop | status | logs [--lines <n>]
+          world remove [--data] --confirm REMOVE
+          account list | create <login> | import <login> <snapshot.json>
+                                    create reads the password from EVESHARPER_EVE_PASSWORD
+          play [-- <client arguments>]
+          connect <host> [--port <n>] [--tls on|off] | connect --link <evesharper://...>
+          settings show | set <key> <value>
+          remove [--client] [--server] [--data] --confirm REMOVE
+
+        world options: [--mode local|remote-tls|remote-plaintext] [--listen <ip>] [--address <host>] [--port <n>]
+                       [--cert-file <pem> --key-file <pem>]   (default: local on 127.0.0.2)
+        The install folder defaults to the one the window uses.
+        """;
+
+    static readonly string[] Commands =
+        ["prepare", "docker", "source", "image", "tools", "cache", "client", "world", "account", "play", "connect", "settings", "remove", "help"];
+    static readonly string[] GlobalOptions = ["--folder", "--support-zip"];
+
+    internal sealed class UsageException(string message) : Exception(message);
+
+    sealed class ConsoleProgress : IProgress<string>
+    {
+        public void Report(string message) => Console.Error.WriteLine(message);
+    }
+
+    // The arguments without the global options, and those options.
+    internal sealed record Parsed(string[] Words, string? Folder, string? SupportZip);
+
+    internal static Parsed Parse(string[] args)
+    {
+        var words = new List<string>();
+        string? folder = null, supportZip = null;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--") { words.AddRange(args[i..]); break; }
+            if (GlobalOptions.Contains(args[i]) && words.Count == 0)
+            {
+                if (i + 1 >= args.Length) throw new UsageException(args[i] + " needs a value.");
+                if (args[i] == "--folder") folder = args[++i]; else supportZip = args[++i];
+                continue;
+            }
+            words.Add(args[i]);
+        }
+        return new(words.ToArray(), folder, supportZip);
+    }
+
+    internal static bool Handles(string[] args)
+    {
+        try { return Parse(args).Words is [var first, ..] && Commands.Contains(first); }
+        catch (UsageException) { return args.Length > 0 && GlobalOptions.Contains(args[0]); }
+    }
+
+    static string ProfileDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EveSharper");
+
+    // The folder the window last used, so the command line and the window act on the same world.
+    internal static string DefaultFolder(string profileDirectory)
+    {
+        string file = Path.Combine(profileDirectory, "world-path.txt");
+        return Path.GetFullPath(File.Exists(file) ? File.ReadAllText(file).Trim() : Path.Combine(profileDirectory, "World"));
+    }
+
+    internal static int Run(string[] args)
+    {
+        using var cancel = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancel.Cancel(); };
+        try { return RunAsync(args, cancel.Token).GetAwaiter().GetResult(); }
+        catch (UsageException error) { Console.Error.WriteLine(error.Message); Console.Error.WriteLine(Usage); return 2; }
+        catch (OperationCanceledException) { Console.Error.WriteLine("Cancelled."); return 1; }
+        catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
+    }
+
+    // Reads "--name value" options and flags out of the words after the command.
+    internal sealed class Options
+    {
+        readonly List<string> rest;
+        internal Options(IEnumerable<string> words) => rest = words.ToList();
+
+        internal string? Value(string name)
+        {
+            int i = rest.IndexOf(name);
+            if (i < 0) return null;
+            if (i + 1 >= rest.Count) throw new UsageException(name + " needs a value.");
+            string value = rest[i + 1];
+            rest.RemoveRange(i, 2);
+            return value;
+        }
+
+        internal bool Flag(string name) => rest.Remove(name);
+
+        internal string Positional(string what)
+        {
+            if (rest.Count == 0 || rest[0].StartsWith("--", StringComparison.Ordinal)) throw new UsageException("Name " + what + ".");
+            string value = rest[0];
+            rest.RemoveAt(0);
+            return value;
+        }
+
+        internal void End()
+        {
+            if (rest.Count != 0) throw new UsageException("Unexpected argument: " + rest[0]);
+        }
+
+        internal void Confirm()
+        {
+            if (Value("--confirm") != "REMOVE") throw new UsageException("Removal deletes files; add --confirm REMOVE.");
+        }
+
+        internal WorldMode Mode()
+        {
+            string mode = Value("--mode") ?? "local";
+            string? listen = Value("--listen"), address = Value("--address"), port = Value("--port");
+            string? cert = Value("--cert-file"), key = Value("--key-file");
+            if (port != null && !int.TryParse(port, out _)) throw new UsageException("--port needs a number.");
+            var result = mode == "local" ? WorldMode.Local(listen) with { CertificateFile = cert, KeyFile = key }
+                : new WorldMode(mode, listen ?? "0.0.0.0", address, port == null ? 26000 : int.Parse(port),
+                    cert == null ? null : Path.GetFullPath(cert), key == null ? null : Path.GetFullPath(key));
+            try { result.Validate(); }
+            catch (InvalidDataException error) { throw new UsageException(error.Message); }
+            return result;
+        }
+    }
+
+    static async Task<int> RunAsync(string[] args, CancellationToken token)
+    {
+        var parsed = Parse(args);
+        if (parsed.Words is not [var command, .. var tail] || !Commands.Contains(command)) throw new UsageException("Name a command.");
+        if (command == "help") { Console.WriteLine(Usage); return 0; }
+        var progress = new ConsoleProgress();
+        string folder = Path.GetFullPath(parsed.Folder ?? DefaultFolder(ProfileDirectory));
+        var world = new PlayerWorld(folder, progress, parsed.SupportZip == null ? null : Path.GetFullPath(parsed.SupportZip));
+        string? sub = tail.FirstOrDefault(w => !w.StartsWith("--", StringComparison.Ordinal));
+        var options = new Options(command is "prepare" or "play" or "connect" or "remove" ? tail : tail.Skip(1));
+        string Sub(params string[] allowed) =>
+            sub != null && allowed.Contains(sub) && tail[0] == sub ? sub : throw new UsageException($"Use {command} {string.Join(" | ", allowed)}.");
+
+        switch (command)
+        {
+            case "prepare":
+            {
+                var mode = options.Mode();
+                bool install = options.Flag("--install-docker");
+                string? cache = Full(options.Value("--static-cache")), sde = Full(options.Value("--sde"));
+                options.End();
+                await world.Prepare(new PrepareOptions(mode, install, cache, sde), token);
+                Console.WriteLine("Ready. Create an account (account create <login>), then play.");
+                return 0;
+            }
+            case "docker":
+                switch (Sub("status", "start", "install"))
+                {
+                    case "status":
+                        options.End();
+                        var state = await world.DockerStatus(token);
+                        Console.WriteLine($"{state}: {DockerEngine.Describe(state)}");
+                        return state == DockerState.Ready ? 0 : 1;
+                    case "start": options.End(); await world.StartDocker(token); Console.WriteLine("Docker is running."); return 0;
+                    default: options.End(); await world.InstallDocker(token); Console.WriteLine("Docker Desktop is installed."); return 0;
+                }
+            case "source":
+                switch (Sub("show", "set", "fetch"))
+                {
+                    case "show":
+                        options.End();
+                        var source = world.Source;
+                        Console.WriteLine("Source: " + source.Describe);
+                        Console.WriteLine("Fetched: " + (source.Current(world.Root) ?? "not yet"));
+                        return 0;
+                    case "set":
+                    {
+                        string? github = options.Value("--github"), local = options.Value("--folder");
+                        options.End();
+                        if ((github == null) == (local == null)) throw new UsageException("Use source set --github <owner/repo[@ref]> or source set --folder <path>.");
+                        SharperSource chosen;
+                        if (local != null) chosen = SharperSource.Local(local);
+                        else
+                        {
+                            int at = github!.IndexOf('@');
+                            chosen = at < 0 ? SharperSource.GitHub(github, null) : SharperSource.GitHub(github[..at], github[(at + 1)..]);
+                        }
+                        world.SetSource(chosen);
+                        Console.WriteLine("Source saved.");
+                        return 0;
+                    }
+                    default: options.End(); Console.WriteLine(await world.FetchSource(token)); return 0;
+                }
+            case "image": Sub("build"); options.End(); await world.BuildImage(token); Console.WriteLine("Image built."); return 0;
+            case "tools": Sub("extract"); options.End(); await world.ExtractTools(token); Console.WriteLine("Tools extracted."); return 0;
+            case "cache":
+                if (Sub("build", "import") == "build")
+                {
+                    string? sde = Full(options.Value("--sde")), client = Full(options.Value("--client"));
+                    options.End();
+                    await world.BuildStaticCache(sde, client, token);
+                    Console.WriteLine("Static cache built.");
+                }
+                else
+                {
+                    string file = Path.GetFullPath(options.Positional("the static cache file"));
+                    options.End();
+                    world.ImportStaticCache(file);
+                    Console.WriteLine("Static cache copied into the world.");
+                }
+                return 0;
+            case "client":
+                if (Sub("install", "configure") == "install") { options.End(); await world.InstallClient(token); Console.WriteLine("Client installed."); }
+                else { options.End(); await world.ConfigureClient(token); Console.WriteLine("Client configured."); }
+                return 0;
+            case "world": return await WorldCommand(world, Sub("setup", "start", "stop", "status", "logs", "remove"), options, token);
+            case "account": return await AccountCommand(world, Sub("list", "create", "import"), options, token);
+            case "play":
+            {
+                string[] extra = TakeClientArguments(tail, out var before);
+                new Options(before).End();
+                if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException(PlayerWorld.PlatformNotice);
+                await Play(world, extra, token);
+                return 0;
+            }
+            case "connect":
+            {
+                string[] extra = TakeClientArguments(tail, out var before);
+                if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException(PlayerWorld.PlatformNotice);
+                await Connect(world, new Options(before), extra, token);
+                return 0;
+            }
+            case "settings":
+            {
+                var preferences = new LauncherPreferences(ProfileDirectory);
+                if (preferences.ReadError != null) throw new IOException("The launcher settings could not be read: " + preferences.ReadError);
+                if (Sub("show", "set") == "show")
+                {
+                    options.End();
+                    foreach (var (key, value) in preferences.All().OrderBy(p => p.Key, StringComparer.Ordinal)) Console.WriteLine($"{key} = {value}");
+                    return 0;
+                }
+                string name = options.Positional("the setting"), text = options.Positional("its value");
+                options.End();
+                preferences.Set(name, text);
+                await preferences.FlushAsync();
+                Console.WriteLine("Saved.");
+                return 0;
+            }
+            default:
+            {
+                var parts = (options.Flag("--client") ? SetupRemoval.Parts.Client : 0) | (options.Flag("--server") ? SetupRemoval.Parts.Server : 0) |
+                    (options.Flag("--data") ? SetupRemoval.Parts.Database : 0);
+                options.Confirm();
+                options.End();
+                if (parts == SetupRemoval.Parts.None) throw new UsageException("Name what to remove: --client, --server and/or --data.");
+                Console.WriteLine(await world.Remove(parts, token));
+                return 0;
+            }
+        }
+    }
+
+    static string? Full(string? path) => path == null ? null : Path.GetFullPath(path);
+
+    static string[] TakeClientArguments(string[] tail, out string[] before)
+    {
+        int split = Array.IndexOf(tail, "--");
+        before = split < 0 ? tail : tail[..split];
+        return split < 0 ? [] : tail[(split + 1)..];
+    }
+
+    static async Task<int> WorldCommand(PlayerWorld world, string sub, Options options, CancellationToken token)
+    {
+        switch (sub)
+        {
+            case "setup":
+            {
+                var mode = options.Mode();
+                options.End();
+                await world.SetupWorld(mode, token);
+                Console.WriteLine(world.ConnectionLink is { } link ? "World set up. Players connect with " + link : "World set up.");
+                return 0;
+            }
+            case "start": options.End(); await world.StartWorld(token); return 0;
+            case "stop": options.End(); await world.Stop(); Console.WriteLine("World stopped."); return 0;
+            case "status":
+            {
+                options.End();
+                var status = await world.RefreshStatus(token);
+                Console.WriteLine($"{(status.Running ? "running" : "stopped")}{(status.Running && !status.Healthy ? " (not healthy yet)" : "")}: {status.Summary}");
+                if (world.Env is { } env) Console.WriteLine(env.Mode == "remote" ? "Players connect with " + env.Connection : "Published on " + env.Bind);
+                return 0;
+            }
+            case "logs":
+            {
+                string? lines = options.Value("--lines");
+                options.End();
+                if (lines != null && !int.TryParse(lines, out _)) throw new UsageException("--lines needs a number.");
+                Console.Write(await world.Logs(lines == null ? 200 : int.Parse(lines), token));
+                return 0;
+            }
+            default:
+            {
+                bool data = options.Flag("--data");
+                options.Confirm();
+                options.End();
+                Console.WriteLine(await world.Remove(SetupRemoval.Parts.Server | (data ? SetupRemoval.Parts.Database : 0), token));
+                return 0;
+            }
+        }
+    }
+
+    static async Task<int> AccountCommand(PlayerWorld world, string sub, Options options, CancellationToken token)
+    {
+        switch (sub)
+        {
+            case "list":
+                options.End();
+                foreach (var account in await world.ReadRoster(token)) Console.WriteLine(account.DisplayName);
+                return 0;
+            case "create":
+            {
+                string login = options.Positional("the login");
+                options.End();
+                string password = Environment.GetEnvironmentVariable("EVESHARPER_EVE_PASSWORD") is { Length: > 0 } secret ? secret
+                    : throw new UsageException("Set EVESHARPER_EVE_PASSWORD to the new account's password.");
+                await world.CreateAccount(login, password, token);
+                Console.WriteLine("Account created: " + login);
+                return 0;
+            }
+            default:
+            {
+                string login = options.Positional("the login"), snapshot = Path.GetFullPath(options.Positional("the snapshot file"));
+                options.End();
+                await world.Import(login, snapshot, token);
+                Console.WriteLine("Character imported.");
+                return 0;
+            }
+        }
+    }
+
+    // The client runs inside this process's isolation session, so the command waits until the game closes.
+    [SupportedOSPlatform("windows")]
+    static async Task Play(PlayerWorld world, string[] extra, CancellationToken token)
+    {
+        await world.Play(token, extra);
+        try
+        {
+            Console.Error.WriteLine("EVE is running. The world keeps running after the game closes (world stop stops it).");
+            if (world.ClientCompletion is { } completion) await completion.WaitAsync(token);
+        }
+        finally { await world.CloseClient(); }
+    }
+
+    [SupportedOSPlatform("windows")]
+    static async Task Connect(PlayerWorld world, Options options, string[] extra, CancellationToken token)
+    {
+        string? linkText = options.Value("--link"), port = options.Value("--port"), tls = options.Value("--tls");
+        WorldConnectionLink link;
+        if (linkText != null)
+        {
+            options.End();
+            if (port != null || tls != null) throw new UsageException("A connection link already names the port and TLS.");
+            link = WorldConnectionLink.Parse(linkText) ?? throw new UsageException("That is not a valid evesharper:// connection link.");
+        }
+        else
+        {
+            string host = options.Positional("the server address");
+            options.End();
+            if (port != null && !int.TryParse(port, out _)) throw new UsageException("--port needs a number.");
+            if (tls is not (null or "on" or "off")) throw new UsageException("Use --tls on or --tls off.");
+            link = new(host, port == null ? 26000 : int.Parse(port), tls != "off", null);
+        }
+        var endpoint = await WorldEndpoint.ConnectWithPin(link.Address, link.Port, link.Tls, token, link.Pin);
+        var game = await world.Join(endpoint, token, extra);
+        try
+        {
+            Console.Error.WriteLine($"EVE is running on {link.Address}:{link.Port}. Close the game to end this command.");
+            await game.Completion.WaitAsync(token);
+        }
+        finally { await game.Close(); }
+    }
+}

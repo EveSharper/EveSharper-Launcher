@@ -35,6 +35,7 @@ internal sealed class LauncherPreferences
     }
 
     internal string? Get(string key) { lock (gate) return values.GetValueOrDefault(key); }
+    internal IReadOnlyDictionary<string, string> All() { lock (gate) return new Dictionary<string, string>(values); }
     internal bool GetBool(string key, bool fallback) => bool.TryParse(Get(key), out var v) ? v : fallback;
     internal void Set(string key, string value)
     {

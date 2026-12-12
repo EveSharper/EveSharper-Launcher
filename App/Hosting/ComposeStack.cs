@@ -45,11 +45,11 @@ internal sealed class ComposeStack(string docker, string source, string world)
     // Like ./sharper: the world folder name plus a short hash of its path, so two worlds never share a project.
     internal static string ProjectFor(string world)
     {
-        string full = Path.GetFullPath(world);
+        string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(world));
         var name = new StringBuilder();
-        foreach (char c in Path.GetFileName(Path.TrimEndingDirectorySeparator(full)).ToLowerInvariant())
+        foreach (char c in Path.GetFileName(full).ToLowerInvariant())
             name.Append(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_' ? c : '-');
-        string hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(full.ToLowerInvariant())))[..6];
+        string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(full.ToLowerInvariant()))).ToLowerInvariant()[..6];
         return $"sharper-{name}-{hash}";
     }
 

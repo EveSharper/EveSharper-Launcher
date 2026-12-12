@@ -8,11 +8,11 @@ internal static class SetupRemoval
 {
     internal const string MarkerFile = ".evesharper-world", Marker = "EveSharper world 2", ReadyFile = "world-ready";
 
-    static string Marker(string root, bool server) => Path.Combine(root, server ? ".server-removed" : ".client-removed");
+    static string RemovedMarker(string root, bool server) => Path.Combine(root, server ? ".server-removed" : ".client-removed");
     static string Pending(string root) => Path.Combine(root, ".removal-pending.json");
     internal static bool Claimed(string root) => File.Exists(Path.Combine(root, MarkerFile)) &&
         File.ReadAllText(Path.Combine(root, MarkerFile)) == Marker;
-    internal static bool Removed(string root, bool server) => File.Exists(Marker(root, server)) || File.Exists(Pending(root));
+    internal static bool Removed(string root, bool server) => File.Exists(RemovedMarker(root, server)) || File.Exists(Pending(root));
     internal static bool PendingRemoval(string root) => File.Exists(Pending(root));
     // The server is Sharper's fetched source, its native tools and the setup record; the database is the world folder
     // and its Docker volume.
@@ -57,7 +57,7 @@ internal static class SetupRemoval
     internal static void Installed(string root, bool server)
     {
         if (File.Exists(Pending(root))) throw new IOException("Finish the interrupted removal in Settings first.");
-        File.Delete(Marker(root, server));
+        File.Delete(RemovedMarker(root, server));
         if (server) File.Delete(Path.Combine(root, ".database-removed"));
         PlayerAssets.ReplaceClientFile(Path.Combine(root, server ? "server-installed" : "client-installed"), "3724492"u8.ToArray());
     }
@@ -107,8 +107,8 @@ internal static class SetupRemoval
             if (directory) Directory.Move(from,to);
             else File.Move(from,to);
         }
-        if (client) PlayerAssets.ReplaceClientFile(Marker(root, false), "1"u8.ToArray());
-        if (server) PlayerAssets.ReplaceClientFile(Marker(root, true), "1"u8.ToArray());
+        if (client) PlayerAssets.ReplaceClientFile(RemovedMarker(root, false), "1"u8.ToArray());
+        if (server) PlayerAssets.ReplaceClientFile(RemovedMarker(root, true), "1"u8.ToArray());
         if (database) PlayerAssets.ReplaceClientFile(Local(".database-removed"), "1"u8.ToArray());
         File.Delete(pending);
         try
