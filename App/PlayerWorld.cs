@@ -287,6 +287,10 @@ internal sealed class PlayerWorld
             ? env.PlayerPort == mode.Port.ToString(System.Globalization.CultureInfo.InvariantCulture) && env.Bind == mode.Listen &&
               WorldConnectionLink.Parse(env.Connection ?? "") is { } link && link.Address == mode.Address && link.Tls == (mode.Mode == "remote-tls")
             : env.Bind == mode.Listen);
+        // A newly chosen certificate or key differs from the copies world-setup was given.
+        bool FileMatches(string chosen, string copy) => File.Exists(copy) && File.ReadAllBytes(chosen).AsSpan().SequenceEqual(File.ReadAllBytes(copy));
+        if (same && mode.CertificateFile != null)
+            same = FileMatches(mode.CertificateFile, Path.Combine(WorldFolder, SuppliedCertificate)) && FileMatches(mode.KeyFile!, Path.Combine(WorldFolder, SuppliedKey));
         if (!same) await SetupWorld(mode, token);
     }
 
