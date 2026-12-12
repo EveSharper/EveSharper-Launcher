@@ -176,7 +176,7 @@ internal static class HostingChecks
             SHARPER_MODE={mode}
             SHARPER_BIND='127.0.0.3'
             SHARPER_DB_PASSWORD='secret'
-            SHARPER_CONNECTION='evesharper://play.example:26000?tls=on&pin=AB'
+            SHARPER_CONNECTION='evesharper://play.example:26000?tls=on&pin={new string('A', 64)}'
             SHARPER_PLAYER_PORT=26000
 
             """);
@@ -202,7 +202,7 @@ internal static class HostingChecks
 
         WriteEnv(world, "local");
         var env = SharperEnv.Read(world)!;
-        Check(env == new SharperEnv("sharper-world-abc123", "local", "127.0.0.3", "evesharper://play.example:26000?tls=on&pin=AB", "26000"), "sharper.env is parsed with quotes removed.");
+        Check(env == new SharperEnv("sharper-world-abc123", "local", "127.0.0.3", "evesharper://play.example:26000?tls=on&pin=" + new string('A', 64), "26000"), "sharper.env is parsed with quotes removed.");
         string run = $"compose --project-directory {source} --env-file {Path.Combine(world, "sharper.env")} -p sharper-world-abc123 " +
             $"-f {Path.Combine(source, "compose.yaml")} -f {Path.Combine(source, "compose.local.yaml")}";
         Check(Line(stack.Up(env)) == run + " up -d --build --wait --wait-timeout 900", "up command line.");
@@ -294,6 +294,16 @@ internal static class HostingChecks
         world.SetSource(SharperSource.Local(source));
         await world.ApplyMode(WorldMode.Local("127.0.0.3"), default);
         Check(runner.Ran.Count == 0, "An unchanged sharing choice does not run world setup again.");
+        string worldFolder = Path.Combine(install, "world"), cert = Path.Combine(root, "cert.pem"), key = Path.Combine(root, "key.pem");
+        WriteEnv(worldFolder, "remote");
+        File.WriteAllText(cert, "certificate"); File.WriteAllText(key, "key");
+        File.Copy(cert, Path.Combine(worldFolder, PlayerWorld.SuppliedCertificate)); File.Copy(key, Path.Combine(worldFolder, PlayerWorld.SuppliedKey));
+        var shared = new WorldMode("remote-tls", "127.0.0.3", "play.example", 26000, cert, key);
+        await world.ApplyMode(shared, default);
+        Check(runner.Ran.Count == 0, "The same shared world with the same certificate does not run world setup again.");
+        File.WriteAllText(cert, "renewed certificate");
+        await Throws<InvalidOperationException>(() => world.ApplyMode(shared, default), "A newly chosen certificate runs world setup again.", "static.evescache");
+        WriteEnv(worldFolder, "local");
         await world.Remove(SetupRemoval.Parts.Server, default);
         Check(runner.Ran.All(c => !c.Arguments.Contains("--volumes")) && runner.Ran.Any(c => Line(c) == "image rm evesharper/sharper:local") &&
             File.Exists(Path.Combine(install, "world", "sharper.env")), "Removing the setup keeps the world's database.");
