@@ -16,7 +16,7 @@ public partial class Shell
 
     void Remember(string key, string? value)
     {
-        if (!preferencesReady || loadingPreferences || updatingSettings) return;
+        if (!preferencesReady || loadingPreferences) return;
         preferences.Set(key, value ?? "");
         preferenceTimer.Stop();
         preferenceTimer.Start();
@@ -40,8 +40,6 @@ public partial class Shell
             if (ShareWorld.IsChecked == true && ShareInterface.SelectedItem is string ip) Remember(worldKey + "interface", ip);
         };
         ShareTls.IsCheckedChanged += (_, _) => Remember(worldKey + "tls", ShareTls.IsChecked == true);
-        DockerDatabase.IsCheckedChanged += (_, _) => { if (DockerDatabase.IsChecked == true) Remember("install.database", "docker"); };
-        PortableDatabase.IsCheckedChanged += (_, _) => { if (PortableDatabase.IsChecked == true) Remember("install.database", "portable"); };
         preferenceTimer.Tick += async (_, _) =>
         {
             preferenceTimer.Stop();

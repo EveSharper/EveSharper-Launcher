@@ -20,7 +20,7 @@ internal static class Program
             try
             {
                 var preconfigured = Directory.CreateDirectory(Path.Combine(dir.FullName, "preconfigured"));
-                File.WriteAllText(Path.Combine(preconfigured.FullName, "static-cache-url.txt"), "https://mirror.example/cache");
+                Directory.CreateDirectory(Path.Combine(preconfigured.FullName, "downloads")); // A folder with earlier downloads is accepted.
                 var inspect = typeof(App).Assembly.GetType("EveSharper.Launcher.PlayerWorld", true)!
                     .GetMethod("InspectFolder", BindingFlags.Static | BindingFlags.Public)!;
                 inspect.Invoke(null, new object[] { preconfigured.FullName });
@@ -68,12 +68,6 @@ internal static class Program
             Must(done(), "Timed out waiting for the UI");
         }
         string cert=Path.Combine(profile,"example.crt"),key=Path.Combine(profile,"private-test.key");
-        void Catalog()
-        {
-            var field=typeof(Shell).GetField("assets",Hidden)!;
-            var data=JsonSerializer.Deserialize("""{"Schema":1,"ClientBuild":3724492,"MarketPresets":[{"Id":"test","Name":"Test market","File":null}],"Portraits":null}""",field.FieldType);
-            field.SetValue(win,data);Call("ShowMarketChoices");
-        }
         string[] interfaces = ["192.0.2.20","192.0.2.21"];
         void Interfaces()
         {
@@ -104,9 +98,7 @@ internal static class Program
             Set("HostDestination",draft);Set("JoinDestination",clientDraft);Call("UpdateSettings");
             Interfaces();Flag("ShareWorld",true);C<ComboBox>("ShareInterface").SelectedItem=interfaces[1];
             Flag("ShareTls",true);
-            C<RadioButton>("DockerDatabase").IsChecked=true;Flag("InstallPortraits",true);
             Call("SelectSharingFile",false,cert);Call("SelectSharingFile",true,key);
-            Catalog();C<ComboBox>("MarketChoice").SelectedIndex=1;
             AccountDraft(true);
             var two=new Shell(); // Both windows loaded the same older settings.
             two.FindControl<TextBox>("ServerAddress")!.Text="should-survive.invalid";
@@ -122,11 +114,10 @@ internal static class Program
         {
             Must(C<TextBox>("HostDestination").Text==draft && C<TextBox>("JoinDestination").Text==clientDraft,"Draft folders not restored.");
             Must(C<TextBox>("ServerAddress").Text=="nearly.typed." && C<TextBox>("ServerPort").Text=="12x" && !On("JoinTls"),"Typed endpoint or its TLS choice lost on close.");
-            Call("UpdateSettings");Interfaces();Catalog();
+            Call("UpdateSettings");Interfaces();
             Must(On("ShareWorld") && On("ShareTls") && (string?)C<ComboBox>("ShareInterface").SelectedItem==interfaces[1],"Host settings not restored.");
             AccountDraft(false);
             Must(!File.ReadAllText(shared).Contains("fake password"),"A password was saved.");
-            Must(C<RadioButton>("DockerDatabase").IsChecked==true && On("InstallPortraits") && C<ComboBox>("MarketChoice").SelectedIndex==1,"Install or market choices lost on refresh.");
             Must(C<Button>("ShareCertificate").Content!.ToString()!.Contains("example.crt") && C<Button>("ShareKey").Content!.ToString()!.Contains("private-test.key"),"Selected certificate paths were lost.");
             Set("HostDestination",old);Call("UpdateSettings");Must(!On("ShareWorld"),"Another world inherited the draft's choices.");
             Set("HostDestination",draft);Call("UpdateSettings");Must(On("ShareWorld")&&On("ShareTls"),"Switching world folders lost settings.");
