@@ -1,0 +1,123 @@
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace EveSharper.Launcher;
+
+// The values world-setup writes to the world's sharper.env that the launcher needs.
+internal sealed record SharperEnv(string Project, string Mode, string? Bind, string? Connection, string? PlayerPort)
+{
+    internal static SharperEnv? Read(string world)
+    {
+        string path = Path.Combine(world, "sharper.env");
+        if (!File.Exists(path)) return null;
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var line in File.ReadAllLines(path))
+        {
+            int equals = line.IndexOf('=');
+            if (line.Length == 0 || line[0] == '#' || equals <= 0) continue;
+            string value = line[(equals + 1)..];
+            if (value.Length >= 2 && value[0] == '\'' && value[^1] == '\'') value = value[1..^1];
+            values[line[..equals]] = value;
+        }
+        if (!values.TryGetValue("COMPOSE_PROJECT_NAME", out var project) || project.Length == 0 ||
+            !values.TryGetValue("SHARPER_MODE", out var mode) || mode is not ("local" or "remote"))
+            throw new InvalidDataException("The world's sharper.env is incomplete. Run world setup again.");
+        return new(project, mode, values.GetValueOrDefault("SHARPER_BIND"), values.GetValueOrDefault("SHARPER_CONNECTION"),
+            values.GetValueOrDefault("SHARPER_PLAYER_PORT"));
+    }
+}
+
+internal sealed record StackStatus(bool Running, bool Healthy, string Summary);
+
+// Builds the docker compose command lines ./sharper runs, for a world folder and a Sharper source tree. Windows has no
+// sh by default, so the launcher runs these itself.
+internal sealed class ComposeStack(string docker, string source, string world)
+{
+    internal const string Image = "evesharper/sharper:local";
+    internal const string StoreInContainer = "/world/player.store";
+    internal string World => world;
+    internal string Source => source;
+    string File(string name) => Path.Combine(source, name);
+    string EnvFile => Path.Combine(world, "sharper.env");
+
+    // Like ./sharper: the world folder name plus a short hash of its path, so two worlds never share a project.
+    internal static string ProjectFor(string world)
+    {
+        string full = Path.GetFullPath(world);
+        var name = new StringBuilder();
+        foreach (char c in Path.GetFileName(Path.TrimEndingDirectorySeparator(full)).ToLowerInvariant())
+            name.Append(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_' ? c : '-');
+        string hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(full.ToLowerInvariant())))[..6];
+        return $"sharper-{name}-{hash}";
+    }
+
+    // Setup runs before sharper.env exists; these only fill compose.yaml's names. SHARPER_UID/GID stay unset so the
+    // image's own user (1654) applies, which is right for Docker Desktop's shares.
+    IReadOnlyDictionary<string, string?> SetupEnvironment => new Dictionary<string, string?>
+    {
+        ["SHARPER_WORLD"] = world, ["SHARPER_DB_PASSWORD"] = "setup", ["SHARPER_HOST_WORLD"] = world,
+        ["SHARPER_UID"] = null, ["SHARPER_GID"] = null, ["COMPOSE_PROJECT_NAME"] = null
+    };
+
+    internal Command SetupBuild(string project) =>
+        new(docker, ["compose", "--project-directory", source, "-f", File("compose.yaml"), "-p", project, "build", "sharper"])
+        { Environment = SetupEnvironment };
+
+    internal Command WorldSetup(string project, IEnumerable<string> options) =>
+        new(docker, ["compose", "--project-directory", source, "-f", File("compose.yaml"), "-p", project, "run", "--rm", "--no-deps",
+            "-e", "SHARPER_HOST_WORLD", "sharper", "tools", "world-setup",
+            "--project", project, .. options, "--non-interactive"])
+        { Environment = SetupEnvironment };
+
+    internal Command Compose(SharperEnv env, params string[] arguments) =>
+        new(docker, ["compose", "--project-directory", source, "--env-file", EnvFile, "-p", env.Project,
+            "-f", File("compose.yaml"), "-f", File($"compose.{env.Mode}.yaml"), .. arguments])
+        { Environment = new Dictionary<string, string?> { ["SHARPER_UID"] = null, ["SHARPER_GID"] = null, ["COMPOSE_PROJECT_NAME"] = null } };
+
+    internal Command Build(SharperEnv env) => Compose(env, "build", "sharper");
+    internal Command PrepareStore(SharperEnv env) => Compose(env, "run", "--rm", "sharper", "tools", "prepare-store", StoreInContainer);
+    internal Command StopDatabase(SharperEnv env) => Compose(env, "stop", "db");
+    internal Command Up(SharperEnv env) => Compose(env, "up", "-d", "--build", "--wait", "--wait-timeout", "900");
+    // Never removes the database volume unless the player removes the world's data.
+    internal Command Down(SharperEnv env, bool removeData = false) => removeData ? Compose(env, "down", "--volumes") : Compose(env, "down");
+    internal Command Status(SharperEnv env) => Compose(env, "ps", "--all", "--format", "json");
+    internal Command Logs(SharperEnv env, int lines) => Compose(env, "logs", "--no-color", "--tail", lines.ToString(System.Globalization.CultureInfo.InvariantCulture), "sharper");
+
+    // A Tools command inside the Sharper container. Passwords travel only as named environment variables.
+    internal Command Tool(SharperEnv env, IReadOnlyDictionary<string, string>? secrets, params string[] arguments)
+    {
+        var command = Compose(env, ["run", "--rm", .. (secrets?.Keys ?? []).SelectMany(key => new[] { "-e", key }), "sharper", "tools", .. arguments]);
+        if (secrets == null) return command;
+        var environment = new Dictionary<string, string?>(command.Environment);
+        foreach (var (key, value) in secrets) environment[key] = value;
+        return command with { Environment = environment };
+    }
+
+    // Copies the Tools out of the image so they run natively on Windows (build-static-cache loads the client's DLLs).
+    internal static Command CreateContainer(string docker, string name) => new(docker, ["create", "--name", name, Image]);
+    internal static Command CopyTools(string docker, string name, string destination) => new(docker, ["cp", name + ":/app/tools", destination]);
+    internal static Command RemoveContainer(string docker, string name) => new(docker, ["rm", "--force", name]);
+    internal static Command RemoveImage(string docker) => new(docker, ["image", "rm", Image]);
+
+    // docker compose ps prints one JSON object per line (newer Compose) or one array (older Compose).
+    internal static StackStatus ParseStatus(string output)
+    {
+        var services = new List<(string Service, string State, string Health)>();
+        void Add(JsonElement item) => services.Add((item.TryGetProperty("Service", out var s) ? s.GetString() ?? "" : "",
+            item.TryGetProperty("State", out var st) ? st.GetString() ?? "" : "", item.TryGetProperty("Health", out var h) ? h.GetString() ?? "" : ""));
+        foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (line[0] is not ('{' or '[')) continue;
+            using var document = JsonDocument.Parse(line);
+            if (document.RootElement.ValueKind == JsonValueKind.Array) foreach (var item in document.RootElement.EnumerateArray()) Add(item);
+            else Add(document.RootElement);
+        }
+        var sharper = services.FirstOrDefault(s => s.Service == "sharper");
+        bool running = sharper.State == "running";
+        bool healthy = running && sharper.Health == "healthy";
+        string summary = services.Count == 0 ? "stopped" : string.Join(", ", services.Select(s => $"{s.Service} {s.State}{(s.Health.Length > 0 ? " (" + s.Health + ")" : "")}"));
+        return new(running, healthy, summary);
+    }
+}

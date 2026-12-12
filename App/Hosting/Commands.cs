@@ -1,0 +1,102 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+
+namespace EveSharper.Launcher;
+
+// One external program call: Docker, winget, Sharper's Tools. Builders return these so checks can compare the exact
+// command lines without running anything.
+internal sealed record Command(string File, IReadOnlyList<string> Arguments)
+{
+    // A null value removes the variable from the child's environment.
+    public IReadOnlyDictionary<string, string?> Environment { get; init; } = new Dictionary<string, string?>();
+    public string? WorkingDirectory { get; init; }
+    public override string ToString() => string.Join(' ', new[] { File }.Concat(Arguments).Select(Quote));
+    static string Quote(string value) => value.Length > 0 && !value.Any(c => char.IsWhiteSpace(c) || c == '"') ? value : '"' + value.Replace("\"", "\\\"") + '"';
+}
+
+internal sealed record CommandResult(int ExitCode, string Output)
+{
+    internal string Tail => Output.Length <= 900 ? Output : Output[^900..];
+}
+
+internal sealed class CommandNotFoundException(string file) : IOException($"{file} was not found on this PC.")
+{
+    internal string File { get; } = file;
+}
+
+internal interface ICommandRunner
+{
+    Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null);
+    // Starts a program that outlives the launcher, such as Docker Desktop.
+    void Launch(Command command);
+}
+
+internal sealed class SystemCommands : ICommandRunner
+{
+    internal static readonly SystemCommands Instance = new();
+
+    static ProcessStartInfo Info(Command command)
+    {
+        var info = new ProcessStartInfo(command.File) { UseShellExecute = false, CreateNoWindow = true };
+        if (command.WorkingDirectory != null) info.WorkingDirectory = command.WorkingDirectory;
+        foreach (var argument in command.Arguments) info.ArgumentList.Add(argument);
+        // Sharper reads EVESHARPER* settings; none of the launcher's own environment may leak into a child.
+        foreach (var key in info.Environment.Keys.Where(k => k.StartsWith("EVESHARPER", StringComparison.OrdinalIgnoreCase)).ToArray())
+            info.Environment.Remove(key);
+        foreach (var (key, value) in command.Environment)
+            if (value == null) info.Environment.Remove(key); else info.Environment[key] = value;
+        return info;
+    }
+
+    public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null)
+    {
+        token.ThrowIfCancellationRequested();
+        var info = Info(command);
+        info.RedirectStandardOutput = info.RedirectStandardError = true;
+        info.StandardOutputEncoding = info.StandardErrorEncoding = Encoding.UTF8;
+        using var process = new Process { StartInfo = info };
+        var output = new StringBuilder();
+        void Received(object sender, DataReceivedEventArgs args)
+        {
+            if (args.Data == null) return;
+            lock (output) output.Append(args.Data).Append('\n');
+            line?.Invoke(args.Data);
+        }
+        process.OutputDataReceived += Received;
+        process.ErrorDataReceived += Received;
+        try { process.Start(); }
+        catch (Win32Exception error) when (error.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+        try { await process.WaitForExitAsync(token); }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync(CancellationToken.None);
+            throw;
+        }
+        process.WaitForExit();
+        lock (output) return new(process.ExitCode, output.ToString().Trim());
+    }
+
+    public void Launch(Command command)
+    {
+        var info = Info(command);
+        try { using var _ = Process.Start(info); }
+        catch (Win32Exception error) when (error.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
+    }
+}
+
+internal static class CommandRunnerExtensions
+{
+    // Runs the command and returns its output, or throws with the command's own message when it fails.
+    internal static async Task<string> Checked(this ICommandRunner runner, Command command, string what, CancellationToken token,
+        Action<string>? line = null)
+    {
+        var result = await runner.Run(command, token, line);
+        if (result.ExitCode != 0) throw new IOException($"{what} failed (exit {result.ExitCode}). {result.Tail}".Trim());
+        return result.Output;
+    }
+}

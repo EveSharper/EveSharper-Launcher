@@ -19,9 +19,8 @@
     <AvaloniaResource Include="Assets/Orbit.png"/>
     <AvaloniaResource Include="Assets/EveSharper.ico"/>
     <EmbeddedResource Include="$(PlayerSupportZip)" LogicalName="player-support.zip" Condition="'$(PlayerSupportZip)' != ''"/>
-    <EmbeddedResource Include="server-channel.json" LogicalName="server-channel.json"/>
+    <EmbeddedResource Include="launcher-channel.json" LogicalName="launcher-channel.json"/>
     <EmbeddedResource Include="retail-release.json" LogicalName="retail-release.json"/>
-    <EmbeddedResource Include="release-key.pem" LogicalName="release-key.pem" Condition="Exists('release-key.pem')"/>
     <EmbeddedResource Include="Transfer/ThirdPartyNotices.txt" LogicalName="ThirdPartyNotices.txt"/>
   </ItemGroup>
 </Project>

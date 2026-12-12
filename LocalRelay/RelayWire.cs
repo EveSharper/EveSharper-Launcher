@@ -6,7 +6,8 @@ namespace EveSharper.LocalPlay;
 
 internal static class RelayWire
 {
-    internal static readonly int[] Ports = [5222, 26000, 26001, 26002, 26003, 26004];
+    // Chat, game, images, proxy and gateway. Sharper's Compose stack publishes nothing on 26004.
+    internal static readonly int[] Ports = [5222, 26000, 26001, 26002, 26003];
     internal static readonly IPAddress HostAddress = IPAddress.Parse("127.0.0.2");
     internal const int Limit = 192;
 

@@ -9,7 +9,8 @@ using System.Text.RegularExpressions;
 
 namespace EveSharper.Launcher;
 
-internal sealed class ServerFeed(HttpClient http, string repository, long repositoryId, string? keyPem)
+// The launcher's own update channel: stable launcher-vX.Y.Z releases of this repository, checked against GitHub's asset digest.
+internal sealed class LauncherFeed(HttpClient http, string repository, long repositoryId)
 {
     const long MaxPackage = 256L << 20;
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -17,26 +18,19 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
     {
         AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false
     });
-    static readonly Regex StableTag = new(@"^server-v((?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2})$");
     static readonly Regex LauncherTag = new(@"^launcher-v((?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2})\z");
     internal sealed record LauncherAsset(Version Version, long Size, string Digest);
     internal const string LauncherFile = "EveSharper.Launcher.exe";
     record Channel(string Repository, long RepositoryId);
-    record Manifest(int Schema, string Product, string Repository, long RepositoryId, string Version,
-        string Platform, string Tag, string Filename, long Bytes, string Sha256);
 
     public string ReleasePage => $"https://github.com/{repository}/releases";
-    public bool TrustConfigured => repositoryId > 0 && keyPem != null;
-    public static string Filename(Version version) => $"EveSharper-Server-{version}-win-x64.zip";
+    public bool Configured => repositoryId > 0;
 
-    public static ServerFeed Installed()
+    public static LauncherFeed Installed()
     {
-        var assembly = Assembly.GetExecutingAssembly();
-        using var settings = assembly.GetManifestResourceStream("server-channel.json")!;
+        using var settings = Assembly.GetExecutingAssembly().GetManifestResourceStream("launcher-channel.json")!;
         var channel = JsonSerializer.Deserialize<Channel>(settings, Json)!;
-        using var key = assembly.GetManifestResourceStream("release-key.pem");
-        using var reader = key == null ? null : new StreamReader(key);
-        return new(PublicHttp, channel.Repository, channel.RepositoryId, reader?.ReadToEnd());
+        return new(PublicHttp, channel.Repository, channel.RepositoryId);
     }
 
     async Task<HttpResponseMessage> Get(Uri uri, CancellationToken token)
@@ -100,7 +94,6 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
         return true;
     }
 
-    public Task<Version?> Latest(CancellationToken token) => Latest(StableTag, token);
     async Task<Version?> Latest(Regex tags, CancellationToken token)
     {
         if (!await CheckRepository(token)) return null;
@@ -145,62 +138,6 @@ internal sealed class ServerFeed(HttpClient http, string repository, long reposi
     {
         using var response = await Get(new($"{ReleasePage}/download/launcher-v{asset.Version}/{LauncherFile}"),token);
         await WriteVerified(response,asset.Size,asset.Digest,destination,token);
-    }
-
-    public async Task Download(Version version, string destination, CancellationToken token)
-    {
-        if (!TrustConfigured) throw new InvalidOperationException("The launcher is missing the public release key or repository ID.");
-        if (!await CheckRepository(token)) throw new InvalidDataException("Release repository is unavailable.");
-        string tag = $"server-v{version}", name = Filename(version);
-        Uri Asset(string filename) => new($"{ReleasePage}/download/{tag}/{filename}");
-        using var metadata = await Get(Asset("evesharper-release.json"), token);
-        using var signature = await Get(Asset("evesharper-release.json.sig"), token);
-        var bytes = await Bytes(metadata, 8192, token);
-        var sig = await Bytes(signature, 256, token);
-        var m = VerifiedManifest(bytes, sig, version);
-        using var package = await Get(Asset(name), token);
-        await WriteVerified(package, m.Bytes, m.Sha256, destination, token);
-    }
-
-    Manifest VerifiedManifest(byte[] bytes, byte[] sig, Version? selected)
-    {
-        if (!TrustConfigured) throw new InvalidDataException("Missing release verification key.");
-        using var key = ECDsa.Create();
-        key.ImportFromPem(keyPem);
-        if (key.ExportParameters(false).Curve.Oid.Value != "1.2.840.10045.3.1.7" ||
-            !key.VerifyData(bytes, sig, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))
-            throw new InvalidDataException("The server manifest signature could not be verified.");
-        var m = JsonSerializer.Deserialize<Manifest>(bytes, Json);
-        if (m == null || m.Schema != 1 || m.Product != "EveSharper.Server" || m.Platform != "win-x64" ||
-            !StableTag.IsMatch("server-v" + m.Version) || !Version.TryParse(m.Version, out var version) ||
-            (selected != null && selected != version) || m.RepositoryId != repositoryId ||
-            m.Tag != $"server-v{version}" || m.Filename != Filename(version) ||
-            !string.Equals(m.Repository, repository, StringComparison.OrdinalIgnoreCase) ||
-            m.Bytes is <= 0 or > MaxPackage || m.Sha256?.Length != 64 || !m.Sha256.All(Uri.IsHexDigit))
-            throw new InvalidDataException("The signed manifest does not describe the selected server build.");
-        return m;
-    }
-
-    public (Version Version, Func<string,CancellationToken,Task> Copy) OpenLocal(string zip)
-    {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(zip))!;
-        byte[] Read(string name, int maximum)
-        {
-            using var input = File.OpenRead(Path.Combine(directory, name));
-            if (input.Length > maximum) throw new InvalidDataException("Release metadata exceeds its size limit.");
-            var bytes = new byte[(int)input.Length];
-            input.ReadExactly(bytes);
-            return bytes;
-        }
-        var m = VerifiedManifest(Read("evesharper-release.json", 8192), Read("evesharper-release.json.sig", 256), null);
-        if (!Path.GetFileName(zip).Equals(m.Filename, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("Select the server ZIP named in the signed manifest.");
-        async Task Copy(string destination, CancellationToken token)
-        {
-            using var local = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(File.OpenRead(zip)) };
-            await WriteVerified(local, m.Bytes, m.Sha256, destination, token);
-        }
-        return (Version.Parse(m.Version), Copy);
     }
 
     static async Task WriteVerified(HttpResponseMessage package, long size, string sha256, string destination, CancellationToken token)

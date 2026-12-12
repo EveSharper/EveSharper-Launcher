@@ -20,12 +20,12 @@ internal sealed class LauncherUpdates(string root)
     }
 
     string Receipt => Path.Combine(root,"current.dat");
-    string Binary(ServerFeed.LauncherAsset a) => Path.Combine(root,a.Version.ToString(),ServerFeed.LauncherFile);
-    ServerFeed.LauncherAsset? Read()
+    string Binary(LauncherFeed.LauncherAsset a) => Path.Combine(root,a.Version.ToString(),LauncherFeed.LauncherFile);
+    LauncherFeed.LauncherAsset? Read()
     {
         if (!OperatingSystem.IsWindows() || !File.Exists(Receipt)) return null;
         var bytes = ProtectedData.Unprotect(File.ReadAllBytes(Receipt), null, DataProtectionScope.CurrentUser);
-        return JsonSerializer.Deserialize<ServerFeed.LauncherAsset>(bytes);
+        return JsonSerializer.Deserialize<LauncherFeed.LauncherAsset>(bytes);
     }
 
     internal string? InstalledAfter(Version current)
@@ -53,7 +53,7 @@ internal sealed class LauncherUpdates(string root)
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception) { return false; }
     }
 
-    internal async Task<bool> Stage(ServerFeed feed, Version current, CancellationToken token, IProgress<bool>? activity = null)
+    internal async Task<bool> Stage(LauncherFeed feed, Version current, CancellationToken token, IProgress<bool>? activity = null)
     {
         if (!OperatingSystem.IsWindows()) return false;
         var next = await feed.NewLauncher(current,token).ConfigureAwait(false);
@@ -63,7 +63,7 @@ internal sealed class LauncherUpdates(string root)
         using var guard = new FileStream(Path.Combine(root,"update.lock"),FileMode.OpenOrCreate,FileAccess.Write,FileShare.None);
         if (InstalledAfter(current) is { } existing && Version.Parse(Path.GetFileName(Path.GetDirectoryName(existing))!) >= next.Version) return true;
         var directory = Directory.CreateTempSubdirectory("EveSharper-launcher-verify-");
-        string staged = Path.Combine(directory.FullName,ServerFeed.LauncherFile);
+        string staged = Path.Combine(directory.FullName,LauncherFeed.LauncherFile);
         string receipt = Path.Combine(root,Guid.NewGuid().ToString("N")+".pending");
         string destination = Binary(next);
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);

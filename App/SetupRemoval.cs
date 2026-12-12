@@ -6,25 +6,19 @@ namespace EveSharper.Launcher;
 // Rename within the installation volume. Downloads, unrelated root files and shared runtimes stay in place.
 internal static class SetupRemoval
 {
-    internal static string? SavedDatabaseMode(string folder)
-    {
-        string record = Path.Combine(folder, "postgres-world.json");
-        if (!File.Exists(record))
-            return File.Exists(Path.Combine(folder, "pgdata", "PG_VERSION")) ? "portable" : null;
-        using var state = JsonDocument.Parse(File.ReadAllBytes(record));
-        if (state.RootElement.TryGetProperty("Mode", out var mode) && mode.GetString() is "portable" or "docker")
-            return mode.GetString();
-        throw new InvalidDataException("This world's database settings could not be read.");
-    }
+    internal const string MarkerFile = ".evesharper-world", Marker = "EveSharper world 2", ReadyFile = "world-ready";
 
     static string Marker(string root, bool server) => Path.Combine(root, server ? ".server-removed" : ".client-removed");
     static string Pending(string root) => Path.Combine(root, ".removal-pending.json");
-    internal static bool Claimed(string root) => File.Exists(Path.Combine(root, ".evesharper-world")) &&
-        File.ReadAllText(Path.Combine(root, ".evesharper-world")) == "EveSharper world 1";
+    internal static bool Claimed(string root) => File.Exists(Path.Combine(root, MarkerFile)) &&
+        File.ReadAllText(Path.Combine(root, MarkerFile)) == Marker;
     internal static bool Removed(string root, bool server) => File.Exists(Marker(root, server)) || File.Exists(Pending(root));
     internal static bool PendingRemoval(string root) => File.Exists(Pending(root));
-    internal static bool HasServer(string root) => Directory.Exists(root) && (File.Exists(Path.Combine(root, "server-installed")) || Directory.EnumerateFiles(root, "ready-*")
-        .Any(file => Version.TryParse(Path.GetFileName(file)[6..], out _)));
+    // The server is Sharper's fetched source, its native tools and the setup record; the database is the world folder
+    // and its Docker volume.
+    internal static bool HasServer(string root) => Directory.Exists(root) && (File.Exists(Path.Combine(root, "server-installed")) ||
+        File.Exists(Path.Combine(root, ReadyFile)) || Directory.Exists(Path.Combine(root, NativeTools.Folder)) || Directory.Exists(Path.Combine(root, SharperSource.FetchedFolder)));
+    internal static bool HasDatabase(string root) => File.Exists(Path.Combine(root, "world", "sharper.env")) || File.Exists(Path.Combine(root, "world", "static.evescache"));
     internal static bool CanRemoveClient(string root) => (!Removed(root, false) && Directory.Exists(PlayerAssets.ClientIn(root))) ||
         File.Exists(Pending(root)) || Directory.Exists(Path.Combine(root, "client-profile"));
     internal static bool DatabaseRemoved(string root) => File.Exists(Path.Combine(root, ".database-removed"));
@@ -56,7 +50,7 @@ internal static class SetupRemoval
         if (pending != Parts.None) return hosted || pending == Parts.Client ? pending : Parts.None;
         var parts = CanRemoveClient(root) ? Parts.Client : Parts.None;
         if (hosted && HasServer(root)) parts |= Parts.Server;
-        if (hosted && SavedDatabaseMode(root) == "portable") parts |= Parts.Database;
+        if (hosted && HasDatabase(root)) parts |= Parts.Database;
         return parts;
     }
 
@@ -88,29 +82,12 @@ internal static class SetupRemoval
             (resume && selection != existing!.Selection()))
             throw new IOException("The available components changed. Reopen Remove installation and review the selection.");
         bool server = selection.HasFlag(Parts.Server), database = selection.HasFlag(Parts.Database), client = selection.HasFlag(Parts.Client);
-        using var dbLock = (server || database) ? new FileStream(Local(".postgres.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null;
         string pending = Local(".removal-pending.json");
         var plan = existing ?? new Removal(Guid.NewGuid(), server, database, Path.GetRelativePath(root, PlayerAssets.ClientIn(root)), client);
-        if (database && (File.Exists(Local("pgdata/postmaster.pid")) ||
-            (!resume && SavedDatabaseMode(root) != "portable")))
-            throw new IOException("Only a stopped portable database in this installation can be removed.");
-        using var updateLock = server && Directory.Exists(Local("server")) ?
-            new FileStream(Local("server/update.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null;
 
         var names = new List<string>();
-        if (server)
-        {
-            string versions = Local("server/versions");
-            if (Directory.Exists(versions))
-                foreach (string dir in Directory.EnumerateDirectories(versions))
-                    if (Guid.TryParseExact(Path.GetFileName(dir), "N", out _)) names.Add(Path.GetRelativePath(root, dir));
-            names.Add("server/active.json");
-            names.AddRange(Directory.EnumerateFiles(root, "ready-*").Where(f => Version.TryParse(Path.GetFileName(f)[6..], out _)).Select(f => Path.GetFileName(f)!));
-            names.Add("share-address.txt");
-            names.Add("server-installed");
-        }
-        if (database) names.AddRange(["pgdata", "player.store", "postgres-world.json", "local-accounts.json",
-            "account-passwords", "account-setup-v2", "account-owner.pending", "login.dat"]);
+        if (server) names.AddRange([SharperSource.FetchedFolder, NativeTools.Folder, ReadyFile, "server-installed"]);
+        if (database) names.AddRange(["world", "local-accounts.json", "account-passwords", "owner.dat"]);
         if (client)
         {
             // Moving these known game trees also works when the original client was unpacked directly in the root.
