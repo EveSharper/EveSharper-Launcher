@@ -5,49 +5,85 @@ using System.Text.RegularExpressions;
 
 namespace EveSharper.Launcher;
 
-// One running Sharper start-client: one EVE client in the client folder's AppContainer, with a kill-on-close job and the
-// relay on 127.0.0.1. It stays until the client and every process it started have exited. Several clients are several
-// sessions, each closed on its own.
+// One running Sharper start-client: one EVE client in the client folder's AppContainer, in a kill-on-close job. The first
+// start-client from a folder holds the relay on 127.0.0.1 and starts every client; a later one joins that relay, and the
+// first one starts its client for it. The first start-client stays after its own client exits while joined clients run,
+// so a client's end is start-client's "exited" line, and the session ends when start-client does.
 internal sealed class ClientSession
 {
     internal const string StartedLine = "Started the EVE client";
+    internal const string ExitedLine = "The EVE client and every process it started exited (code ";
+    // Lines in which Sharper says why a client did not start or stopped; the player sees them as they are. A start for
+    // another world or from another client folder while clients run, another Windows user's start-client holding the
+    // world's ports, a first start-client that could not start the joined client, and a first start-client that ended
+    // while a joined client ran.
+    internal static readonly string[] Reasons =
+    [
+        "Isolated EVE clients from ",
+        "Another start-client on this PC",
+        "The start-client whose relay this client would join could not start it",
+        "The start-client whose relay carried this client to the world ended"
+    ];
     static readonly Regex StartedProcess = new(@"^Started the EVE client \(process (\d+)\)", RegexOptions.CultureInvariant);
     readonly CancellationTokenSource stop = new();
     readonly TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly TaskCompletionSource exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly ICommandRunner commands;
     readonly string program;
-    readonly TimeSpan closeLimit;
-    int? game;
+    readonly TimeSpan closeLimit, breakLimit;
+    volatile bool closing;
+    int game, startClient;
     internal Task Completion { get; }
+    // Completes when this session's EVE client and every process it started have exited, or start-client ended.
+    internal Task ClientExited => exited.Task;
 
-    ClientSession(ICommandRunner commands, Command command, string program, IProgress<string> progress, IDisposable? held, TimeSpan closeLimit)
+    ClientSession(ICommandRunner commands, Command command, string program, IProgress<string> progress, IDisposable? held,
+        TimeSpan closeLimit, TimeSpan breakLimit)
     {
+        this.commands = commands;
         this.program = program;
         this.closeLimit = closeLimit;
-        Completion = Run(commands, command, progress, held);
+        this.breakLimit = breakLimit;
+        Completion = Run(command, progress, held);
     }
 
-    async Task Run(ICommandRunner commands, Command command, IProgress<string> progress, IDisposable? held)
+    async Task Run(Command command, IProgress<string> progress, IDisposable? held)
     {
         using (held)
         {
-            var result = await commands.Run(command, stop.Token, line =>
-            {
-                if (string.IsNullOrWhiteSpace(line)) return;
-                progress.Report(line.Length > 160 ? line[..160] : line);
-                if (!line.StartsWith(StartedLine, StringComparison.Ordinal)) return;
-                if (StartedProcess.Match(line) is { Success: true } match && int.TryParse(match.Groups[1].Value, out int id)) game = id;
-                started.TrySetResult();
-            });
-            if (result.ExitCode != 0) throw new IOException($"Sharper's start-client stopped the EVE client (exit {result.ExitCode}). {result.Tail}".Trim());
+            CommandResult result;
+            try { result = await commands.Run(command, stop.Token, line => Read(line, progress), id => Volatile.Write(ref startClient, id)); }
+            catch (OperationCanceledException) when (closing) { return; }
+            finally { exited.TrySetResult(); }
+            // Closing ends a joined start-client with its first one's, which reports that as a failure; the launcher asked for it.
+            if (result.ExitCode != 0 && !closing)
+                throw new IOException(Reason(result.Output) ?? $"Sharper's start-client stopped the EVE client (exit {result.ExitCode}). {result.Tail}".Trim());
         }
     }
+
+    void Read(string line, IProgress<string> progress)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return;
+        progress.Report(line.Length > 160 ? line[..160] : line);
+        if (line.StartsWith(ExitedLine, StringComparison.Ordinal)) exited.TrySetResult();
+        else if (line.StartsWith(StartedLine, StringComparison.Ordinal))
+        {
+            if (StartedProcess.Match(line) is { Success: true } match && int.TryParse(match.Groups[1].Value, out int id)) Volatile.Write(ref game, id);
+            started.TrySetResult();
+        }
+    }
+
+    // The last line of start-client's output in which Sharper says why the client did not start or stopped.
+    internal static string? Reason(string output) =>
+        output.Split('\n').Select(line => line.Trim()).LastOrDefault(line => Reasons.Any(start => line.StartsWith(start, StringComparison.Ordinal)));
 
     // Returns once start-client reports the client started; a start-client that ends first reports why. `held` (the
     // install folder's lock) is released when start-client ends.
     internal static async Task<ClientSession> Start(ICommandRunner commands, Command command, string program, IProgress<string> progress,
-        CancellationToken token, IDisposable? held = null, TimeSpan? closeLimit = null)
+        CancellationToken token, IDisposable? held = null, TimeSpan? closeLimit = null, TimeSpan? breakLimit = null)
     {
-        var session = new ClientSession(commands, command, program, progress, held, closeLimit ?? TimeSpan.FromSeconds(5));
+        var session = new ClientSession(commands, command, program, progress, held, closeLimit ?? TimeSpan.FromSeconds(5),
+            breakLimit ?? TimeSpan.FromSeconds(60));
         using var waiting = CancellationTokenSource.CreateLinkedTokenSource(token);
         try
         {
@@ -65,27 +101,38 @@ internal sealed class ClientSession
         }
     }
 
-    // Asks this session's client window to close, so start-client sees its job empty and takes back this start's
-    // permissions itself; a client still open after the limit is ended with start-client, whose job ends every process in it.
+    // Asks this session's client window to close, so the client saves its settings and start-client ends by itself. A
+    // start-client still running after the limit gets Ctrl+Break: it closes its client (the first start-client from the
+    // folder: every client that joined it) and takes its permissions back. One that does not end then is killed; its job
+    // ends every process in it.
     internal async Task Close()
     {
+        closing = true;
         if (!Completion.IsCompleted)
         {
-            CloseWindow();
-            if (await Task.WhenAny(Completion, Task.Delay(closeLimit)) != Completion) stop.Cancel();
+            if (!exited.Task.IsCompleted && CloseWindow()) await Task.WhenAny(Completion, Task.Delay(closeLimit));
+            if (!Completion.IsCompleted && (!await Break() || await Task.WhenAny(Completion, Task.Delay(breakLimit)) != Completion))
+                stop.Cancel();
         }
         try { await Completion; }
         catch (Exception error) when (error is OperationCanceledException or IOException) { }
     }
 
-    void CloseWindow()
+    async Task<bool> Break()
     {
-        if (game is not { } id) return;
+        if (Volatile.Read(ref startClient) is not (> 0 and var id)) return false;
+        try { return (await commands.Run(ConsoleBreak.For(id), CancellationToken.None)).ExitCode == 0; }
+        catch (IOException) { return false; }
+    }
+
+    bool CloseWindow()
+    {
+        if (Volatile.Read(ref game) is not (> 0 and var id)) return false;
         try
         {
             using var process = Process.GetProcessById(id);
-            if (string.Equals(process.MainModule?.FileName, program, StringComparison.OrdinalIgnoreCase)) process.CloseMainWindow();
+            return string.Equals(process.MainModule?.FileName, program, StringComparison.OrdinalIgnoreCase) && process.CloseMainWindow();
         }
-        catch (Exception error) when (error is ArgumentException or Win32Exception or InvalidOperationException or NotSupportedException) { }
+        catch (Exception error) when (error is ArgumentException or Win32Exception or InvalidOperationException or NotSupportedException) { return false; }
     }
 }

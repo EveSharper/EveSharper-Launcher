@@ -15,7 +15,7 @@ internal static class HostingChecks
     {
         internal readonly List<Command> Ran = [];
         internal readonly List<Command> Launched = [];
-        public Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null)
+        public Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null)
         {
             Ran.Add(command);
             return Task.FromResult(reply(command));
@@ -269,31 +269,174 @@ internal static class HostingChecks
 
     static string Tool(Command command) => command.Arguments[1] + (command.Arguments.Contains("--dry-run") ? " --dry-run" : "");
 
-    // Sharper's tools for one client folder: a dry run prints the plan, a start prints the started line and runs until
-    // the player closes that client (its entry in Clients) or the launcher ends start-client (cancellation).
-    internal sealed class ClientRunner(string client, ClientRoute route) : ICommandRunner
+    // One PC's Sharper start-clients, shared by the runners of every launcher process in a check.
+    internal sealed class FakePc
     {
+        internal readonly Dictionary<int, FakeStart> Starts = [];
+        internal FakeStart? Owner;
+        internal int NextId = 4000;
+    }
+
+    internal sealed class FakeStart(int id, string folder, string route)
+    {
+        internal readonly int Id = id;
+        internal readonly string Folder = folder, Route = route;
+        internal readonly TaskCompletionSource Closed = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            Break = new(TaskCreationOptions.RunContinuationsAsynchronously), OwnerEnded = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly List<FakeStart> Members = [];
+        internal bool Alone;
+    }
+
+    // Sharper's tools for one client folder, as the multi-client start-client behaves: a dry run prints the plan; the first
+    // start-client from a folder holds the relay and stays after its own client closes until every joined client has; a
+    // later one for the same folder and world joins it, and one for another folder or world is refused with Sharper's
+    // reason. A client runs until the player closes it (its entry in Clients), start-client gets Ctrl+Break (ConsoleBreak,
+    // recorded in Breaks), or the launcher kills start-client (cancellation, counted in Killed).
+    internal sealed class ClientRunner(string client, ClientRoute route, FakePc? pc = null) : ICommandRunner
+    {
+        internal readonly FakePc Pc = pc ?? new();
         internal readonly List<Command> Ran = [];
         internal readonly List<TaskCompletionSource> Clients = [];
-        internal int CheckFailures;
+        internal readonly List<Command> Breaks = [];
+        internal int CheckFailures, Killed;
+        internal bool IgnoreBreaks;
 
-        public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null)
+        public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null)
         {
+            if (command.Arguments.Contains(ConsoleBreak.Argument))
+            {
+                lock (Breaks) Breaks.Add(command);
+                FakeStart? target;
+                lock (Pc) Pc.Starts.TryGetValue(int.Parse(command.Arguments[^1]), out target);
+                if (target == null || target.Finished.Task.IsCompleted) return new(3, "");
+                if (!IgnoreBreaks) target.Break.TrySetResult();
+                return Ok;
+            }
             lock (Ran) Ran.Add(command);
             string tool = command.Arguments[1];
             if (tool == "start-client" && command.Arguments.Contains("--dry-run")) return new(0, PlanText(client, route));
             if (tool == "start-client" && !command.Arguments.Contains("--revoke"))
             {
-                var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                lock (Clients) Clients.Add(closed);
-                line?.Invoke("Granting the client's AppContainer read on the client folder…");
-                line?.Invoke($"Started the EVE client (process {int.MaxValue}) in its AppContainer for the world.");
-                await closed.Task.WaitAsync(token);
-                return new(0, "The EVE client exited.");
+                var output = new StringBuilder();
+                void Say(string text) { output.Append(text).Append('\n'); line?.Invoke(text); }
+                string folder = command.Arguments[2];
+                string key = string.Join(' ', command.Arguments.Skip(3).TakeWhile(a => a != "--"));
+                FakeStart self;
+                FakeStart? owner;
+                lock (Pc)
+                {
+                    self = new(++Pc.NextId, folder, key);
+                    owner = Pc.Owner is { Alone: false } held ? held : null;
+                    if (owner == null || (owner.Folder == folder && owner.Route == key))
+                    {
+                        Pc.Starts[self.Id] = self;
+                        if (owner == null) Pc.Owner = self; else owner.Members.Add(self);
+                    }
+                }
+                started?.Invoke(self.Id);
+                try
+                {
+                    if (owner != null)
+                    {
+                        Say("Another start-client runs isolated EVE clients; asking to join its relay.");
+                        if (owner.Folder != folder)
+                        {
+                            Say($"Isolated EVE clients from {owner.Folder} run through another start-client, which holds the world's ports at " +
+                                "127.0.0.1 on this PC. A client from another folder runs in an AppContainer of its own that cannot reach " +
+                                $"that relay: start further clients from {owner.Folder}, or close those clients first.");
+                            return new(1, output.ToString());
+                        }
+                        if (owner.Route != key)
+                        {
+                            Say("Isolated EVE clients from this folder play the world through another start-client. Every EVE client reaches " +
+                                "its world at 127.0.0.1 on the same fixed ports (5222, 26000, 26001, 26002, 26003), and the world tells it " +
+                                "to find chat and images there, so this PC plays one world at a time: start this client for the world, or " +
+                                "close those clients first.");
+                            return new(1, output.ToString());
+                        }
+                    }
+                    lock (Clients) Clients.Add(self.Closed);
+                    return owner != null ? await Joined(self, Say, output, token) : await Owner(self, Say, output, token);
+                }
+                finally { self.Finished.TrySetResult(); }
             }
             if (tool == "check-dev-client" && CheckFailures-- > 0) return new(1, "tq/start.ini differs from build 3724492's own file.");
             return Ok;
         }
+
+        async Task<CommandResult> Owner(FakeStart self, Action<string> say, StringBuilder output, CancellationToken token)
+        {
+            try
+            {
+                say("Giving the client's AppContainer its folders.");
+                say($"Started the EVE client (process {int.MaxValue}) in its AppContainer for the world. " +
+                    "start-client stays until the client exits; Ctrl+C closes the client.");
+                await WhenAny(token, self.Closed.Task, self.Break.Task);
+                if (!self.Break.Task.IsCompleted)
+                {
+                    say("The EVE client and every process it started exited (code 0).");
+                    int others;
+                    lock (Pc) others = self.Members.Count(m => !m.Finished.Task.IsCompleted);
+                    if (others > 0) say($"start-client stays while {others} other EVE client{(others == 1 ? "" : "s")} reach the world through its relay, and ends when the last of them exits.");
+                    while (true)
+                    {
+                        Task[] running;
+                        lock (Pc)
+                        {
+                            running = [.. self.Members.Where(m => !m.Finished.Task.IsCompleted).Select(m => m.Finished.Task)];
+                            if (running.Length == 0) self.Alone = true;
+                        }
+                        if (running.Length == 0)
+                        {
+                            if (others > 0) say("The last EVE client that reached the world through this start-client exited.");
+                            return new(0, output.ToString());
+                        }
+                        await WhenAny(token, Task.WhenAll(running), self.Break.Task);
+                        if (self.Break.Task.IsCompleted) break;
+                    }
+                }
+                int stopped = EndMembers(self);
+                say("Stopped: Ctrl+C closed the EVE client" + (stopped > 0 ? $" and the {stopped} other{(stopped == 1 ? "" : "s")} that reached the world through this start-client." : "."));
+                return new(0, output.ToString());
+            }
+            catch (OperationCanceledException)
+            {
+                // Killed: its jobs close, so every joined client ends with it.
+                Interlocked.Increment(ref Killed);
+                EndMembers(self);
+                throw;
+            }
+            finally
+            {
+                lock (Pc) { self.Alone = true; if (Pc.Owner == self) Pc.Owner = null; }
+            }
+        }
+
+        int EndMembers(FakeStart self)
+        {
+            FakeStart[] members;
+            lock (Pc) { self.Alone = true; members = [.. self.Members.Where(m => !m.Finished.Task.IsCompleted)]; }
+            foreach (var member in members) member.OwnerEnded.TrySetResult();
+            return members.Length;
+        }
+
+        async Task<CommandResult> Joined(FakeStart self, Action<string> say, StringBuilder output, CancellationToken token)
+        {
+            say($"Started the EVE client (process {int.MaxValue}) in its AppContainer for the world, through the relay of the start-client " +
+                "that started the first client from this folder. start-client stays until the client exits; Ctrl+C closes the client.");
+            try { await WhenAny(token, self.Closed.Task, self.Break.Task, self.OwnerEnded.Task); }
+            catch (OperationCanceledException) { Interlocked.Increment(ref Killed); throw; }
+            if (self.OwnerEnded.Task.IsCompleted && !self.Closed.Task.IsCompleted)
+            {
+                say("The start-client whose relay carried this client to the world ended, so start-client closed the EVE client.");
+                return new(1, output.ToString());
+            }
+            say(self.Break.Task.IsCompleted ? "Stopped: Ctrl+C closed the EVE client." : "The EVE client and every process it started exited (code 0).");
+            return new(0, output.ToString());
+        }
+
+        static async Task WhenAny(CancellationToken token, params Task[] tasks) => await Task.WhenAny(tasks).WaitAsync(token);
 
         public void Launch(Command command) { }
     }
@@ -438,22 +581,106 @@ internal static class HostingChecks
         var tools = new NativeTools(new FakeRunner(_ => Ok), "dotnet.exe", Path.GetDirectoryName(client)!);
         var command = tools.StartClient(client, local, []);
         string program = Path.Combine(client, "tq", "bin64", "exefile.exe");
+        var fast = TimeSpan.FromMilliseconds(100);
+        Task<ClientSession> Start(ClientRunner runner, List<string>? lines = null, Command? start = null) =>
+            ClientSession.Start(runner, start ?? command, program, lines == null ? new Progress<string>() : new SyncProgress(lines), default,
+                closeLimit: fast, breakLimit: fast);
+
         var runner = new ClientRunner(client, local);
         var lines = new List<string>();
-        var session = await ClientSession.Start(runner, command, program, new SyncProgress(lines), default, closeLimit: TimeSpan.FromMilliseconds(100));
-        Check(!session.Completion.IsCompleted && lines.Any(l => l.StartsWith(ClientSession.StartedLine, StringComparison.Ordinal)),
+        var session = await Start(runner, lines);
+        Check(!session.Completion.IsCompleted && await Printed(lines, ClientSession.StartedLine),
             "Start returns once start-client says the client started, while start-client still runs.");
         await session.Close();
-        Check(session.Completion.IsCompleted, "Close ends start-client (and with its job, the client) when the client is still open after the limit.");
+        int id = runner.Pc.Starts.Keys.Single();
+        Check(session.Completion.IsCompletedSuccessfully && runner.Killed == 0 && runner.Breaks.Count == 1 &&
+            runner.Breaks[0].Arguments.TakeLast(2).SequenceEqual([ConsoleBreak.Argument, id.ToString()]) &&
+            runner.Breaks[0].File == Environment.ProcessPath, "Close sends Ctrl+Break to that start-client's console through the launcher's helper, and does not kill it.");
 
-        var closing = await ClientSession.Start(runner, command, program, new Progress<string>(), default);
+        runner.IgnoreBreaks = true;
+        var stubborn = await Start(runner);
+        await stubborn.Close();
+        Check(stubborn.Completion.IsCompleted && runner.Killed == 1, "A start-client still running after Ctrl+Break and the limit is killed.");
+        runner.IgnoreBreaks = false;
+
+        var closing = await Start(runner);
         runner.Clients[^1].SetResult();
         await closing.Completion;
+        Check(closing.ClientExited.IsCompleted, "A client closed by the player ends its start-client.");
+
+        // Several clients from one folder: the first start-client holds the relay and outlives its own client.
+        lock (lines) lines.Clear();
+        var owner = await Start(runner, lines);
+        var joined = await Start(runner, lines);
+        Check(await Printed(lines, "Another start-client runs isolated EVE clients; asking to join its relay.") &&
+            await Printed(lines, ClientSession.StartedLine, 2), "A later start-client joins the first one's relay and starts.");
+        runner.Clients[^2].SetResult();
+        await owner.ClientExited.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(await Printed(lines, "start-client stays while 1 other") && !owner.Completion.IsCompleted && !joined.ClientExited.IsCompleted,
+            "The first client's exited line ends that client while its start-client stays for the joined one.");
+        runner.Clients[^1].SetResult();
+        await Task.WhenAll(owner.Completion, joined.Completion);
+        Check(await Printed(lines, "The last EVE client that reached the world through this start-client exited."), "The first start-client ends after the last joined client.");
+
+        // Ctrl+Break to the first start-client closes every client; a joined start-client says why its client closed.
+        owner = await Start(runner);
+        joined = await Start(runner);
+        await owner.Close();
+        await Refused(() => joined.Completion, "The start-client whose relay carried this client to the world ended, so start-client closed the EVE client.",
+            "A joined client whose first start-client ended reports Sharper's reason as it is.");
+
+        // Ctrl+Break to a joined start-client closes its own client only.
+        owner = await Start(runner);
+        joined = await Start(runner);
+        await joined.Close();
+        Check(joined.Completion.IsCompletedSuccessfully && !owner.Completion.IsCompleted, "Closing a joined client leaves the first one running.");
+        await owner.Close();
+
+        // Closing all at once (the window or the world): joined start-clients that end with the first one are no failure.
+        owner = await Start(runner);
+        joined = await Start(runner);
+        await Task.WhenAll(owner.Close(), joined.Close());
+        Check(owner.Completion.IsCompletedSuccessfully && joined.Completion.IsCompletedSuccessfully && runner.Killed == 1,
+            "Closing every client ends each start-client without a failure and without killing any.");
+
+        // Sharper refuses a second world or another client folder while clients run, and says why.
+        owner = await Start(runner);
+        var otherWorld = new ClientRunner(client, ClientRoute.Local("127.0.0.4"), runner.Pc);
+        await Refused(() => Start(otherWorld, start: tools.StartClient(client, ClientRoute.Local("127.0.0.4"), [])),
+            "Isolated EVE clients from this folder play the world through another start-client.", "A start for another world while clients run is refused with Sharper's reason.");
+        string elsewhere = Path.Combine(Path.GetDirectoryName(client)!, "other-client");
+        await Refused(() => Start(new ClientRunner(elsewhere, local, runner.Pc), start: tools.StartClient(elsewhere, local, [])),
+            $"Isolated EVE clients from {client} run through another start-client", "A start from another client folder while clients run is refused with Sharper's reason.");
+        await owner.Close();
+        string held = "Another start-client on this PC, such as one of another Windows user, runs EVE clients or changes their folder permissions, " +
+            "and holds the world's ports at 127.0.0.1 (5222, 26000, 26001, 26002, 26003); close it first.";
+        await Refused(() => ClientSession.Start(new FakeRunner(_ => new(1, "Plan line\n" + held)), command, program, new Progress<string>(), default),
+            held, "A start while another Windows user's start-client holds the PC is refused with Sharper's reason.");
 
         await Throws<IOException>(() => ClientSession.Start(new FakeRunner(_ => new(3, "Ports 5222, 26000 must be free on 127.0.0.1.")), command, program,
             new Progress<string>(), default), "A start-client that fails before the client starts reports its own reason.", "must be free");
         await Throws<IOException>(() => ClientSession.Start(new FakeRunner(_ => Ok), command, program, new Progress<string>(), default),
             "A start-client that ends without starting the client is reported.", "ended before the EVE client started");
+    }
+
+    // Whether `count` reported lines start with `start` within 5 s (start-client's lines arrive on other threads).
+    static async Task<bool> Printed(List<string> lines, string start, int count = 1)
+    {
+        for (int wait = 0; wait < 100; wait++)
+        {
+            lock (lines) if (lines.Count(l => l.StartsWith(start, StringComparison.Ordinal)) >= count) return true;
+            await Task.Delay(50);
+        }
+        return false;
+    }
+
+    // A refusal is the IOException whose message is exactly Sharper's reason line (starting with `reason`).
+    static async Task Refused(Func<Task> action, string reason, string purpose)
+    {
+        try { await action(); }
+        catch (IOException error) when (error.Message.StartsWith(reason, StringComparison.Ordinal) && !error.Message.Contains('\n') &&
+            !error.Message.Contains("exit 1", StringComparison.Ordinal)) { return; }
+        throw new Exception(purpose);
     }
 
     sealed class SyncProgress(List<string> lines) : IProgress<string>
@@ -498,36 +725,50 @@ internal static class HostingChecks
             "A client on another world is refused while these are open.", "another world");
 
         // Another launcher process on the same folder: a connect to the same world joins the set; anything else waits.
-        var otherRunner = new ClientRunner(client, route);
+        var otherRunner = new ClientRunner(client, route, runner.Pc);
         var other = new PlayerWorld(install, new Progress<string>(), null, otherRunner, docker);
         await other.Join(link, default);
         Check(otherRunner.Ran.Select(Tool).SequenceEqual(["start-client --dry-run", "start-client"]),
             "A connect from another launcher process to the same world opens its own start-client without configuring the client.");
-        var third = new PlayerWorld(install, new Progress<string>(), null, new ClientRunner(client, route), docker);
+        var third = new PlayerWorld(install, new Progress<string>(), null, new ClientRunner(client, route, runner.Pc), docker);
         await Throws<InvalidOperationException>(() => third.Join(new WorldConnectionLink("elsewhere.example", 26000, true, null), default),
             "A connect from another process to another world is refused.", "another world");
         await Throws<IOException>(() => third.RestoreClient(default), "Other actions wait while EVE is open.", SetupRemoval.ClientsOpenMessage);
         await Throws<IOException>(() => Task.FromResult(SetupRemoval.Remove(install, SetupRemoval.Parts.Client)), "Removal waits while EVE is open.", SetupRemoval.ClientsOpenMessage);
         await Throws<InvalidOperationException>(() => third.Remove(SetupRemoval.Parts.Client, default), "Removing the client waits while EVE is open.", "Close EVE");
 
+        // The first start-client outlives its own client while joined clients run, here or in the other process.
         var all = world.ClientCompletion!;
         runner.Clients[0].SetResult();
-        await first.Completion;
-        Check(!all.IsCompleted && world.ClientsOpen, "Closing one client keeps the others.");
+        await first.ClientExited.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(!first.Completion.IsCompleted && !all.IsCompleted && world.ClientsOpen, "Closing the first client keeps its start-client and the others.");
         runner.Clients[1].SetResult();
-        await all;
-        Check(!world.ClientsOpen && world.ClientCompletion == null, "The set ends when its last client closes.");
+        await second.Completion;
+        Check(!all.IsCompleted && world.ClientsOpen, "The first start-client stays while the other process's client runs through its relay.");
         await Throws<IOException>(() => third.RestoreClient(default), "The other process's client still holds the folder.", SetupRemoval.ClientsOpenMessage);
         otherRunner.Clients[0].SetResult();
         await other.ClientCompletion!;
+        await all;
+        Check(!world.ClientsOpen && world.ClientCompletion == null && !other.ClientsOpen, "The set ends when its last client closes.");
         await third.RestoreClient(default);
 
         // With nothing open, the next connect prepares the client again.
         runner.Ran.Clear();
         await world.Join(link, default);
         Check(Tool(runner.Ran[0]) == "configure-client", "A new set configures the client again.");
-        runner.Clients[^1].SetResult();
-        await world.ClientCompletion!;
+
+        // Closing the window or the world: Ctrl+Break to this launcher's start-clients; the first one closes every client,
+        // also the other process's, which says why.
+        await world.Join(link, default);
+        await other.Join(link, default);
+        var closedAll = world.ClientCompletion!;
+        var otherAll = other.ClientCompletion!;
+        await world.CloseClient();
+        Check(closedAll.IsCompletedSuccessfully && !world.ClientsOpen && runner.Killed == 0 && runner.Breaks.Count >= 1,
+            "Closing ends every client this launcher opened with Ctrl+Break, without a failure and without killing start-client.");
+        await Refused(() => otherAll, "The start-client whose relay carried this client to the world ended, so start-client closed the EVE client.",
+            "The other launcher process's client closes with the first start-client and shows Sharper's reason.");
+        Check(!other.ClientsOpen && otherRunner.Killed == 0, "The other launcher process's set ends too.");
     }
 
     [DllImport("userenv", CharSet = CharSet.Unicode)] static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);

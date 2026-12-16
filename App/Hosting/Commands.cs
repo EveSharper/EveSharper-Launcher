@@ -28,7 +28,9 @@ internal sealed class CommandNotFoundException(string file) : IOException($"{fil
 
 internal interface ICommandRunner
 {
-    Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null);
+    // `started` receives the process ID once the program runs. Each program runs with a console of its own (no window),
+    // so a Ctrl+Break sent to one (ConsoleBreak) reaches that program alone.
+    Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null);
     // Starts a program that outlives the launcher, such as Docker Desktop.
     void Launch(Command command);
 }
@@ -50,7 +52,7 @@ internal sealed class SystemCommands : ICommandRunner
         return info;
     }
 
-    public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null)
+    public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null)
     {
         token.ThrowIfCancellationRequested();
         var info = Info(command);
@@ -68,6 +70,7 @@ internal sealed class SystemCommands : ICommandRunner
         process.ErrorDataReceived += Received;
         try { process.Start(); }
         catch (Win32Exception error) when (error.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
+        started?.Invoke(process.Id);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         try { await process.WaitForExitAsync(token); }

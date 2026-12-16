@@ -356,7 +356,9 @@ internal static class Cli
         }
     }
 
-    // Sharper's start-client runs as a child of this process and ends the client with it, so the command waits until the game closes.
+    // Sharper's start-client runs as a child of this process and ends the client with it, so the command waits until the game
+    // closes. The first start-client from a folder starts every later client too, so its command stays until the last one closes;
+    // Ctrl+C sends Ctrl+Break to this command's start-client, and from the first command that closes every client.
     [SupportedOSPlatform("windows")]
     static async Task Play(PlayerWorld world, string[] extra, CancellationToken token)
     {
@@ -393,7 +395,7 @@ internal static class Cli
         await world.Join(link, token, extra);
         try
         {
-            Console.Error.WriteLine($"EVE is running on {link.Address}:{link.Port}. Close the game to end this command.");
+            Console.Error.WriteLine($"EVE is running on {link.Address}:{link.Port}. Close the game to end this command; Ctrl+C closes it.");
             if (world.ClientCompletion is { } completion) await completion.WaitAsync(token);
         }
         finally { await world.CloseClient(); }

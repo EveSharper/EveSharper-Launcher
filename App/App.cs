@@ -11,6 +11,8 @@ public sealed partial class App : Application
     [STAThread]
     static int Main(string[] args)
     {
+        if (args is [ConsoleBreak.Argument, var target])
+            return int.TryParse(target, out int processId) ? ConsoleBreak.Send(processId) : 2;
         if (args.FirstOrDefault() == "--world-gateway")
         {
             Console.Error.WriteLine("Player connections are served by EveSharper.Host. Configure ExternalPlayerListener on the server.");

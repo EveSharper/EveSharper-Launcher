@@ -78,7 +78,8 @@ internal sealed class PlayerWorld
     readonly string? supportZip;
     readonly ICommandRunner commands;
     readonly DockerEngine docker;
-    // Every EVE client this launcher opened from this folder, one start-client each.
+    // Every EVE client this launcher opened from this folder, one start-client each. The first start-client from the folder
+    // (in this launcher process or another) holds the relay and starts every client; it stays until the last one exits.
     readonly List<ClientSession> sessions = [];
     TaskCompletionSource? clientsClosed;
     Exception? clientFailure;
@@ -429,7 +430,7 @@ internal sealed class PlayerWorld
     }
 
     // Starts the world if needed and opens an EVE client on it through Sharper's start-client. With a client already open,
-    // this opens another one: each client is its own start-client.
+    // this opens another one: its own start-client, which joins the first one's relay.
     [SupportedOSPlatform("windows")]
     public async Task<ClientSession> Play(CancellationToken token, IReadOnlyList<string>? clientArguments = null)
     {
@@ -508,7 +509,8 @@ internal sealed class PlayerWorld
         else closed.TrySetResult();
     }
 
-    // Closes every game this launcher opened from this folder; the world keeps running.
+    // Closes every game this launcher opened from this folder; the world keeps running. Stopping the first start-client
+    // closes every client that joined its relay, also those another launcher process opened.
     internal async Task CloseClient()
     {
         ClientSession[] open;
