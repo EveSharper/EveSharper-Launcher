@@ -24,6 +24,13 @@ internal static class OldClientContainer
     internal static string NameFor(string root) => "EveSharper.Client." + Convert.ToHexString(SHA256.HashData(
         Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)).ToUpperInvariant())))[..24];
 
+    // Where Sharper's start-client keeps its record of the client folder's kept grant: its container is named from the
+    // client folder as the old one was from the install folder. Checks point the folder elsewhere.
+    internal static string StartClientState { get; set; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EveSharper", "start-client");
+
+    internal static string StartClientRecord(string client) => Path.Combine(StartClientState, NameFor(client) + ".grants");
+
     internal static SecurityIdentifier SidFor(string root)
     {
         Marshal.ThrowExceptionForHR(DeriveAppContainerSidFromAppContainerName(NameFor(root), out var raw));

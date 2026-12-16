@@ -308,11 +308,28 @@ internal sealed class PlayerWorld
     // Converts an install the earlier launcher made, once; false when there is none to convert.
     internal bool AdoptOldInstall() => Directory.Exists(root) && OldInstall.Adopt(root, progress);
 
+    bool CanRevoke => Tools.Present && PlayerAssets.HasClient(Client) && File.Exists(Dotnet);
+
     // Earlier launchers ran the client in their own AppContainer; take back what they granted, once per folder.
-    internal async Task ReleaseOldContainer()
+    internal Task ReleaseOldContainer(CancellationToken token = default) => ReleaseOldContainer(false, token);
+
+    // start-client's kept grant on the client folder recorded the folder's access list from before the grant, the old
+    // container's entry included, and a start-client that finds the list changed writes that record back. So the kept
+    // grant goes first (start-client --revoke puts the list back exactly and deletes the record), then the old entries,
+    // and the next start-client records the list without them. With such a record and no tools yet, the release waits
+    // for the first client start, which builds the tools before it.
+    async Task ReleaseOldContainer(bool revoked, CancellationToken token)
     {
         if (!SupportsLocalPlay || !SetupRemoval.Claimed(root) || File.Exists(Path.Combine(root, OldClientContainer.DoneFile))) return;
-        await Task.Run(() => { if (OperatingSystem.IsWindows()) OldClientContainer.Release(root, Client, Path.Combine(root, OldInstall.SupportFolder, "dotnet"), progress); });
+        if (!revoked && File.Exists(OldClientContainer.StartClientRecord(Client)))
+        {
+            if (!CanRevoke) return;
+            progress.Report(await Tools.Revoke(Client, token));
+        }
+        await Task.Run(() =>
+        {
+            if (OperatingSystem.IsWindows()) OldClientContainer.Release(root, Client, Path.Combine(root, OldInstall.SupportFolder, "dotnet"), progress);
+        }, token);
     }
 
     // start-client grants the client's AppContainer read on the whole client folder, so that folder must hold the
@@ -478,7 +495,8 @@ internal sealed class PlayerWorld
         {
             if (holdFolder ? open == null : first)
             {
-                await ReleaseOldContainer();
+                await EnsureNativeTools(token);
+                await ReleaseOldContainer(token);
                 await PrepareClient(route.Remote, token);
             }
             else await EnsureNativeTools(token);
@@ -771,8 +789,9 @@ internal sealed class PlayerWorld
         if (parts.HasFlag(SetupRemoval.Parts.Client) && SupportsLocalPlay && SetupRemoval.Claimed(root))
         {
             if (ClientsOpen || SetupRemoval.OpenClients(root) != null) throw new InvalidOperationException("Close EVE before removing it.");
-            await ReleaseOldContainer();
-            if (Tools.Present && PlayerAssets.HasClient(Client) && File.Exists(Dotnet)) progress.Report(await Tools.Revoke(Client, token));
+            bool revoked = CanRevoke;
+            if (revoked) progress.Report(await Tools.Revoke(Client, token));
+            await ReleaseOldContainer(revoked, token);
         }
         return SetupRemoval.Remove(root, parts);
     }

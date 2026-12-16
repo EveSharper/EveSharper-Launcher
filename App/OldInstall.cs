@@ -11,10 +11,10 @@ namespace EveSharper.Launcher;
 // they are, nothing is copied or moved, and every old file is kept. The records the old launcher kept differently are
 // written in this launcher's form (the first pilot's password, the world owner's password, the account list), the old
 // world's database is recorded, and the folder is marked as this launcher's last, so a conversion that cannot finish
-// takes back what it wrote and leaves the old records as they were. Then the old launcher's container permissions on
-// the client are taken back and its container profile deleted. The old world itself moves into the new world's
-// database when the player first sets up hosting here (OldWorldMove); its old files stay until the player removes them,
-// the old runtime in support-v1 too: this launcher runs its own runtime.
+// takes back what it wrote and leaves the old records as they were. The old launcher's container permissions on the
+// client are taken back afterwards, after start-client's own kept grant (PlayerWorld.ReleaseOldContainer). The old
+// world itself moves into the new world's database when the player first sets up hosting here (OldWorldMove); its old
+// files stay until the player removes them, the old runtime in support-v1 too: this launcher runs its own runtime.
 internal static class OldInstall
 {
     internal const string Format = "EveSharper world 1", RecordFile = "earlier-world.json";
@@ -196,14 +196,6 @@ internal static class OldInstall
             if (!lockExisted && !SetupRemoval.Claimed(root)) File.Delete(lockPath);
         }
         progress?.Report("Converted this install from the earlier launcher. Its accounts and client stay where they are, and its world moves into the new world when you host here.");
-        if (OperatingSystem.IsWindows())
-        {
-            try { OldClientContainer.Release(root, PlayerAssets.ClientIn(root), Path.Combine(root, SupportFolder, "dotnet"), progress ?? new Progress<string>()); }
-            catch (Exception error)
-            {
-                progress?.Report("The earlier launcher's client permissions are taken back when EVE next starts: " + error.Message);
-            }
-        }
         return true;
     }
 }

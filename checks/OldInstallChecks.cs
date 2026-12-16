@@ -113,8 +113,8 @@ internal static class OldInstallChecks
         Check(record.Format == OldInstall.Format && record.Database == new OldInstall.KeptDatabase("portable", Database, 56800) &&
             record.Accounts.SequenceEqual(["pilot", "station-supply"]), "The record names the kept database, its port and the accounts.");
         Check(after.Keys.Except(before.Keys, StringComparer.OrdinalIgnoreCase).Order().SequenceEqual(new[] {
-            OldClientContainer.DoneFile, OldInstall.RecordFile, Path.GetRelativePath(root, PlayerWorld.PasswordFile(root, "pilot")) }.Order(), StringComparer.OrdinalIgnoreCase),
-            "The conversion adds only the record, the first pilot's password and the container release.");
+            OldInstall.RecordFile, Path.GetRelativePath(root, PlayerWorld.PasswordFile(root, "pilot")) }.Order(), StringComparer.OrdinalIgnoreCase),
+            "The conversion adds only the record and the first pilot's password; the container release follows start-client's revoke.");
         Check(lines.Any(line => line.StartsWith("Converted this install", StringComparison.Ordinal)), "The conversion is reported.");
 
         // A second start converts nothing.
@@ -186,10 +186,43 @@ internal static class OldInstallChecks
         folder.SetAccessControl(acl);
         Check(Has(client, old) && HasFile(exe, old) && Has(client, other), "Fixture: both containers hold the client folder.");
 
-        Check(new PlayerWorld(root, new Progress<string>()).AdoptOldInstall(), "The old install is converted.");
-        Check(!Has(client, old) && !HasFile(exe, old), "The old launcher's container loses its grants on the client, inherited ones included.");
-        Check(Has(client, other) && HasFile(exe, other), "Another container's grant on the client stays.");
-        Check(File.ReadAllText(Path.Combine(root, OldClientContainer.DoneFile)) == OldClientContainer.NameFor(root), "The release is recorded with the old container's name.");
+        // start-client's kept grant recorded the client folder's access list with the old container's entry in it; until
+        // start-client --revoke takes that grant back, releasing the old entries would only have them written back.
+        string state = Directory.CreateDirectory(Path.Combine(root + "-start-client")).FullName, kept = OldClientContainer.StartClientState;
+        OldClientContainer.StartClientState = state;
+        try
+        {
+            string record = OldClientContainer.StartClientRecord(client);
+            File.WriteAllText(record, "kept\t...");
+            var revokes = new List<bool>();
+            var runner = new HostingChecks.FakeRunner(command =>
+            {
+                if (command.Arguments.Contains("--revoke")) { revokes.Add(Has(client, old)); File.Delete(record); }
+                return new(0, "Took back the read permission start-client kept for the client's AppContainer.");
+            });
+            var world = new PlayerWorld(root, new Progress<string>(), null, runner);
+            Check(world.AdoptOldInstall(), "The old install is converted.");
+            Check(Has(client, old) && !File.Exists(Path.Combine(root, OldClientContainer.DoneFile)), "The conversion leaves the old grants to the release.");
+            world.ReleaseOldContainer().GetAwaiter().GetResult();
+            Check(Has(client, old) && runner.Ran.Count == 0, "Without Sharper's tools to revoke start-client's kept grant first, the release waits.");
+
+            // The launcher's own runtime and the tools built; the old launcher's runtime in support-v1 stays as it was.
+            string runtime = Path.Combine(root, PlayerWorld.RuntimeFolder, "dotnet", "dotnet.exe");
+            foreach (var file in new[] { runtime, Path.Combine(root, NativeTools.Folder, "EveSharper.Tools.dll") })
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                File.WriteAllText(file, "");
+            }
+            world.ReleaseOldContainer().GetAwaiter().GetResult();
+            Check(revokes.SequenceEqual([true]) && runner.Ran.Single().Arguments.Skip(1).SequenceEqual(["start-client", client, "--revoke"]),
+                "start-client --revoke runs once, while the old grants are still there, before they are taken back.");
+            Check(runner.Ran.All(command => command.File == runtime), "Sharper's tools run on this launcher's own runtime, never the old install's support-v1.");
+            Check(!Has(client, old) && !HasFile(exe, old), "The old launcher's container loses its grants on the client, inherited ones included.");
+            Check(Has(client, other) && HasFile(exe, other), "Another container's grant on the client stays.");
+            Check(File.ReadAllText(Path.Combine(root, OldClientContainer.DoneFile)) == OldClientContainer.NameFor(root), "The release is recorded with the old container's name.");
+            Check(File.Exists(Path.Combine(root, OldInstall.SupportFolder, "dotnet", "dotnet.exe")), "The old runtime stays where it is.");
+        }
+        finally { OldClientContainer.StartClientState = kept; }
     }
 
     sealed class SyncProgress(List<string> lines) : IProgress<string>
