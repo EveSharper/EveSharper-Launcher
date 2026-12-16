@@ -388,8 +388,8 @@ internal static class Cli
             if (tls is not (null or "on" or "off")) throw new UsageException("Use --tls on or --tls off.");
             link = new(host, port == null ? 26000 : int.Parse(port), tls != "off", null);
         }
-        if (!world.ClientInstalled) await world.InstallClient(token);
-        await world.InstallPlayerTools(token);
+        // Join builds the tools when missing; installing here only does the slow parts up front for a new folder.
+        if (!world.ClientInstalled) { await world.InstallClient(token); await world.InstallPlayerTools(token); }
         await world.Join(link, token, extra);
         try
         {

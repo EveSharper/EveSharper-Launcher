@@ -24,6 +24,44 @@ internal static class SetupRemoval
         File.Exists(Pending(root)) || Directory.Exists(Path.Combine(root, "client-profile"));
     internal static bool DatabaseRemoved(string root) => File.Exists(Path.Combine(root, ".database-removed"));
 
+    // While Connect clients run from a folder, every launcher process with clients open there holds clients.lock shared,
+    // with the clients' route written in it. Actions that take world.lock find it free first; another process connecting
+    // to the same world attaches to those clients instead.
+    internal const string ClientsLockFile = "clients.lock";
+    internal const string ClientsOpenMessage = "EVE is open from this folder. Close it, then try again.";
+
+    // The route of the Connect clients open from this folder in any launcher process, or null when none is open.
+    // Callers hold world.lock, so no process starts or stops holding the file meanwhile.
+    internal static string? OpenClients(string root)
+    {
+        string path = Path.Combine(root, ClientsLockFile);
+        try
+        {
+            using var probe = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return null;
+        }
+        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33)
+        {
+            using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+            return reader.ReadToEnd();
+        }
+    }
+
+    // Holds clients.lock for this process's Connect clients; the first holder writes the route. Callers hold world.lock.
+    internal static FileStream HoldClients(string root, string? route)
+    {
+        var hold = new FileStream(Path.Combine(root, ClientsLockFile), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+        if (route == null) return hold;
+        try
+        {
+            hold.SetLength(0);
+            hold.Write(System.Text.Encoding.UTF8.GetBytes(route));
+            hold.Flush(true);
+            return hold;
+        }
+        catch { hold.Dispose(); throw; }
+    }
+
     [Flags]
     internal enum Parts { None = 0, Client = 1, Server = 2, Database = 4 }
     sealed record Removal(Guid Id, bool Server, bool Database, string ClientFolder, bool? Client = null)
@@ -77,6 +115,7 @@ internal static class SetupRemoval
             return path;
         }
         using var operation = new FileStream(Local("world.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        if (OpenClients(root) != null) throw new IOException(ClientsOpenMessage);
         var existing = ReadPending(root);
         bool resume = existing != null;
         if (selection == Parts.None || (selection & AvailableParts(root, true)) != selection ||

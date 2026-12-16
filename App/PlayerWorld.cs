@@ -445,21 +445,28 @@ internal sealed class PlayerWorld
     }
 
     // Opens one client with start-client. The first client of a set prepares the client (configure-client, and
-    // restore-client when needed); a Connect set holds the folder's lock until its last client closes.
+    // restore-client when needed). A Connect set holds clients.lock until its last client closes, so other launcher
+    // actions on the folder wait, and a Connect from another launcher process to the same world joins the set.
     [SupportedOSPlatform("windows")]
     async Task<ClientSession> OpenClient(ClientRoute route, IReadOnlyList<string> extra, bool holdFolder, CancellationToken token)
     {
         CheckClientFolder();
+        string target = string.Join(' ', route.Options());
         bool first;
         lock (sessions)
         {
             first = sessions.Count == 0;
             if (!first && route != openRoute) throw new InvalidOperationException("Close EVE before opening a client on another world.");
         }
-        IDisposable? held = clientLock == null ? Lock() : null;
+        using var operation = FolderLock();
+        // Connect clients open from this folder, in this process or another launcher process.
+        string? open = SetupRemoval.OpenClients(root);
+        if (open != null && !holdFolder) throw new IOException(SetupRemoval.ClientsOpenMessage);
+        if (open != null && open != target) throw new InvalidOperationException("Close EVE before opening a client on another world.");
+        FileStream? held = holdFolder && clientLock == null ? SetupRemoval.HoldClients(root, open == null ? target : null) : null;
         try
         {
-            if (first)
+            if (holdFolder ? open == null : first)
             {
                 await ReleaseOldContainer();
                 await PrepareClient(route.Remote, token);
@@ -471,7 +478,7 @@ internal sealed class PlayerWorld
             {
                 if (sessions.Count == 0) { clientsClosed = new(TaskCreationOptions.RunContinuationsAsynchronously); clientFailure = null; openRoute = route; }
                 sessions.Add(session);
-                if (holdFolder && held != null) { clientLock = held; held = null; }
+                if (held != null) { clientLock = held; held = null; }
             }
             _ = Observe(session);
             return session;
@@ -619,8 +626,8 @@ internal sealed class PlayerWorld
 
     // ----- Connect -----
 
-    // Opens an EVE client on another PC's world through its player listener; with a client already open from this
-    // folder, opens another one on the same world.
+    // Opens an EVE client on another PC's world through its player listener; with clients already open from this
+    // folder (by this launcher or another launcher process), opens another one on the same world.
     [SupportedOSPlatform("windows")]
     internal async Task<ClientSession> Join(WorldConnectionLink link, CancellationToken token, IReadOnlyList<string>? clientArguments = null)
     {
@@ -672,7 +679,19 @@ internal sealed class PlayerWorld
         output.Write(SetupRemoval.Marker);
     }
 
+    // The folder's lock for one launcher action; refused while Connect clients run from this folder in any launcher process.
     FileStream Lock()
+    {
+        var operation = FolderLock();
+        try
+        {
+            if (SetupRemoval.OpenClients(root) != null) throw new IOException(SetupRemoval.ClientsOpenMessage);
+            return operation;
+        }
+        catch { operation.Dispose(); throw; }
+    }
+
+    FileStream FolderLock()
     {
         try { return new(Path.Combine(root, "world.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33)
@@ -731,7 +750,7 @@ internal sealed class PlayerWorld
         // start-client keeps its container's read permission on the client folder, and a record of it, until --revoke.
         if (parts.HasFlag(SetupRemoval.Parts.Client) && SupportsLocalPlay && SetupRemoval.Claimed(root))
         {
-            if (ClientsOpen) throw new InvalidOperationException("Close EVE before removing it.");
+            if (ClientsOpen || SetupRemoval.OpenClients(root) != null) throw new InvalidOperationException("Close EVE before removing it.");
             await ReleaseOldContainer();
             if (Tools.Present && PlayerAssets.HasClient(Client) && File.Exists(Dotnet)) progress.Report(await Tools.Revoke(Client, token));
         }

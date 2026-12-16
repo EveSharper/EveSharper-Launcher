@@ -1,9 +1,14 @@
 using System.IO.Compression;
 using System.Net;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using EveSharper.Launcher;
 
-// Docker, Sharper's source, the Compose command lines and the launch plan, all against fakes: nothing here runs Docker.
+// Docker, Sharper's source, the Compose command lines, the tools build and start-client, all against fakes: nothing here runs
+// Docker, the .NET SDK or an EVE client.
 internal static class HostingChecks
 {
     internal sealed class FakeRunner(Func<Command, CommandResult> reply) : ICommandRunner
@@ -37,7 +42,7 @@ internal static class HostingChecks
         Compose(Directory.CreateDirectory(Path.Combine(root, "compose-checks")).FullName);
         await Launch(Directory.CreateDirectory(Path.Combine(root, "launch-checks")).FullName);
         await World(Directory.CreateDirectory(Path.Combine(root, "world-checks")).FullName);
-        Console.WriteLine("Passed Docker, source, Compose, launch plan and world command checks.");
+        Console.WriteLine("Passed Docker, source, Compose, tools, start-client, client set and world command checks.");
     }
 
     // ----- Docker -----
@@ -243,32 +248,331 @@ internal static class HostingChecks
             Throws<InvalidDataException>(() => { bad.Validate(); return Task.CompletedTask; }, "Refuse " + bad).GetAwaiter().GetResult();
     }
 
-    // ----- Launch plan -----
+    // ----- Client start (Sharper's start-client) -----
+
+    // What Sharper's start-client --dry-run prints for this client and route (IsolatedClient's dry run).
+    static string PlanText(string client, ClientRoute route)
+    {
+        string bin = Path.Combine(client, "tq", "bin64");
+        var text = new StringBuilder();
+        text.Append($"Program: {Path.Combine(bin, "exefile.exe")}\r\nFolder: {bin}\r\nArgument: /settingsprofile=EveSharper\r\n");
+        text.Append("Container: EveSharper.Client.0123456789ABCDEF01234567 S-1-15-2-1-2-3-4-5-6-7\r\nCapabilities: none\r\n");
+        text.Append("Job: ends every process in it when start-client ends\r\n");
+        text.Append($"Read: {client} (kept for later starts until start-client --revoke)\r\nWrite: {Path.Combine(client, "tq", "cache")} (low integrity)\r\n");
+        text.Append("Relay: dotnet.exe EveSharper.Tools.dll client-relay\r\n");
+        foreach (var (port, target) in route.Forwards()) text.Append($"Forward: 127.0.0.1:{port} -> {target}\r\n");
+        return text.ToString();
+    }
+
+    static string Without(string text, string start) =>
+        string.Join("\r\n", text.Split("\r\n").Where(line => !line.StartsWith(start, StringComparison.Ordinal)));
+
+    static string Tool(Command command) => command.Arguments[1] + (command.Arguments.Contains("--dry-run") ? " --dry-run" : "");
+
+    // Sharper's tools for one client folder: a dry run prints the plan, a start prints the started line and runs until
+    // the player closes that client (its entry in Clients) or the launcher ends start-client (cancellation).
+    internal sealed class ClientRunner(string client, ClientRoute route) : ICommandRunner
+    {
+        internal readonly List<Command> Ran = [];
+        internal readonly List<TaskCompletionSource> Clients = [];
+        internal int CheckFailures;
+
+        public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null)
+        {
+            lock (Ran) Ran.Add(command);
+            string tool = command.Arguments[1];
+            if (tool == "start-client" && command.Arguments.Contains("--dry-run")) return new(0, PlanText(client, route));
+            if (tool == "start-client" && !command.Arguments.Contains("--revoke"))
+            {
+                var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                lock (Clients) Clients.Add(closed);
+                line?.Invoke("Granting the client's AppContainer read on the client folder…");
+                line?.Invoke($"Started the EVE client (process {int.MaxValue}) in its AppContainer for the world.");
+                await closed.Task.WaitAsync(token);
+                return new(0, "The EVE client exited.");
+            }
+            if (tool == "check-dev-client" && CheckFailures-- > 0) return new(1, "tq/start.ini differs from build 3724492's own file.");
+            return Ok;
+        }
+
+        public void Launch(Command command) { }
+    }
+
+    // A claimed install folder with a client of build 3724492, the bundled runtime and built tools (empty files).
+    static string FakeInstall(string root, string clientFolder = "client")
+    {
+        PlayerWorld.Claim(root);
+        string client = Path.GetFullPath(Path.Combine(root, clientFolder));
+        foreach (var file in new[] { "tq/start.ini", "tq/bin64/exefile.exe", "tq/bin64/blue.dll", "tq/bin64/cacert.pem", "tq/bin64/launchdarkly_stackless_client_sdk.pyd",
+            "tq/bin64/packages/certifi/cacert.pem", "tq/code.ccp", "index_tranquility.txt", "ResFiles/0a/0abc" })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(client, file))!);
+            File.WriteAllText(Path.Combine(client, file), file == "tq/start.ini" ? "[main]\nbuild = 3724492\n" : "");
+        }
+        foreach (var file in new[] { "support-v1/dotnet/dotnet.exe", NativeTools.Folder + "/EveSharper.Tools.dll" })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, file))!);
+            File.WriteAllText(Path.Combine(root, file), "");
+        }
+        return client;
+    }
 
     static async Task Launch(string root)
     {
-        string client = Path.Combine(root, "client"), bin = Path.Combine(client, "tq", "bin64");
-        string plan = $"Program: {Path.Combine(bin, "exefile.exe")}\r\nFolder: {bin}\r\nArgument: /settingsprofile=EveSharper\r\nArgument: /LUA:OFF\r\n" +
-            "Set: EVE_PUBLIC_GATEWAY_ADDRESS=127.0.0.1:26003\r\nSet: NO_PROXY=127.0.0.1,localhost\r\nUnset: HTTPS_PROXY\r\nnoise line\r\n";
-        var parsed = ClientLaunch.Parse(plan);
-        Check(parsed.Program == Path.Combine(bin, "exefile.exe") && parsed.Folder == bin && parsed.Arguments.SequenceEqual(["/settingsprofile=EveSharper", "/LUA:OFF"]) &&
-            parsed.Environment["NO_PROXY"] == "127.0.0.1,localhost" && parsed.Environment.ContainsKey("HTTPS_PROXY") && parsed.Environment["HTTPS_PROXY"] == null,
-            "start-client --dry-run output is parsed.");
-        parsed.CheckIn(client);
-        await Throws<InvalidDataException>(() => Task.FromResult(ClientLaunch.Parse("Folder: x\nArgument: y\n")), "A plan without a program is refused.");
-        foreach (var outside in new[] { parsed with { Program = Path.Combine(root, "evil.exe") }, parsed with { Folder = root },
-            parsed with { Program = Path.Combine(bin, "..", "..", "..", "other", "tq", "bin64", "exefile.exe") } })
-            await Throws<InvalidDataException>(() => { outside.CheckIn(client); return Task.CompletedTask; }, "A plan outside this world's client is refused.");
+        await Plans(Path.Combine(root, "plans"));
+        await ToolCommands(Directory.CreateDirectory(Path.Combine(root, "tools")).FullName);
+        await Sessions(Path.Combine(root, "sessions"));
+        await Clients(Directory.CreateDirectory(Path.Combine(root, "clients")).FullName);
+        if (OperatingSystem.IsWindows()) OldInstall(Path.Combine(root, "old-install"));
+        await Throws<System.Text.Json.JsonException>(() => Task.FromResult(System.Text.Json.JsonSerializer.Deserialize<WorldSharing>("""{"Address":"127.0.0.1"}""")),
+            "A saved sharing choice without its TLS choice is refused.");
+        await Throws<InvalidDataException>(() => { new WorldMode("local", "127.0.0.1").Validate(); return Task.CompletedTask; },
+            "A local world never listens on 127.0.0.1, which start-client's relay holds.");
+    }
 
-        var runner = new FakeRunner(_ => new(0, plan));
-        var tools = new NativeTools(runner, Path.Combine(root, "support", "dotnet", "dotnet.exe"), Path.Combine(root, NativeTools.Folder));
-        await tools.StartPlan(client, ["/windowed"], default);
-        var call = runner.Ran.Single();
-        Check(call.Arguments.SequenceEqual([tools.Dll, "start-client", client, "--dry-run", "--", "/windowed"]) &&
-            call.Environment["DOTNET_ROOT"] == Path.Combine(root, "support", "dotnet"), "start-client runs natively in dry-run mode with the bundled runtime.");
-        var elsewhere = new FakeRunner(_ => new(0, plan.Replace(bin, Path.Combine(root, "other"))));
-        await Throws<InvalidDataException>(() => new NativeTools(elsewhere, "dotnet", root).StartPlan(client, [], default), "StartPlan refuses a plan outside the client.");
-        Check(string.Join(' ', NativeTools.LocalClientOptions("Placebo")) == "--server 127.0.0.1 --crypto Placebo --chat-tls off", "configure-client points at the relay.");
+    static async Task Plans(string client)
+    {
+        const string outdated = "does not run the client in its own AppContainer";
+        string pin = new('A', 64);
+        var local = ClientRoute.Local(WorldMode.LocalAddress);
+        string text = PlanText(client, local);
+        var plan = ClientPlan.Parse(text);
+        plan.CheckFor(client, local);
+        Check(plan.Program == Path.Combine(client, "tq", "bin64", "exefile.exe") && plan.Forwards.Count == 5 && plan.Forwards[26002] == "127.0.0.2:26002",
+            "start-client --dry-run output is parsed: program, folder and one forward per world port.");
+
+        // An older Sharper ran the client with the launcher's own environment minus some variables, in no container.
+        string older = $"Program: {plan.Program}\r\nFolder: {plan.Folder}\r\nArgument: /LUA:OFF\r\nSet: NO_PROXY=127.0.0.1\r\nUnset: HTTPS_PROXY\r\n";
+        foreach (var (bad, purpose) in new[] { (older, "the plan of an older Sharper"), (text + "Unset: HTTPS_PROXY\r\n", "a plan that still unsets variables"),
+            (Without(text, "Container: "), "a plan without a container"), (Without(text, "Job: "), "a plan without a kill-on-close job"),
+            (text.Replace("Capabilities: none", "Capabilities: internetClient"), "a plan that gives the container capabilities"),
+            (Without(text, "Forward: "), "a plan without a relay forward") })
+            await Throws<InvalidDataException>(() => Task.FromResult(ClientPlan.Parse(bad)), "Refuse " + purpose + ".", outdated);
+        await Throws<InvalidDataException>(() => Task.FromResult(ClientPlan.Parse(Without(text, "Program: "))), "Refuse a plan without a program.", "did not describe");
+
+        string other = Path.Combine(Path.GetDirectoryName(client)!, "other-client");
+        foreach (var (bad, purpose) in new[] {
+            (text.Replace("-> 127.0.0.2:26002", "-> 127.0.0.1:26002"), "a forward to another address"),
+            (Without(text, "Forward: 127.0.0.1:26002 "), "a plan missing a world port"),
+            (text + "Forward: 127.0.0.1:9999 -> 127.0.0.2:9999\r\n", "a plan forwarding an extra port"),
+            (text.Replace("Program: " + client, "Program: " + other), "a program in another client"),
+            (text.Replace("Folder: " + client, "Folder: " + other), "a working folder in another client") })
+            await Throws<InvalidDataException>(() => { ClientPlan.Parse(bad).CheckFor(client, local); return Task.CompletedTask; }, "Refuse " + purpose + ".");
+
+        // A world's player listener carries chat, the game, images and the gateway; never the crash-report proxy.
+        var pinned = ClientRoute.Listener(new WorldConnectionLink("play.example", 26000, true, pin));
+        Check(pinned.Forwards().Count == 4 && !pinned.Forwards().ContainsKey(26002) &&
+            pinned.Forwards()[26003] == "gateway through the player listener play.example:26000 over TLS to the pinned key" &&
+            pinned.Forwards()[5222] == "chat through the player listener play.example:26000 over TLS to the pinned key",
+            "A pinned listener route forwards chat, game, images and gateway over TLS to the pinned key.");
+        Check(ClientRoute.Listener(new WorldConnectionLink("192.168.1.5", 27000, false, null)).Forwards()[26001] ==
+            "images through the player listener 192.168.1.5:27000 in plaintext", "A plaintext listener route.");
+        Check(ClientRoute.Listener(new WorldConnectionLink("play.example", 26000, false, pin)).Tls, "A pin always means TLS.");
+        ClientPlan.Parse(PlanText(client, pinned)).CheckFor(client, pinned);
+        var system = ClientRoute.Listener(new WorldConnectionLink("play.example", 26000, true, null));
+        foreach (var (planned, route, purpose) in new[] { (local, pinned, "a local plan for a listener"), (pinned, system, "a pinned plan for a route without a pin"),
+            (system, ClientRoute.Listener(new WorldConnectionLink("play.example", 26000, false, null)), "a TLS plan for a plaintext route"),
+            (pinned, ClientRoute.Listener(new WorldConnectionLink("play.example", 26001, true, pin)), "a plan for another port") })
+            await Throws<InvalidDataException>(() => { ClientPlan.Parse(PlanText(client, planned)).CheckFor(client, route); return Task.CompletedTask; },
+                "Refuse " + purpose + ".", "somewhere other than this world");
+        foreach (var link in new[] { new WorldConnectionLink("", 26000, true, null), new WorldConnectionLink("-oProxy", 26000, true, null),
+            new WorldConnectionLink("a b", 26000, true, null), new WorldConnectionLink("play.example", 0, true, null), new WorldConnectionLink("play.example", 70000, true, null) })
+            await Throws<IOException>(() => Task.FromResult(ClientRoute.Listener(link)), $"Refuse the listener {link.Address}:{link.Port}.");
+    }
+
+    static async Task ToolCommands(string root)
+    {
+        string client = Path.Combine(root, "client"), dotnet = Path.Combine(root, "support", "dotnet", "dotnet.exe"), pin = new('A', 64);
+        var runner = new FakeRunner(_ => Ok);
+        var tools = new NativeTools(runner, dotnet, Path.Combine(root, NativeTools.Folder));
+        var local = ClientRoute.Local(WorldMode.LocalAddress);
+        var dry = tools.StartClient(client, local, ["/windowed"], dryRun: true);
+        Check(dry.File == dotnet && dry.Arguments.SequenceEqual([tools.Dll, "start-client", client, "--world", "127.0.0.2", "--dry-run", "--", "/windowed"]) &&
+            dry.Environment["DOTNET_ROOT"] == Path.GetDirectoryName(dotnet) && dry.Environment.ContainsKey("DOTNET_ROLL_FORWARD") && dry.Environment["DOTNET_ROLL_FORWARD"] == null,
+            "start-client for a world on this PC runs natively on the bundled runtime, with the client's arguments after --.");
+        Check(tools.StartClient(client, ClientRoute.Listener(new WorldConnectionLink("play.example", 26000, true, pin)), []).Arguments
+            .SequenceEqual([tools.Dll, "start-client", client, "--remote", "play.example:26000", "--tls", "--pin", pin]), "start-client to a pinned listener.");
+        Check(tools.StartClient(client, ClientRoute.Listener(new WorldConnectionLink("[fd00::5]", 26000, false, null)), []).Arguments
+            .SequenceEqual([tools.Dll, "start-client", client, "--remote", "[fd00::5]:26000"]), "start-client to a plaintext IPv6 listener.");
+        await tools.ConfigureClient(client, true, default);
+        await tools.Revoke(client, default);
+        Check(runner.Ran[0].Arguments.SequenceEqual([tools.Dll, "configure-client", client, "--remote"]) &&
+            runner.Ran[1].Arguments.SequenceEqual([tools.Dll, "start-client", client, "--revoke"]), "configure-client --remote and start-client --revoke command lines.");
+
+        var planner = new FakeRunner(command => new(0, PlanText(client, local)));
+        var plan = await new NativeTools(planner, dotnet, root).Plan(client, local, [], default);
+        Check(planner.Ran.Single().Arguments.Contains("--dry-run") && plan.Forwards.Count == 5, "Plan runs the dry run and checks it.");
+        var elsewhere = new FakeRunner(_ => new(0, PlanText(client, ClientRoute.Local("127.0.0.3"))));
+        await Throws<InvalidDataException>(() => new NativeTools(elsewhere, dotnet, root).Plan(client, local, [], default), "Plan refuses a dry run to another world.");
+
+        string sdk = Path.Combine(root, NativeTools.SdkFolder, "dotnet.exe"), source = Path.Combine(root, "source"), output = Path.Combine(root, NativeTools.Folder);
+        var publish = NativeTools.Publish(sdk, source, output);
+        Check(publish.File == sdk && publish.WorkingDirectory == source && publish.Arguments.SequenceEqual(["publish",
+            Path.Combine(source, "src", "EveSharper.Tools", "EveSharper.Tools.csproj"), "-c", "Release", "-o", output, "-p:NuGetAudit=true", "--disable-build-servers"]) &&
+            publish.Environment["DOTNET_MULTILEVEL_LOOKUP"] == "0" && publish.Environment["DOTNET_ROOT"] == Path.GetDirectoryName(sdk) &&
+            publish.Environment["MSBUILDDISABLENODEREUSE"] == "1", "The tools publish like Sharper's Dockerfile, with only the pinned SDK.");
+        Check(NativeTools.Sdk.Name == "dotnet-sdk-10.0.405-win-x64.zip" && NativeTools.SdkFolder == "dotnet-sdk-10.0.405", "The pinned SDK is 10.0.405.");
+
+        // A build replaces the tools only once the new ones exist.
+        Directory.CreateDirectory(output);
+        File.WriteAllText(Path.Combine(output, "EveSharper.Tools.dll"), "old");
+        var empty = new FakeRunner(_ => Ok);
+        await Throws<InvalidDataException>(() => NativeTools.Build(empty, sdk, source, output, new Progress<string>(), default), "A build without the tools is refused.");
+        Check(File.ReadAllText(Path.Combine(output, "EveSharper.Tools.dll")) == "old", "A failed build keeps the tools in place.");
+        var building = new FakeRunner(command =>
+        {
+            string to = command.Arguments[command.Arguments.ToList().IndexOf("-o") + 1];
+            Directory.CreateDirectory(to);
+            File.WriteAllText(Path.Combine(to, "EveSharper.Tools.dll"), "new");
+            return Ok;
+        });
+        await NativeTools.Build(building, sdk, source, output, new Progress<string>(), default);
+        Check(File.ReadAllText(Path.Combine(output, "EveSharper.Tools.dll")) == "new" &&
+            Directory.GetDirectories(root).All(d => !Path.GetFileName(d).StartsWith(NativeTools.Folder + ".", StringComparison.Ordinal)),
+            "A finished build replaces the tools and leaves no temporary folders.");
+    }
+
+    static async Task Sessions(string client)
+    {
+        var local = ClientRoute.Local(WorldMode.LocalAddress);
+        var tools = new NativeTools(new FakeRunner(_ => Ok), "dotnet.exe", Path.GetDirectoryName(client)!);
+        var command = tools.StartClient(client, local, []);
+        string program = Path.Combine(client, "tq", "bin64", "exefile.exe");
+        var runner = new ClientRunner(client, local);
+        var lines = new List<string>();
+        var session = await ClientSession.Start(runner, command, program, new SyncProgress(lines), default, closeLimit: TimeSpan.FromMilliseconds(100));
+        Check(!session.Completion.IsCompleted && lines.Any(l => l.StartsWith(ClientSession.StartedLine, StringComparison.Ordinal)),
+            "Start returns once start-client says the client started, while start-client still runs.");
+        await session.Close();
+        Check(session.Completion.IsCompleted, "Close ends start-client (and with its job, the client) when the client is still open after the limit.");
+
+        var closing = await ClientSession.Start(runner, command, program, new Progress<string>(), default);
+        runner.Clients[^1].SetResult();
+        await closing.Completion;
+
+        await Throws<IOException>(() => ClientSession.Start(new FakeRunner(_ => new(3, "Ports 5222, 26000 must be free on 127.0.0.1.")), command, program,
+            new Progress<string>(), default), "A start-client that fails before the client starts reports its own reason.", "must be free");
+        await Throws<IOException>(() => ClientSession.Start(new FakeRunner(_ => Ok), command, program, new Progress<string>(), default),
+            "A start-client that ends without starting the client is reported.", "ended before the EVE client started");
+    }
+
+    sealed class SyncProgress(List<string> lines) : IProgress<string>
+    {
+        public void Report(string value) { lock (lines) lines.Add(value); }
+    }
+
+    static async Task Clients(string root)
+    {
+        string pin = new('A', 64);
+        var link = new WorldConnectionLink("play.example", 26000, true, pin);
+        var route = ClientRoute.Listener(link);
+        var docker = Engine(new FakeRunner(DockerReplies()));
+
+        string empty = Path.Combine(root, "no-client");
+        PlayerWorld.Claim(empty);
+        await Throws<InvalidOperationException>(() => new PlayerWorld(empty, new Progress<string>(), null, new ClientRunner(empty, route), docker).Join(link, default),
+            "Connect without a client asks for the client first.", "Install EVE first.");
+
+        string loose = Path.Combine(root, "loose");
+        FakeInstall(loose, ".");
+        var looseRunner = new ClientRunner(loose, route);
+        await Throws<InvalidOperationException>(() => new PlayerWorld(loose, new Progress<string>(), null, looseRunner, docker).Join(link, default),
+            "start-client is refused a client whose files sit in the install folder beside the world.", "directly in the install folder");
+        Check(looseRunner.Ran.Count == 0, "Nothing runs for a loose client.");
+
+        string install = Path.Combine(root, "connect");
+        string client = FakeInstall(install);
+        var runner = new ClientRunner(client, route) { CheckFailures = 1 };
+        var world = new PlayerWorld(install, new Progress<string>(), null, runner, docker);
+        var first = await world.Join(link, default);
+        Check(runner.Ran.Select(Tool).SequenceEqual(["configure-client", "check-dev-client", "restore-client", "configure-client", "check-dev-client",
+            "start-client --dry-run", "start-client"]) && runner.Ran.Where(c => Tool(c) == "configure-client").All(c => c.Arguments[^1] == "--remote"),
+            "The first client: configure-client --remote, a failing check runs restore-client, configure again, check passes, then plan and start.");
+        Check(File.Exists(Path.Combine(install, OldClientContainer.DoneFile)), "The first client takes back an earlier launcher's container grants.");
+
+        runner.Ran.Clear();
+        var second = await world.Join(link, default);
+        Check(runner.Ran.Select(Tool).SequenceEqual(["start-client --dry-run", "start-client"]) && runner.Clients.Count == 2 && first != second,
+            "Another client is its own start-client, without configuring the client again.");
+        await Throws<InvalidOperationException>(() => world.Join(new WorldConnectionLink("elsewhere.example", 26000, true, null), default),
+            "A client on another world is refused while these are open.", "another world");
+
+        // Another launcher process on the same folder: a connect to the same world joins the set; anything else waits.
+        var otherRunner = new ClientRunner(client, route);
+        var other = new PlayerWorld(install, new Progress<string>(), null, otherRunner, docker);
+        await other.Join(link, default);
+        Check(otherRunner.Ran.Select(Tool).SequenceEqual(["start-client --dry-run", "start-client"]),
+            "A connect from another launcher process to the same world opens its own start-client without configuring the client.");
+        var third = new PlayerWorld(install, new Progress<string>(), null, new ClientRunner(client, route), docker);
+        await Throws<InvalidOperationException>(() => third.Join(new WorldConnectionLink("elsewhere.example", 26000, true, null), default),
+            "A connect from another process to another world is refused.", "another world");
+        await Throws<IOException>(() => third.RestoreClient(default), "Other actions wait while EVE is open.", SetupRemoval.ClientsOpenMessage);
+        await Throws<IOException>(() => Task.FromResult(SetupRemoval.Remove(install, SetupRemoval.Parts.Client)), "Removal waits while EVE is open.", SetupRemoval.ClientsOpenMessage);
+        await Throws<InvalidOperationException>(() => third.Remove(SetupRemoval.Parts.Client, default), "Removing the client waits while EVE is open.", "Close EVE");
+
+        var all = world.ClientCompletion!;
+        runner.Clients[0].SetResult();
+        await first.Completion;
+        Check(!all.IsCompleted && world.ClientsOpen, "Closing one client keeps the others.");
+        runner.Clients[1].SetResult();
+        await all;
+        Check(!world.ClientsOpen && world.ClientCompletion == null, "The set ends when its last client closes.");
+        await Throws<IOException>(() => third.RestoreClient(default), "The other process's client still holds the folder.", SetupRemoval.ClientsOpenMessage);
+        otherRunner.Clients[0].SetResult();
+        await other.ClientCompletion!;
+        await third.RestoreClient(default);
+
+        // With nothing open, the next connect prepares the client again.
+        runner.Ran.Clear();
+        await world.Join(link, default);
+        Check(Tool(runner.Ran[0]) == "configure-client", "A new set configures the client again.");
+        runner.Clients[^1].SetResult();
+        await world.ClientCompletion!;
+    }
+
+    [DllImport("userenv", CharSet = CharSet.Unicode)] static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
+    [DllImport("advapi32")] static extern IntPtr FreeSid(IntPtr sid);
+
+    // An install folder whose client an earlier launcher ran in its own AppContainer: the grants go, once.
+    [SupportedOSPlatform("windows")]
+    static void OldInstall(string root)
+    {
+        string client = FakeInstall(root), tq = Path.Combine(client, "tq"), runtime = Path.Combine(root, "support-v1", "dotnet");
+        string cache = Directory.CreateDirectory(Path.Combine(tq, "cache")).FullName, settings = Directory.CreateDirectory(Path.Combine(tq, "settings_EveSharper")).FullName;
+        string relay = Directory.CreateDirectory(Path.Combine(root, "relay", "v1")).FullName, exe = Path.Combine(tq, "bin64", "exefile.exe");
+        string name = OldClientContainer.NameFor(root);
+        Check(name == OldClientContainer.NameFor(root.ToLowerInvariant() + "\\") && name.Length == "EveSharper.Client.".Length + 24,
+            "The old container name comes from the install folder, ignoring case and a trailing separator.");
+        Marshal.ThrowExceptionForHR(DeriveAppContainerSidFromAppContainerName(name, out var raw));
+        SecurityIdentifier sid;
+        try { sid = new SecurityIdentifier(raw); }
+        finally { FreeSid(raw); }
+
+        FileSystemSecurity Acl(string path) => Directory.Exists(path) ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
+        bool Has(string path) => Acl(path).GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>().Any(rule => rule.IdentityReference.Equals(sid));
+        void Grant(string path, bool inherit)
+        {
+            var rule = new FileSystemAccessRule(sid, FileSystemRights.ReadAndExecute,
+                inherit ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit : InheritanceFlags.None, PropagationFlags.None, AccessControlType.Allow);
+            if (Directory.Exists(path)) { var dir = new DirectoryInfo(path); var acl = dir.GetAccessControl(); acl.AddAccessRule(rule); dir.SetAccessControl(acl); }
+            else { var file = new FileInfo(path); var acl = file.GetAccessControl(); acl.AddAccessRule(rule); file.SetAccessControl(acl); }
+        }
+        Grant(client, inherit: true);
+        string[] granted = [cache, settings, relay, runtime, Path.Combine(client, "index_tranquility.txt")];
+        foreach (var path in granted) Grant(path, inherit: false);
+        Check(Has(exe), "Fixture: the client's files inherit the old grant.");
+
+        var paths = OldClientContainer.GrantedPaths(root, client, runtime).ToArray();
+        Check(granted.All(paths.Contains) && paths.Contains(client) && paths.Contains(tq) && !paths.Contains(root), "Every folder an earlier launcher granted is visited, never the install folder.");
+        Check(OldClientContainer.GrantedPaths(root, root, runtime).Take(2).SequenceEqual([root, Path.Combine(root, "tq")]),
+            "A loose client's grant was on the install folder itself, which is taken back too.");
+
+        OldClientContainer.Release(root, client, runtime, new Progress<string>());
+        Check(!Has(client) && !Has(exe) && !Has(tq) && granted.All(path => !Has(path)), "The old container's grants are gone, inherited ones included.");
+        Check(File.ReadAllText(Path.Combine(root, OldClientContainer.DoneFile)) == name, "The release is recorded with the container's name.");
+        Grant(client, inherit: false);
+        OldClientContainer.Release(root, client, runtime, new Progress<string>());
+        Check(Has(client), "The release runs once per install folder.");
     }
 
     // ----- World -----

@@ -47,7 +47,7 @@ internal sealed record ClientRoute(string? World, string? Server, int ServerPort
 // whose start-client does not run the client in its own AppContainer (an older source) is refused instead of started.
 internal sealed record ClientPlan(string Program, string Folder, string Container, IReadOnlyDictionary<int, string> Forwards)
 {
-    const string Outdated = "This Sharper's start-client does not run the client in its own AppContainer. Fetch a newer Sharper source (source fetch), then extract its tools again (tools extract).";
+    const string Outdated = "This Sharper's start-client does not run the client in its own AppContainer. Fetch a newer Sharper source (source fetch), then build its tools again (tools build).";
 
     internal static ClientPlan Parse(string output)
     {

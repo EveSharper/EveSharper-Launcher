@@ -41,7 +41,7 @@ try
     if (File.Exists(exe)) throw new Exception("Retained rejected launcher");
 }
 finally { directory.Delete(recursive: true); }
-Console.WriteLine("Passed launcher update, client settings, transport, asset catalog, hosting and removal checks.");
+Console.WriteLine("Passed launcher update, asset catalog, hosting, start-client and removal checks.");
 
 sealed class Fixture(Dictionary<string, byte[]> files) : HttpMessageHandler
 {
