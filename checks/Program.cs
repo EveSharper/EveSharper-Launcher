@@ -16,8 +16,6 @@ var feed = new LauncherFeed(client, repository, repositoryId);
 var directory = Directory.CreateTempSubdirectory("evesharper-checks-");
 try
 {
-    LocalClientSettingsChecks.Run(directory.FullName);
-    await WorldTransportChecks.Run(directory.FullName);
     await WorldAssetCatalogChecks.Run(directory.FullName);
     await HostingChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) SetupRemovalChecks.Run(directory.FullName);

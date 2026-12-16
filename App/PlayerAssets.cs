@@ -7,63 +7,14 @@ namespace EveSharper.Launcher;
 
 internal static class PlayerAssets
 {
-    internal sealed record Archive(string Name, long Bytes, string Sha256);
+    // Url: where to download it when it is not on the EVE archive.
+    internal sealed record Archive(string Name, long Bytes, string Sha256, string? Url = null);
     internal static readonly Archive Client = new("EVE Online - 3724492.zip", 33192502857,
         "35A43638C29C46BED76B0B15F46838F889D0A6A23074E8D2159DD6B6EA80D077");
     internal static readonly Archive Sde = new("eve-online-static-data-3720952-jsonl.zip", 99765068,
         "67C37D1149DF4BB4187EDF07DC99EAD3623D6DAA76338AFA346C8F424B892B73");
     const string ArchiveBase = "https://archive.org/download/eve-online-3724492/";
     static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
-
-    public static void RestoreRetailSettings(string client, string archiveDirectory, string previousAuthority)
-    {
-        const string retailHash = "F97954837F93412A435DC82E2BDCE6E94C9EF43A34113B5D706A81D59C1F4BD0";
-        const string previousSetupHash = "AE40339165DABD0E07A4EF42881F4646AE3AB8A04504B2425F93BC476D21E431";
-        const string bundleHash = "54ABC073292AB1B3EA95361D7E9FBC0FDF3C2B74777F0A4E2B6EC26670F0A453";
-        var files = new (string Name, int Size, string Retail, string? Previous)[] {
-            ("start.ini", 315, retailHash, previousSetupHash),
-            ("bin64/cacert.pem", 288740, bundleHash, null),
-            ("bin64/packages/certifi/cacert.pem", 288740, bundleHash, null),
-            ("bin64/exefile.exe", 1003184, "B6F98F15BF4C578DF70FA69ED2F7F7929FD3B78EF3364F0A82B1C9983DC9FCB7",
-                "5A26F6B9838963D6B687D433F4B11CB28BD1CF3A1670AD691D2DF394C88CD575"),
-            ("bin64/launchdarkly_stackless_client_sdk.pyd", 11090096, "D6CB5DA272800971842C7601FE7BD615281ED369C57E64378B12E9A25E78E681",
-                "6DD06556E3A5E5776F3F37DAFEFEA421E21CC81CA9C831353B104A13AD02E9FF")
-        };
-        var repairs = new List<(string Path, byte[] Bytes)>();
-        string tq = Path.Combine(client, "tq");
-        // Verify all replacements before writing any. A retry accepts already restored files.
-        var changed = new List<(string Name, int Size, string Retail, string? Previous)>();
-        foreach (var file in files)
-        {
-            string path = Path.Combine(tq, file.Name);
-            CheckClientPath(client, path);
-            using var input = File.OpenRead(path);
-            string hash = Convert.ToHexString(SHA256.HashData(input));
-            if (hash == file.Retail) continue;
-            if (file.Previous != null && hash != file.Previous)
-                throw new InvalidDataException($"{file.Name} has custom changes. Choose a fresh world to keep them.");
-            changed.Add(file);
-        }
-        if (changed.Count == 0) return;
-        using var archive = ZipFile.OpenRead(Path.Combine(archiveDirectory, Client.Name));
-        foreach (var (name, length, retail, previous) in changed)
-        {
-            string path = Path.Combine(tq, name);
-            var entry = archive.GetEntry("EVE Online - 3724492/tq/" + name);
-            if (entry?.Length != length) throw new InvalidDataException($"Missing or invalid retail {name}.");
-            using var original = entry.Open();
-            var bytes = new byte[length];
-            original.ReadExactly(bytes);
-            if (original.ReadByte() != -1 || Convert.ToHexString(SHA256.HashData(bytes)) != retail)
-                throw new InvalidDataException($"The archived {name} failed verification.");
-            if (previous == null && !(File.Exists(previousAuthority) &&
-                File.ReadAllText(path) == System.Text.Encoding.UTF8.GetString(bytes).TrimEnd() +
-                    "\n\n# EveSharper local authority\n" + File.ReadAllText(previousAuthority).Trim() + "\n"))
-                throw new InvalidDataException($"{name} has custom changes. Choose a fresh world to keep them.");
-            repairs.Add((path, bytes));
-        }
-        foreach (var (path, bytes) in repairs) ReplaceClientFile(path, bytes);
-    }
 
     internal static void CheckClientPath(string client, string path)
     {
@@ -101,14 +52,14 @@ internal static class PlayerAssets
             progress.Report($"Verifying {archive.Name}…");
             using var input = File.OpenRead(path);
             if (input.Length != archive.Bytes || !Convert.ToHexString(await SHA256.HashDataAsync(input, token)).Equals(archive.Sha256))
-                throw new InvalidDataException($"The existing {archive.Name} does not match the archived build.");
+                throw new InvalidDataException($"The existing {archive.Name} does not match the pinned download.");
             return path;
         }
         RequireSpace(downloads, archive.Bytes);
         string partial = cached + "." + Guid.NewGuid().ToString("N") + ".partial";
         try
         {
-            using var response = await Http.GetAsync(ArchiveBase + Uri.EscapeDataString(archive.Name), HttpCompletionOption.ResponseHeadersRead, token);
+            using var response = await Http.GetAsync(archive.Url ?? ArchiveBase + Uri.EscapeDataString(archive.Name), HttpCompletionOption.ResponseHeadersRead, token);
             response.EnsureSuccessStatusCode();
             using var input = await response.Content.ReadAsStreamAsync(token);
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);

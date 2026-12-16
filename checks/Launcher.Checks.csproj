@@ -10,10 +10,8 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0"/>
-    <Compile Include="../LocalRelay/RelayWire.cs" Link="RelayWire.cs" />
     <Compile Include="../App/Hosting/*.cs" LinkBase="Hosting" />
-    <Compile Include="../App/Isolation/*.cs" LinkBase="Isolation" />
-    <Compile Include="../App/PlayerWorld.cs;../App/PlayerAssets.cs;../App/SetupRemoval.cs;../App/LocalClientSettings.cs" LinkBase="App" />
-    <Compile Include="../App/LauncherFeed.cs;../App/WorldSharing.cs;../App/WorldEndpoint.cs;../App/WorldConnectionLink.cs;../App/WorldAssetCatalog.cs" LinkBase="App" />
+    <Compile Include="../App/PlayerWorld.cs;../App/PlayerAssets.cs;../App/SetupRemoval.cs" LinkBase="App" />
+    <Compile Include="../App/LauncherFeed.cs;../App/WorldSharing.cs;../App/WorldConnectionLink.cs;../App/WorldAssetCatalog.cs" LinkBase="App" />
   </ItemGroup>
 </Project>

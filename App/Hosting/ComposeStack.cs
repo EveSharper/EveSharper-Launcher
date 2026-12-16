@@ -95,10 +95,6 @@ internal sealed class ComposeStack(string docker, string source, string world)
         return command with { Environment = environment };
     }
 
-    // Copies the Tools out of the image so they run natively on Windows (build-static-cache loads the client's DLLs).
-    internal static Command CreateContainer(string docker, string name) => new(docker, ["create", "--name", name, Image]);
-    internal static Command CopyTools(string docker, string name, string destination) => new(docker, ["cp", name + ":/app/tools", destination]);
-    internal static Command RemoveContainer(string docker, string name) => new(docker, ["rm", "--force", name]);
     internal static Command RemoveImage(string docker) => new(docker, ["image", "rm", Image]);
 
     // docker compose ps prints one JSON object per line (newer Compose) or one array (older Compose).

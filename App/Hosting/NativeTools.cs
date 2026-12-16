@@ -2,62 +2,102 @@ using System.IO;
 
 namespace EveSharper.Launcher;
 
-// How to start the EVE client: program, folder, arguments and environment. Sharper's `start-client --dry-run` prints
-// this for a hosted world; the launcher then starts exactly that inside its own Windows isolation (start-client itself
-// has none). Connect builds the same plan without Sharper's Tools.
-internal sealed record ClientLaunch(string Program, string Folder, IReadOnlyList<string> Arguments, IReadOnlyDictionary<string, string?> Environment)
+// Where Sharper's start-client takes the client: the Compose ports of a world on this PC, published on a 127.x address
+// other than 127.0.0.1 (the client's relay holds that one), or a world's player listener, which carries chat, the game,
+// images and the gateway in plaintext, over TLS, or over TLS to a pinned key.
+internal sealed record ClientRoute(string? World, string? Server, int ServerPort, bool Tls, string? Pin)
 {
-    internal const string Profile = "EveSharper";
+    internal static readonly int[] WorldPorts = [5222, 26000, 26001, 26002, 26003];
+    static readonly int[] ListenerPorts = [5222, 26000, 26001, 26003];
 
-    internal static ClientLaunch Parse(string output)
+    internal static ClientRoute Local(string world) => new(world, null, 0, false, null);
+
+    internal static ClientRoute Listener(WorldConnectionLink link)
     {
-        string? program = null, folder = null;
-        var arguments = new List<string>();
-        var environment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        string host = link.Address.Trim('[', ']');
+        if (host.Length == 0 || host.StartsWith('-') || Uri.CheckHostName(host) == UriHostNameType.Unknown || link.Port is < 1 or > 65535)
+            throw new IOException("Enter the server's IP address or hostname and port.");
+        return new(null, host, link.Port, link.Tls || link.Pin != null, link.Pin);
+    }
+
+    internal bool Remote => Server != null;
+    int[] Ports => Remote ? ListenerPorts : WorldPorts;
+    static string UriHost(string host) => Uri.CheckHostName(host) == UriHostNameType.IPv6 ? $"[{host}]" : host;
+
+    internal IEnumerable<string> Options()
+    {
+        if (!Remote) return ["--world", World!];
+        var options = new List<string> { "--remote", $"{UriHost(Server!)}:{ServerPort}" };
+        if (Tls) options.Add("--tls");
+        if (Pin != null) options.AddRange(["--pin", Pin]);
+        return options;
+    }
+
+    // Where the dry run must say each port goes.
+    internal IReadOnlyDictionary<int, string> Forwards() => Ports.ToDictionary(port => port, port =>
+    {
+        if (!Remote) return $"{UriHost(World!)}:{port}";
+        string service = port switch { 26000 => "game", 5222 => "chat", 26003 => "gateway", _ => "images" };
+        string transport = !Tls ? "in plaintext" : Pin == null ? "over TLS" : "over TLS to the pinned key";
+        return $"{service} through the player listener {UriHost(Server!)}:{ServerPort} {transport}";
+    });
+}
+
+// What Sharper's `start-client --dry-run` says it will do. The launcher reads it before every start, so a Sharper
+// whose start-client does not run the client in its own AppContainer (an older source) is refused instead of started.
+internal sealed record ClientPlan(string Program, string Folder, string Container, IReadOnlyDictionary<int, string> Forwards)
+{
+    const string Outdated = "This Sharper's start-client does not run the client in its own AppContainer. Fetch a newer Sharper source (source fetch), then extract its tools again (tools extract).";
+
+    internal static ClientPlan Parse(string output)
+    {
+        string? program = null, folder = null, container = null, capabilities = null;
+        bool job = false;
+        var forwards = new Dictionary<int, string>();
         foreach (var raw in output.Split('\n'))
         {
             string line = raw.TrimEnd('\r');
             if (line.StartsWith("Program: ", StringComparison.Ordinal)) program = line[9..];
             else if (line.StartsWith("Folder: ", StringComparison.Ordinal)) folder = line[8..];
-            else if (line.StartsWith("Argument: ", StringComparison.Ordinal)) arguments.Add(line[10..]);
-            else if (line.StartsWith("Set: ", StringComparison.Ordinal) && line.IndexOf('=') is var equals and > 5)
-                environment[line[5..equals]] = line[(equals + 1)..];
-            else if (line.StartsWith("Unset: ", StringComparison.Ordinal)) environment[line[7..]] = null;
+            else if (line.StartsWith("Container: ", StringComparison.Ordinal)) container = line[11..];
+            else if (line.StartsWith("Capabilities: ", StringComparison.Ordinal)) capabilities = line[14..];
+            else if (line.StartsWith("Job: ", StringComparison.Ordinal)) job = true;
+            // The client before isolation got the launcher's own environment, minus the variables these lines named.
+            else if (line.StartsWith("Unset: ", StringComparison.Ordinal)) throw new InvalidDataException(Outdated);
+            else if (line.StartsWith("Forward: 127.0.0.1:", StringComparison.Ordinal) && line.IndexOf(" -> ", StringComparison.Ordinal) is var arrow and > 19 &&
+                int.TryParse(line[19..arrow], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int port))
+                forwards[port] = line[(arrow + 4)..];
         }
-        if (program == null || folder == null || arguments.Count == 0)
-            throw new InvalidDataException("Sharper's start-client did not describe how to start the client. Fetch a newer Sharper source.");
-        return new(program, folder, arguments, environment);
+        if (container == null || capabilities != "none" || !job || forwards.Count == 0) throw new InvalidDataException(Outdated);
+        if (program == null || folder == null) throw new InvalidDataException("Sharper's start-client did not describe how to start the client.");
+        return new(program, folder, container, forwards);
     }
 
-    // The client reaches everything through the launcher's relay on 127.0.0.1.
-    internal static ClientLaunch Relayed(string client, IReadOnlyList<string> extra)
-    {
-        string bin = Path.Combine(client, "tq", "bin64");
-        var environment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["EO_REMOTEFILECACHEFOLDER"] = Path.Combine(client, "ResFiles"),
-            ["EVE_PUBLIC_GATEWAY_ADDRESS"] = "127.0.0.1:26003", ["EVE_CLIENT_SENTRY_DSN"] = LocalClientSettings.CrashSink,
-            ["NO_PROXY"] = "127.0.0.1,localhost,::1", ["NO_GRPC_PROXY"] = "127.0.0.1,localhost,::1"
-        };
-        foreach (string key in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY" }) environment[key] = "http://127.0.0.1:26002/";
-        return new(Path.Combine(bin, "exefile.exe"), bin, ["/settingsprofile=" + Profile, "/triPlatform=dx11", "/noconsole", "/LUA:OFF", .. extra], environment);
-    }
-
-    // A plan from Sharper must start the client in the folder the launcher isolates, nothing else.
-    internal void CheckIn(string client)
+    // The plan starts this world's own client and forwards exactly the route's ports to the route's world.
+    internal void CheckFor(string client, ClientRoute route)
     {
         string bin = Path.GetFullPath(Path.Combine(client, "tq", "bin64"));
         if (!Path.GetFullPath(Program).Equals(Path.Combine(bin, "exefile.exe"), StringComparison.OrdinalIgnoreCase) ||
             !Path.TrimEndingDirectorySeparator(Path.GetFullPath(Folder)).Equals(bin, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Sharper's start-client named a program outside this world's EVE client.");
+        var wanted = route.Forwards();
+        if (wanted.Count != Forwards.Count || wanted.Any(pair => !Forwards.TryGetValue(pair.Key, out var target) || target != pair.Value))
+            throw new InvalidDataException("Sharper's start-client would forward the client somewhere other than this world.");
     }
 }
 
-// Sharper's Tools, copied out of the image built from the fetched source, run natively with the launcher's bundled
-// .NET runtime: build-static-cache loads the client's python27.dll in-process, so it cannot run in a Linux container.
+// Sharper's Tools, built on this PC from the fetched source with a pinned .NET SDK and run with the launcher's bundled
+// .NET runtime: build-static-cache loads the client's python27.dll in-process, and start-client runs the client in a
+// Windows AppContainer, so neither runs in a Linux container. A player who only connects needs no Docker.
 internal sealed class NativeTools(ICommandRunner commands, string dotnet, string folder)
 {
     internal const string Folder = "sharper-tools";
+    internal const string SdkFolder = "dotnet-sdk-10.0.405";
+    // The SDK that builds the tools (SHA-512 0f6f74b0…9237c282 in Microsoft's release metadata for 10.0.16).
+    internal static readonly PlayerAssets.Archive Sdk = new("dotnet-sdk-10.0.405-win-x64.zip", 303609984,
+        "D88229E853E254122027AF63A802D62BBC70E3E83779B1A7ADFEBB00DEF9C794",
+        "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-win-x64.zip");
+    internal static readonly string ToolsProject = Path.Combine("src", "EveSharper.Tools", "EveSharper.Tools.csproj");
     internal string Dll => Path.Combine(folder, "EveSharper.Tools.dll");
     internal bool Present => File.Exists(Dll);
 
@@ -67,41 +107,69 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
         WorkingDirectory = folder
     };
 
-    internal static async Task Extract(ICommandRunner commands, string docker, string destination, IProgress<string> progress, CancellationToken token)
+    // The same publish as Sharper's Dockerfile, with only the pinned SDK in use and no build server left running.
+    internal static Command Publish(string sdkDotnet, string source, string output) =>
+        new(sdkDotnet, ["publish", Path.Combine(source, ToolsProject), "-c", "Release", "-o", output, "-p:NuGetAudit=true", "--disable-build-servers"])
+        {
+            Environment = new Dictionary<string, string?>
+            {
+                ["DOTNET_ROOT"] = Path.GetDirectoryName(sdkDotnet), ["DOTNET_MULTILEVEL_LOOKUP"] = "0", ["DOTNET_ROLL_FORWARD"] = null,
+                ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1", ["DOTNET_NOLOGO"] = "1", ["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1",
+                ["MSBUILDDISABLENODEREUSE"] = "1"
+            },
+            WorkingDirectory = source
+        };
+
+    internal static async Task Build(ICommandRunner commands, string sdkDotnet, string source, string destination, IProgress<string> progress, CancellationToken token)
     {
-        progress.Report("Copying Sharper's tools out of the image…");
-        string name = "evesharper-tools-" + Guid.NewGuid().ToString("N")[..12];
+        progress.Report("Building Sharper's tools from source…");
         string temp = destination + "." + Guid.NewGuid().ToString("N");
         try
         {
-            await commands.Checked(ComposeStack.CreateContainer(docker, name), "Creating a container from Sharper's image", token);
-            await commands.Checked(ComposeStack.CopyTools(docker, name, temp), "Copying Sharper's tools", token);
-            if (!File.Exists(Path.Combine(temp, "EveSharper.Tools.dll"))) throw new InvalidDataException("Sharper's image has no /app/tools/EveSharper.Tools.dll.");
+            await commands.Checked(Publish(sdkDotnet, source, temp), "Building Sharper's tools", token, line =>
+            {
+                if (!string.IsNullOrWhiteSpace(line)) progress.Report(line.Length > 160 ? line[..160] : line);
+            });
+            if (!File.Exists(Path.Combine(temp, "EveSharper.Tools.dll"))) throw new InvalidDataException("Sharper's build wrote no EveSharper.Tools.dll.");
             string? old = Directory.Exists(destination) ? destination + ".old-" + Guid.NewGuid().ToString("N") : null;
             if (old != null) Directory.Move(destination, old);
             Directory.Move(temp, destination);
             if (old != null) Directory.Delete(old, true);
         }
-        finally
-        {
-            await commands.Run(ComposeStack.RemoveContainer(docker, name), CancellationToken.None);
-            if (Directory.Exists(temp)) Directory.Delete(temp, true);
-        }
+        finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
     }
 
     internal Task<string> BuildStaticCache(string sde, string client, string cache, IProgress<string> progress, CancellationToken token) =>
         commands.Checked(Command("build-static-cache", sde, client, cache), "Building the static cache", token, progress.Report);
 
-    internal static string[] LocalClientOptions(string crypto) => ["--server", "127.0.0.1", "--crypto", crypto, "--chat-tls", "off"];
+    // configure-client points the client at 127.0.0.1, where start-client's relay listens; --remote also leaves out the
+    // crash-report proxy, which a player listener does not carry.
+    internal Task<string> ConfigureClient(string client, bool remote, CancellationToken token) =>
+        commands.Checked(Command(["configure-client", client, .. remote ? ["--remote"] : Array.Empty<string>()]), "Configuring the EVE client", token);
 
-    internal Task<string> ConfigureClient(string client, IEnumerable<string> options, CancellationToken token) =>
-        commands.Checked(Command(["configure-client", client, .. options]), "Configuring the EVE client", token);
-
-    internal async Task<ClientLaunch> StartPlan(string client, IReadOnlyList<string> extra, CancellationToken token)
+    // check-dev-client: null when the client holds its build's own files and is configured, else Sharper's reasons.
+    internal async Task<string?> CheckClient(string client, CancellationToken token)
     {
-        string[] arguments = ["start-client", client, "--dry-run", .. extra.Count == 0 ? Array.Empty<string>() : ["--", .. extra]];
-        var plan = ClientLaunch.Parse(await commands.Checked(Command(arguments), "Planning the EVE client start", token));
-        plan.CheckIn(client);
+        var result = await commands.Run(Command("check-dev-client", client), token);
+        return result.ExitCode == 0 ? null : result.Tail;
+    }
+
+    // restore-client puts back every listed file an earlier launcher or Sharper's legacy setup-client changed.
+    internal Task<string> RestoreClient(string client, IProgress<string> progress, CancellationToken token) =>
+        commands.Checked(Command("restore-client", client), "Restoring the EVE client's own files", token, progress.Report);
+
+    internal Command StartClient(string client, ClientRoute route, IReadOnlyList<string> extra, bool dryRun = false) =>
+        Command(["start-client", client, .. route.Options(), .. dryRun ? ["--dry-run"] : Array.Empty<string>(),
+            .. extra.Count == 0 ? Array.Empty<string>() : ["--", .. extra]]);
+
+    internal async Task<ClientPlan> Plan(string client, ClientRoute route, IReadOnlyList<string> extra, CancellationToken token)
+    {
+        var plan = ClientPlan.Parse(await commands.Checked(StartClient(client, route, extra, dryRun: true), "Planning the EVE client start", token));
+        plan.CheckFor(client, route);
         return plan;
     }
+
+    // start-client keeps the client's AppContainer a read permission on the client folder between starts; this takes it back.
+    internal Task<string> Revoke(string client, CancellationToken token) =>
+        commands.Checked(Command("start-client", client, "--revoke"), "Taking back the EVE client's folder permission", token);
 }

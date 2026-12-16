@@ -10,7 +10,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using EveSharper.LocalPlay;
 
 namespace EveSharper.Launcher;
 
@@ -26,7 +25,9 @@ public sealed record WorldAccount(string Username, bool IsDisabled, string[]? Ch
 internal sealed record WorldMode(string Mode, string Listen, string? Address = null, int Port = 26000,
     string? CertificateFile = null, string? KeyFile = null)
 {
-    internal static WorldMode Local(string? bind = null) => new("local", bind ?? RelayWire.HostAddress.ToString());
+    // start-client's relay holds 127.0.0.1 for the client, so a world on this PC publishes on another loopback address.
+    internal const string LocalAddress = "127.0.0.2";
+    internal static WorldMode Local(string? bind = null) => new("local", bind ?? LocalAddress);
     internal bool Remote => Mode != "local";
 
     internal void Validate()
@@ -35,6 +36,8 @@ internal sealed record WorldMode(string Mode, string Listen, string? Address = n
         if (!IPAddress.TryParse(Listen, out var listen)) throw new InvalidDataException("Name the listen address as an IP address.");
         if (!Remote && (listen.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork || !IPAddress.IsLoopback(listen)))
             throw new InvalidDataException("Local play publishes Sharper on a 127.x.x.x address.");
+        if (!Remote && listen.Equals(IPAddress.Loopback))
+            throw new InvalidDataException("Local play cannot publish Sharper on 127.0.0.1: the EVE client's relay listens there. Use 127.0.0.2.");
         if (Remote && string.IsNullOrWhiteSpace(Address)) throw new InvalidDataException("Name the address players enter.");
         if (Port is < 1 or > 65535) throw new InvalidDataException("Choose a player port between 1 and 65535.");
         if ((CertificateFile == null) != (KeyFile == null)) throw new InvalidDataException("Select both the certificate and its private key.");
@@ -75,7 +78,11 @@ internal sealed class PlayerWorld
     readonly string? supportZip;
     readonly ICommandRunner commands;
     readonly DockerEngine docker;
-    LocalPlaySession? localSession;
+    // Every EVE client this launcher opened from this folder, one start-client each.
+    readonly List<ClientSession> sessions = [];
+    TaskCompletionSource? clientsClosed;
+    Exception? clientFailure;
+    IDisposable? clientLock;
 
     public PlayerWorld(string folder, IProgress<string> progress, string? supportZip = null, ICommandRunner? commands = null, DockerEngine? docker = null)
     {
@@ -98,7 +105,11 @@ internal sealed class PlayerWorld
     internal SharperEnv? Env => SharperEnv.Read(WorldFolder);
     NativeTools Tools => new(commands, Dotnet, Path.Combine(root, NativeTools.Folder));
 
-    internal Task? ClientCompletion => SupportsLocalPlay ? localSession?.Completion : null;
+    string SdkDotnet => Path.Combine(root, NativeTools.SdkFolder, "dotnet.exe");
+
+    // Completes when the last EVE client this launcher opened from this folder has closed; null while none is open.
+    internal Task? ClientCompletion { get { lock (sessions) return clientsClosed?.Task; } }
+    internal bool ClientsOpen { get { lock (sessions) return sessions.Count != 0; } }
     public bool Running { get; private set; }
     public bool ClientInstalled => SetupRemoval.Claimed(root) && PlayerAssets.HasClient(Client) && !SetupRemoval.Removed(root, false);
     internal bool Configured => File.Exists(Path.Combine(WorldFolder, "sharper.env")) && File.Exists(Cache) && File.Exists(ReadyMarker);
@@ -137,10 +148,38 @@ internal sealed class PlayerWorld
         await commands.Checked(Stack.SetupBuild(Project), "Building Sharper's image", token, Progress);
     }
 
-    internal async Task ExtractTools(CancellationToken token)
+    // Builds Sharper's tools on this PC from the fetched source with the pinned .NET SDK; needs no Docker.
+    internal async Task BuildTools(CancellationToken token)
     {
-        await docker.Ensure(false, token);
-        await NativeTools.Extract(commands, docker.Cli, Path.Combine(root, NativeTools.Folder), progress, token);
+        Claim(root);
+        using var operation = Lock();
+        await BuildToolsHeld(token);
+    }
+
+    // Callers hold the folder's lock.
+    async Task BuildToolsHeld(CancellationToken token)
+    {
+        await EnsureSupport(token);
+        string source = Source.Current(root) ?? await Source.Fetch(root, Http, progress, token);
+        await EnsureSdk(token);
+        await NativeTools.Build(commands, SdkDotnet, source, Path.Combine(root, NativeTools.Folder), progress, token);
+    }
+
+    async Task EnsureSdk(CancellationToken token)
+    {
+        if (File.Exists(SdkDotnet)) return;
+        string zip = await PlayerAssets.Obtain(NativeTools.Sdk, Downloads, null, progress, token);
+        progress.Report("Unpacking the .NET SDK that builds Sharper's tools…");
+        string folder = Path.Combine(root, NativeTools.SdkFolder);
+        string temp = folder + "." + Guid.NewGuid().ToString("N");
+        try
+        {
+            await Task.Run(() => ZipFile.ExtractToDirectory(zip, temp), token);
+            if (!File.Exists(Path.Combine(temp, "dotnet.exe"))) throw new InvalidDataException("The .NET SDK archive has no dotnet.exe.");
+            Directory.Move(temp, folder);
+        }
+        finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+        File.Delete(zip);
     }
 
     void Progress(string line)
@@ -176,10 +215,20 @@ internal sealed class PlayerWorld
         finally { File.Delete(temp); }
     }
 
+    // Callers hold the folder's lock.
     async Task EnsureNativeTools(CancellationToken token)
     {
         await EnsureSupport(token);
-        if (!Tools.Present) await ExtractTools(token);
+        if (!Tools.Present) await BuildToolsHeld(token);
+    }
+
+    // Everything a player who only connects needs besides the client: the runtime, Sharper's source and its tools.
+    internal async Task InstallPlayerTools(CancellationToken token)
+    {
+        if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
+        Claim(root);
+        using var operation = Lock();
+        await EnsureNativeTools(token);
     }
 
     public async Task InstallClient(CancellationToken token)
@@ -201,18 +250,72 @@ internal sealed class PlayerWorld
         if (!PlayerAssets.HasClient(Client)) throw new InvalidDataException("The selected installation is missing files for EVE build 3724492.");
     }
 
-    // Points the client at this PC's relay with Sharper's own configure-client, after undoing edits of earlier launchers.
-    internal async Task ConfigureClient(CancellationToken token, string crypto = "Placebo")
+    // Points the client at start-client's relay with Sharper's configure-client (remote: a player listener).
+    internal async Task ConfigureClient(bool remote, CancellationToken token)
+    {
+        if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
+        Claim(root);
+        using var operation = Lock();
+        await PrepareClient(remote, token);
+    }
+
+    // configure-client, then check-dev-client; a client an earlier launcher or Sharper's legacy setup-client changed is
+    // put back with restore-client and configured again, and must then pass. Callers hold the folder's lock.
+    async Task PrepareClient(bool remote, CancellationToken token)
+    {
+        if (!PlayerAssets.HasClient(Client)) throw new InvalidOperationException("Install the EVE client first.");
+        await EnsureNativeTools(token);
+        try
+        {
+            await Tools.ConfigureClient(Client, remote, token);
+            if (await Tools.CheckClient(Client, token) is null) return;
+        }
+        catch (IOException) { }
+        progress.Report("Restoring the EVE client's own files…");
+        await Tools.RestoreClient(Client, progress, token);
+        await Tools.ConfigureClient(Client, remote, token);
+        if (await Tools.CheckClient(Client, token) is { } reasons)
+            throw new InvalidDataException("Sharper's check-dev-client still refuses this EVE client after restore-client. " + reasons);
+    }
+
+    // restore-client on its own, for the command line.
+    internal async Task RestoreClient(CancellationToken token)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         if (!PlayerAssets.HasClient(Client)) throw new InvalidOperationException("Install the EVE client first.");
+        Claim(root);
+        using var operation = Lock();
         await EnsureNativeTools(token);
-        await Task.Run(() => PlayerAssets.RestoreRetailSettings(Client, ArchiveDirectory, PreviousAuthority), token);
-        await Tools.ConfigureClient(Client, NativeTools.LocalClientOptions(crypto), token);
+        await Tools.RestoreClient(Client, progress, token);
     }
 
-    string ArchiveDirectory => File.Exists(Path.Combine(root, PlayerAssets.Client.Name)) ? root : Downloads;
-    string PreviousAuthority => Path.Combine(root, "_local", "certs", "evesharper-ca-cert.pem");
+    // Takes back the read permission start-client keeps for the client's AppContainer on the client folder.
+    internal async Task RevokeClient(CancellationToken token)
+    {
+        if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
+        if (ClientsOpen) throw new InvalidOperationException("Close EVE first.");
+        if (!PlayerAssets.HasClient(Client)) return;
+        Claim(root);
+        using var operation = Lock();
+        await EnsureNativeTools(token);
+        progress.Report(await Tools.Revoke(Client, token));
+    }
+
+    // Earlier launchers ran the client in their own AppContainer; take back what they granted, once per folder.
+    internal async Task ReleaseOldContainer()
+    {
+        if (!SupportsLocalPlay || !SetupRemoval.Claimed(root) || File.Exists(Path.Combine(root, OldClientContainer.DoneFile))) return;
+        await Task.Run(() => OldClientContainer.Release(root, Client, Path.GetDirectoryName(Dotnet)!, progress));
+    }
+
+    // start-client grants the client's AppContainer read on the whole client folder, so that folder must hold the
+    // client only, never the install folder with the world, the source and the downloads beside it.
+    void CheckClientFolder()
+    {
+        if (Path.TrimEndingDirectorySeparator(Path.GetFullPath(Client)).Equals(Path.TrimEndingDirectorySeparator(root), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("This installation keeps the EVE client's files directly in the install folder, next to the world. " +
+                "Move the client into a folder named client inside it, so the client is given only its own folder, then try again.");
+    }
 
     // ----- World setup -----
 
@@ -271,11 +374,11 @@ internal sealed class PlayerWorld
         await FetchSource(token);
         await InstallClient(token);
         await BuildImage(token);
-        await ExtractTools(token);
+        await BuildTools(token);
         if (options.StaticCache != null) ImportStaticCache(options.StaticCache);
         else if (!File.Exists(Cache)) await BuildStaticCache(options.Sde, null, token);
         await SetupWorld(options.Mode, token);
-        await ConfigureClient(token);
+        await ConfigureClient(options.Mode.Remote, token);
     }
 
     // Re-runs world-setup when the window's sharing choice no longer matches the world.
@@ -315,7 +418,7 @@ internal sealed class PlayerWorld
         if (env.Mode == "local" && IPAddress.TryParse(env.Bind, out var bind) && !(await RefreshStatus(token)).Running)
         {
             var busy = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
-                .Where(ep => (ep.Address.Equals(bind) || ep.Address.Equals(IPAddress.Any)) && RelayWire.Ports.Contains(ep.Port))
+                .Where(ep => (ep.Address.Equals(bind) || ep.Address.Equals(IPAddress.Any)) && ClientRoute.WorldPorts.Contains(ep.Port))
                 .Select(ep => ep.Port).Distinct().Order().ToArray();
             if (busy.Length != 0) throw new IOException($"Another program uses ports {string.Join(", ", busy)} on {bind}. Close it before starting the world.");
         }
@@ -325,41 +428,89 @@ internal sealed class PlayerWorld
         progress.Report(env.Mode == "remote" ? "World online. Players connect with " + env.Connection : $"World online on {env.Bind}.");
     }
 
-    // Starts the world if needed and opens an isolated EVE window on it.
+    // Starts the world if needed and opens an EVE client on it through Sharper's start-client. With a client already open,
+    // this opens another one: each client is its own start-client.
     [SupportedOSPlatform("windows")]
-    public async Task Play(CancellationToken token, IReadOnlyList<string>? clientArguments = null)
+    public async Task<ClientSession> Play(CancellationToken token, IReadOnlyList<string>? clientArguments = null)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         if (!Ready) throw new InvalidOperationException("Finish world setup before playing.");
         if (!(await RefreshStatus(token)).Running) await StartWorld(token);
-        var extra = clientArguments ?? [];
-        if (localSession != null && await localSession.LaunchAnother(extra, token)) return;
-        var previous = localSession;
-        localSession = null;
-        if (previous != null) await previous.DisposeAsync();
-        await EnsureNativeTools(token);
         var env = Env!;
-        if (env.Mode == "remote")
-        {
-            // A world shared with other PCs publishes only its player port; this PC joins through it like any player.
-            var link = WorldConnectionLink.Parse(env.Connection ?? "") ?? throw new InvalidDataException("sharper.env has no valid player connection link.");
-            var endpoint = await WorldEndpoint.ConnectWithPin(link.Address, link.Port, link.Tls, token, link.Pin);
-            await ConfigureClient(token, endpoint.CryptoPack);
-            localSession = await LocalPlaySession.Start(root, Dotnet, await Tools.StartPlan(Client, [], token), null, progress, extra, token, endpoint);
-            return;
-        }
-        await ConfigureClient(token);
-        var plan = await Tools.StartPlan(Client, [], token);
-        localSession = await LocalPlaySession.Start(root, Dotnet, plan, IPAddress.Parse(env.Bind ?? RelayWire.HostAddress.ToString()), progress, extra, token);
+        // A world shared with other PCs publishes only its player port; this PC joins through it like any player.
+        var route = env.Mode == "remote"
+            ? ClientRoute.Listener(WorldConnectionLink.Parse(env.Connection ?? "") ?? throw new InvalidDataException("sharper.env has no valid player connection link."))
+            : ClientRoute.Local(env.Bind ?? WorldMode.LocalAddress);
+        return await OpenClient(route, clientArguments ?? [], holdFolder: false, token);
     }
 
-    // Closes the game this launcher opened; the world keeps running.
+    // Opens one client with start-client. The first client of a set prepares the client (configure-client, and
+    // restore-client when needed); a Connect set holds the folder's lock until its last client closes.
+    [SupportedOSPlatform("windows")]
+    async Task<ClientSession> OpenClient(ClientRoute route, IReadOnlyList<string> extra, bool holdFolder, CancellationToken token)
+    {
+        CheckClientFolder();
+        bool first;
+        lock (sessions)
+        {
+            first = sessions.Count == 0;
+            if (!first && route != openRoute) throw new InvalidOperationException("Close EVE before opening a client on another world.");
+        }
+        IDisposable? held = clientLock == null ? Lock() : null;
+        try
+        {
+            if (first)
+            {
+                await ReleaseOldContainer();
+                await PrepareClient(route.Remote, token);
+            }
+            else await EnsureNativeTools(token);
+            var plan = await Tools.Plan(Client, route, extra, token);
+            var session = await ClientSession.Start(commands, Tools.StartClient(Client, route, extra), plan.Program, progress, token);
+            lock (sessions)
+            {
+                if (sessions.Count == 0) { clientsClosed = new(TaskCreationOptions.RunContinuationsAsynchronously); clientFailure = null; openRoute = route; }
+                sessions.Add(session);
+                if (holdFolder && held != null) { clientLock = held; held = null; }
+            }
+            _ = Observe(session);
+            return session;
+        }
+        finally { held?.Dispose(); }
+    }
+
+    ClientRoute? openRoute;
+
+    async Task Observe(ClientSession session)
+    {
+        Exception? failure = null;
+        try { await session.Completion; }
+        catch (Exception error) { failure = error; }
+        TaskCompletionSource? closed = null;
+        IDisposable? held = null;
+        lock (sessions)
+        {
+            sessions.Remove(session);
+            clientFailure ??= failure;
+            failure = clientFailure;
+            if (sessions.Count == 0) { closed = clientsClosed; clientsClosed = null; held = clientLock; clientLock = null; openRoute = null; }
+        }
+        held?.Dispose();
+        if (closed == null) return;
+        if (failure != null) closed.TrySetException(failure);
+        else closed.TrySetResult();
+    }
+
+    // Closes every game this launcher opened from this folder; the world keeps running.
     internal async Task CloseClient()
     {
-        if (!SupportsLocalPlay || localSession == null) return;
-        var session = localSession;
-        localSession = null;
-        await session.DisposeAsync();
+        ClientSession[] open;
+        Task? all;
+        lock (sessions) { open = [.. sessions]; all = clientsClosed?.Task; }
+        await Task.WhenAll(open.Select(session => session.Close()));
+        if (all != null)
+            try { await all; }
+            catch (Exception error) when (error is IOException or OperationCanceledException) { }
     }
 
     public async Task Stop()
@@ -468,24 +619,15 @@ internal sealed class PlayerWorld
 
     // ----- Connect -----
 
+    // Opens an EVE client on another PC's world through its player listener; with a client already open from this
+    // folder, opens another one on the same world.
     [SupportedOSPlatform("windows")]
-    internal async Task<JoinedClient> Join(WorldEndpoint endpoint, CancellationToken token, IReadOnlyList<string>? clientArguments = null)
+    internal async Task<ClientSession> Join(WorldConnectionLink link, CancellationToken token, IReadOnlyList<string>? clientArguments = null)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
-        FileStream? clientLock = null;
-        try
-        {
-            Claim(root);
-            clientLock = Lock();
-            PlayerAssets.CheckInstallSpace(root, root, clientOnly: true);
-            await EnsureSupport(token);
-            await EnsureClient(token);
-            // Connect needs no Docker or Sharper tools, so it writes the same two client files itself.
-            await Task.Run(() => new LocalClientSettings(endpoint.CryptoPack).Prepare(Client, ArchiveDirectory, PreviousAuthority), token);
-            var session = await LocalPlaySession.Start(root, Dotnet, ClientLaunch.Relayed(Client, []), null, progress, clientArguments ?? [], token, endpoint);
-            return new JoinedClient(session, clientLock);
-        }
-        catch { clientLock?.Dispose(); throw; }
+        var route = ClientRoute.Listener(link);
+        if (!ClientInstalled) throw new InvalidOperationException("Install EVE first.");
+        return await OpenClient(route, clientArguments ?? [], holdFolder: true, token);
     }
 
     // ----- Folder and runtime -----
@@ -539,7 +681,7 @@ internal sealed class PlayerWorld
         }
     }
 
-    // The bundled .NET runtime (pinned and SHA-512-checked when the launcher is built) runs the relay and Sharper's tools.
+    // The bundled .NET runtime (pinned and SHA-512-checked when the launcher is built) runs Sharper's tools.
     async Task EnsureSupport(CancellationToken token)
     {
         if (File.Exists(Dotnet)) return;
@@ -585,6 +727,13 @@ internal sealed class PlayerWorld
             if (parts.HasFlag(SetupRemoval.Parts.Database))
                 await commands.Checked(Stack.Down(env, removeData: true), "Removing the world's database volume", token);
             if (parts.HasFlag(SetupRemoval.Parts.Server)) await commands.Run(ComposeStack.RemoveImage(docker.Cli), token);
+        }
+        // start-client keeps its container's read permission on the client folder, and a record of it, until --revoke.
+        if (parts.HasFlag(SetupRemoval.Parts.Client) && SupportsLocalPlay && SetupRemoval.Claimed(root))
+        {
+            if (ClientsOpen) throw new InvalidOperationException("Close EVE before removing it.");
+            await ReleaseOldContainer();
+            if (Tools.Present && PlayerAssets.HasClient(Client) && File.Exists(Dotnet)) progress.Report(await Tools.Revoke(Client, token));
         }
         return SetupRemoval.Remove(root, parts);
     }

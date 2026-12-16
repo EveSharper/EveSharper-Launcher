@@ -32,7 +32,9 @@ public partial class Shell : Window
     bool hostReady, clientReady;
     TaskCompletionSource? operation;
     bool closing;
-    JoinedClient? joined;
+    // The Connect folder while EVE clients this launcher opened from it are open, and the world they play on.
+    PlayerWorld? joined;
+    WorldConnectionLink? joinedLink;
     sealed record Connection(string Folder, string? Address = null, int Port = 26000, bool? RequireTls = null);
     string? sharingCertPath, sharingKeyPath;
     readonly string connectionFile;
@@ -110,7 +112,7 @@ public partial class Shell : Window
                     "End the launcher session and close?")) return;
                 lifetime.Cancel();
                 if (operation != null) await operation.Task;
-                if (PlayerWorld.SupportsLocalPlay && joined is { } game) { await game.Close(); joined = null; }
+                if (joined is { } game) { await game.CloseClient(); joined = null; joinedLink = null; }
                 await world.Stop();
                 closing = false;
                 Close();
@@ -334,28 +336,30 @@ public partial class Shell : Window
         await Run(async () =>
         {
             if (!PlayerWorld.SupportsLocalPlay) return;
-            if (joined is { } existing)
+            // Launch another client: one more start-client on the world the open clients play on.
+            if (joined is { } open && joinedLink is { } openLink)
             {
-                if (await existing.LaunchAnother(lifetime.Token))
-                {
-                    _ = FollowClientWindow(existing.Completion, hosted: false);
-                    return;
-                }
-                await existing.Completion;
+                await open.Join(openLink, lifetime.Token);
+                if (open.ClientCompletion is { } clients) _ = FollowClientWindow(clients, hosted: false);
+                return;
             }
             if (!clientReady) { await InstallClientAt(SelectedDestination(JoinDestination)); return; }
             if (!int.TryParse(ServerPort.Text, out int port) || port is < 1 or > 65535)
                 throw new IOException("Enter a server port from 1 to 65535.");
             var profile = CurrentConnection(connectionFolder);
             bool tls = profile.RequireTls != false;
-            string? pin = tls ? preferences.Get(LauncherPreferences.Endpoint(profile.Address,port.ToString())+".pin") : null;
-            var endpoint = await WorldEndpoint.ConnectWithPin(profile.Address, port, tls, lifetime.Token,pin);
+            string? pin = tls ? preferences.Get(LauncherPreferences.Endpoint(profile.Address ?? "",port.ToString())+".pin") : null;
+            var link = new WorldConnectionLink(profile.Address ?? "", port, tls, string.IsNullOrEmpty(pin) ? null : pin);
             var client = new PlayerWorld(profile.Folder, new Progress<string>(message => JoinStatus.Text = message));
-            var game = await client.Join(endpoint, lifetime.Token);
-            joined = game;
+            await client.Join(link, lifetime.Token);
+            joined = client;
+            joinedLink = link;
             JoinStatus.Text = $"Connected to {profile.Address}:{port}. Sign in to EVE with your server account.";
-            _ = FollowClientWindow(game.Completion, hosted: false);
-            _ = ObserveJoined(game);
+            if (client.ClientCompletion is { } completion)
+            {
+                _ = FollowClientWindow(completion, hosted: false);
+                _ = ObserveJoined(client, completion);
+            }
             SaveProfile(connectionFile, JsonSerializer.SerializeToUtf8Bytes(profile));
         }, connecting: true);
     }
@@ -387,17 +391,18 @@ public partial class Shell : Window
     {
         var client = new PlayerWorld(path, new Progress<string>(message => JoinStatus.Text = message));
         await client.InstallClient(lifetime.Token);
+        // Sharper's tools start the client; they are built on this PC from Sharper's source, without Docker.
+        await client.InstallPlayerTools(lifetime.Token);
         SaveProfile(connectionFile, JsonSerializer.SerializeToUtf8Bytes(CurrentConnection(path)));
         connectionFolder = path;
         JoinStatus.Text = "EVE is installed.";
     }
 
-    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    async Task ObserveJoined(JoinedClient game)
+    async Task ObserveJoined(PlayerWorld game, Task clients)
     {
-        try { await game.Completion; JoinStatus.Text = "Disconnected from the server."; }
+        try { await clients; JoinStatus.Text = "Disconnected from the server."; }
         catch (Exception ex) { JoinStatus.Text = ex.Message; }
-        finally { if (joined == game) { joined = null; UpdateSessionControls(); } }
+        finally { if (joined == game) { joined = null; joinedLink = null; UpdateSessionControls(); } }
     }
 
     async void GameClick(object sender, RoutedEventArgs args)
@@ -572,7 +577,11 @@ public partial class Shell : Window
             {
                 var client = new PlayerWorld(connectionFolder, new Progress<string>(m => JoinStatus.Text = m));
                 if (!client.ClientInstalled) { JoinStatus.Text = "Repairing client…"; await InstallClientAt(connectionFolder); }
+                await client.ReleaseOldContainer();
+                JoinStatus.Text = "";
             }
+            await world.ReleaseOldContainer();
+            Status.Text = "";
         });
     }
 

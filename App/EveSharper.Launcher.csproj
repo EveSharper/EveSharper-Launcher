@@ -12,9 +12,6 @@
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0"/>
     <PackageReference Include="LTRData.DiscUtils.Vhdx" Version="1.0.91" />
     <ProjectReference Include="../vendor/DiscUtils.Ext/DiscUtils.Ext.csproj" />
-    <ProjectReference Include="../LocalRelay/EveSharper.LocalRelay.csproj" ReferenceOutputAssembly="false" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;RuntimeFrameworkVersion;PublishSingleFile;IncludeNativeLibrariesForSelfExtract;PlayerSupportZip"/>
-    <Compile Include="../LocalRelay/RelayWire.cs" Link="Isolation/RelayWire.cs"/>
-    <EmbeddedResource Include="../LocalRelay/bin/$(Configuration)/net8.0/EveSharper.LocalRelay.dll;../LocalRelay/bin/$(Configuration)/net8.0/EveSharper.LocalRelay.runtimeconfig.json;../LocalRelay/bin/$(Configuration)/net8.0/EveSharper.LocalRelay.deps.json" LogicalName="Relay.%(Filename)%(Extension)" WithCulture="false"/>
     <EmbeddedResource Include="Transfer/VolumeReader.js" LogicalName="EveSharper.Transfer.VolumeReader.js"/>
     <AvaloniaResource Include="Assets/Orbit.png"/>
     <AvaloniaResource Include="Assets/EveSharper.ico"/>

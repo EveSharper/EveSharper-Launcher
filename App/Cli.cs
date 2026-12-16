@@ -15,9 +15,9 @@ internal static class Cli
           docker status | start | install
           source show | set --github <owner/repo[@ref]> | set --folder <path> | fetch
           image build
-          tools extract
+          tools build                        build Sharper's tools from source with the pinned .NET SDK
           cache build [--sde <zip>] [--client <folder>] | import <file>
-          client install | configure
+          client install | configure [--remote] | restore | revoke
           world setup [world options] | start | stop | status | logs [--lines <n>]
           world remove [--data] --confirm REMOVE
           account list | create <login> | import <login> <snapshot.json>
@@ -204,7 +204,7 @@ internal static class Cli
                     default: options.End(); Console.WriteLine(await world.FetchSource(token)); return 0;
                 }
             case "image": Sub("build"); options.End(); await world.BuildImage(token); Console.WriteLine("Image built."); return 0;
-            case "tools": Sub("extract"); options.End(); await world.ExtractTools(token); Console.WriteLine("Tools extracted."); return 0;
+            case "tools": Sub("build"); options.End(); await world.BuildTools(token); Console.WriteLine("Tools built."); return 0;
             case "cache":
                 if (Sub("build", "import") == "build")
                 {
@@ -222,8 +222,13 @@ internal static class Cli
                 }
                 return 0;
             case "client":
-                if (Sub("install", "configure") == "install") { options.End(); await world.InstallClient(token); Console.WriteLine("Client installed."); }
-                else { options.End(); await world.ConfigureClient(token); Console.WriteLine("Client configured."); }
+                switch (Sub("install", "configure", "restore", "revoke"))
+                {
+                    case "install": options.End(); await world.InstallClient(token); await world.InstallPlayerTools(token); Console.WriteLine("Client installed."); break;
+                    case "configure": bool remote = options.Flag("--remote"); options.End(); await world.ConfigureClient(remote, token); Console.WriteLine("Client configured."); break;
+                    case "restore": options.End(); await world.RestoreClient(token); Console.WriteLine("Client files restored."); break;
+                    default: options.End(); await world.RevokeClient(token); break;
+                }
                 return 0;
             case "world": return await WorldCommand(world, Sub("setup", "start", "stop", "status", "logs", "remove"), options, token);
             case "account": return await AccountCommand(world, Sub("list", "create", "import"), options, token);
@@ -351,7 +356,7 @@ internal static class Cli
         }
     }
 
-    // The client runs inside this process's isolation session, so the command waits until the game closes.
+    // Sharper's start-client runs as a child of this process and ends the client with it, so the command waits until the game closes.
     [SupportedOSPlatform("windows")]
     static async Task Play(PlayerWorld world, string[] extra, CancellationToken token)
     {
@@ -383,13 +388,14 @@ internal static class Cli
             if (tls is not (null or "on" or "off")) throw new UsageException("Use --tls on or --tls off.");
             link = new(host, port == null ? 26000 : int.Parse(port), tls != "off", null);
         }
-        var endpoint = await WorldEndpoint.ConnectWithPin(link.Address, link.Port, link.Tls, token, link.Pin);
-        var game = await world.Join(endpoint, token, extra);
+        if (!world.ClientInstalled) await world.InstallClient(token);
+        await world.InstallPlayerTools(token);
+        await world.Join(link, token, extra);
         try
         {
             Console.Error.WriteLine($"EVE is running on {link.Address}:{link.Port}. Close the game to end this command.");
-            await game.Completion.WaitAsync(token);
+            if (world.ClientCompletion is { } completion) await completion.WaitAsync(token);
         }
-        finally { await game.Close(); }
+        finally { await world.CloseClient(); }
     }
 }

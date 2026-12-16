@@ -37,8 +37,7 @@ public sealed partial class App : Application
         Stream Resource(string name) => assembly.GetManifestResourceStream(name)
             ?? throw new InvalidDataException($"Missing launcher resource {name}.");
         if (!LauncherFeed.Installed().Configured) throw new InvalidDataException("Missing launcher release configuration.");
-        foreach (var name in new[] { "Relay.EveSharper.LocalRelay.dll", "Relay.EveSharper.LocalRelay.deps.json",
-            "Relay.EveSharper.LocalRelay.runtimeconfig.json", "retail-release.json", "ThirdPartyNotices.txt" })
+        foreach (var name in new[] { "retail-release.json", "ThirdPartyNotices.txt" })
         {
             using var resource = Resource(name);
             if (resource.Length == 0) throw new InvalidDataException($"Empty launcher resource {name}.");
