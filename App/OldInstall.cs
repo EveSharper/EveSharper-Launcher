@@ -1,0 +1,189 @@
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace EveSharper.Launcher;
+
+// An install the released launcher made ("EveSharper world 1"): its world in a PostgreSQL database of its own in the
+// folder (pgdata, player.store, login.dat), the client, the accounts and their saved passwords. The first start of this
+// launcher on such a folder converts the launcher's own records in place: the folder, its name and the client stay where
+// they are, nothing is copied or moved, and every old file is kept. The records the old launcher kept differently are
+// written in this launcher's form (the first pilot's password, the world owner's password, the account list), the old
+// world's database is recorded as kept, and the folder is marked as this launcher's last, so a conversion that cannot
+// finish takes back what it wrote and leaves the old records as they were. Then the old launcher's container
+// permissions on the client are taken back and its container profile deleted.
+internal static class OldInstall
+{
+    internal const string Format = "EveSharper world 1", RecordFile = "earlier-world.json";
+    const string StoreHeader = "EveSharper PostgreSQL store";
+
+    // The old world's database, kept where it is: "portable" (pgdata in the folder) or "docker" (the old launcher's
+    // own container), its database name from player.store and the port login.dat gave it.
+    internal sealed record KeptDatabase(string Mode, string? Name, int? Port);
+    internal sealed record Record(string Format, KeptDatabase? Database, string[] Accounts);
+    sealed record Keys(string Db, string Game, int Port);
+
+    internal static bool Is(string root)
+    {
+        string marker = Path.Combine(root, SetupRemoval.MarkerFile);
+        return File.Exists(marker) && File.ReadAllText(marker) == Format;
+    }
+
+    // The converted install's record of the old world, or null for a folder this launcher made.
+    internal static Record? Read(string root)
+    {
+        string path = Path.Combine(root, RecordFile);
+        return File.Exists(path) ? JsonSerializer.Deserialize<Record>(File.ReadAllBytes(path)) : null;
+    }
+
+    // Why a new world cannot be set up in this folder: the old world's accounts and characters stay in its own database.
+    internal static string? KeptWorldNotice(string root) => Read(root)?.Database is { } database
+        ? $"This folder holds the world from the earlier launcher, and its accounts and characters stay in that world's own " +
+          $"{(database.Mode == "docker" ? "Docker" : "PostgreSQL")} database here. This launcher cannot move that world into a Docker Compose world yet, " +
+          "so it keeps it unchanged and sets up no new world over it. Choose another folder to host a new world; the EVE client in this folder still connects to other worlds."
+        : null;
+
+    sealed class NotConverted(string why, Exception? inner) :
+        IOException("This folder holds an install from the earlier launcher that could not be converted, so its files are unchanged. " + why, inner);
+    static NotConverted Refusal(string why, Exception? inner = null) => new(why, inner);
+
+    // Read-only: refuses with the reason when the install cannot be converted.
+    internal static void Check(string root) => Plan(root);
+
+    // What the conversion writes, in order; reads only.
+    static List<(string Path, byte[] Bytes)> Plan(string root)
+    {
+        if (SetupRemoval.PendingRemoval(root)) throw Refusal("Finish the interrupted removal with the earlier launcher first.");
+        string login = Path.Combine(root, "login.dat"), store = Path.Combine(root, "player.store"), pgdata = Path.Combine(root, "pgdata");
+        string databaseRecord = Path.Combine(root, "postgres-world.json");
+        foreach (var path in new[] { login, store, databaseRecord, Path.Combine(root, "local-accounts.json"), Path.Combine(root, "owner.dat"), Path.Combine(root, RecordFile) })
+            PlayerAssets.CheckClientPath(root, path);
+        bool hasDatabase = File.Exists(store) || Directory.Exists(pgdata) || File.Exists(databaseRecord);
+        if (!File.Exists(login) && hasDatabase) throw Refusal("Its world database has no connection details (login.dat). Restore login.dat, then start again.");
+
+        Keys? keys = null;
+        if (File.Exists(login))
+        {
+            try
+            {
+                keys = JsonSerializer.Deserialize<Keys>(PlayerWorld.Unprotect(File.ReadAllBytes(login)))
+                    ?? throw new InvalidDataException("login.dat is empty.");
+            }
+            catch (Exception error) when (error is CryptographicException or JsonException or InvalidDataException or PlatformNotSupportedException)
+            {
+                throw Refusal("Its saved logins (login.dat) cannot be read by this Windows user. Start the launcher as the Windows user who installed it.", error);
+            }
+        }
+
+        KeptDatabase? database = null;
+        if (hasDatabase)
+        {
+            string mode;
+            try { mode = SavedDatabaseMode(root) ?? "portable"; }
+            catch (Exception error) when (error is JsonException or InvalidDataException) { throw Refusal("Its database settings (postgres-world.json) cannot be read.", error); }
+            string[] lines = File.Exists(store) ? File.ReadAllLines(store) : [];
+            database = new(mode, lines is [StoreHeader, var name, ..] ? name : null, keys?.Port);
+        }
+
+        // The account list: kept as it is; a first world from before the list showed its one account, pilot.
+        string accountsPath = Path.Combine(root, "local-accounts.json");
+        string[] accounts;
+        bool writeAccounts = false;
+        if (File.Exists(accountsPath))
+        {
+            try { accounts = JsonSerializer.Deserialize<string[]>(File.ReadAllBytes(accountsPath)) ?? throw new JsonException("Empty account list."); }
+            catch (JsonException error) { throw Refusal("Its account list (local-accounts.json) cannot be read.", error); }
+        }
+        else
+        {
+            bool wasReady = keys != null && File.Exists(store) && Directory.EnumerateFiles(root, "ready-*").Any();
+            accounts = wasReady ? ["pilot"] : [];
+            writeAccounts = wasReady;
+        }
+
+        var writes = new List<(string, byte[])>();
+        if (!File.Exists(Path.Combine(root, RecordFile)))
+            writes.Add((Path.Combine(root, RecordFile), JsonSerializer.SerializeToUtf8Bytes(new Record(Format, database, accounts))));
+        if (writeAccounts) writes.Add((accountsPath, JsonSerializer.SerializeToUtf8Bytes(accounts)));
+        if (keys != null)
+        {
+            // The world owner's identity was created with the game password once account-setup-v2 was written.
+            string owner = Path.Combine(root, "owner.dat");
+            if (File.Exists(Path.Combine(root, "account-setup-v2")) && !File.Exists(Path.Combine(root, "account-owner.pending")) && !File.Exists(owner))
+                writes.Add((owner, PlayerWorld.Protect(keys.Game)));
+            // Before account-setup-v2 the first account, pilot, logged in with the game password from login.dat.
+            string pilot = PlayerWorld.PasswordFile(root, "pilot");
+            if (!File.Exists(Path.Combine(root, "account-setup-v2")) && !File.Exists(pilot))
+                writes.Add((pilot, PlayerWorld.Protect(keys.Game)));
+        }
+        return writes;
+    }
+
+    static string? SavedDatabaseMode(string root)
+    {
+        string record = Path.Combine(root, "postgres-world.json");
+        if (!File.Exists(record)) return File.Exists(Path.Combine(root, "pgdata", "PG_VERSION")) ? "portable" : null;
+        using var state = JsonDocument.Parse(File.ReadAllBytes(record));
+        if (state.RootElement.TryGetProperty("Mode", out var mode) && mode.GetString() is "portable" or "docker") return mode.GetString();
+        throw new InvalidDataException("Unknown database mode.");
+    }
+
+    // Converts the install once; false when the folder is not an old install (a second start converts nothing).
+    internal static bool Adopt(string root, IProgress<string>? progress = null)
+    {
+        root = Path.GetFullPath(root);
+        if (!Is(root)) return false;
+        string lockPath = Path.Combine(root, "world.lock");
+        bool lockExisted = File.Exists(lockPath);
+        FileStream held;
+        try { held = new(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33)
+        {
+            throw Refusal("Another launcher is using this folder. Close it, then start again.", error);
+        }
+        var written = new List<string>();
+        var folders = new List<string>();
+        try
+        {
+            using (held)
+            {
+                if (!Is(root)) return false;
+                try
+                {
+                    foreach (var (path, bytes) in Plan(root))
+                    {
+                        string folder = Path.GetDirectoryName(path)!;
+                        if (!Directory.Exists(folder)) { Directory.CreateDirectory(folder); folders.Add(folder); }
+                        PlayerAssets.ReplaceClientFile(path, bytes);
+                        written.Add(path);
+                    }
+                    // The commit: until the marker says this launcher's format, a start converts again from the old records.
+                    PlayerAssets.ReplaceClientFile(Path.Combine(root, SetupRemoval.MarkerFile), Encoding.ASCII.GetBytes(SetupRemoval.Marker));
+                }
+                catch (Exception error)
+                {
+                    foreach (string path in Enumerable.Reverse(written)) File.Delete(path);
+                    foreach (string folder in Enumerable.Reverse(folders))
+                        if (Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder);
+                    if (error is NotConverted) throw;
+                    throw Refusal(error.Message, error);
+                }
+            }
+        }
+        finally
+        {
+            if (!lockExisted && !SetupRemoval.Claimed(root)) File.Delete(lockPath);
+        }
+        progress?.Report("Converted this install from the earlier launcher. Its world, accounts and client stay where they are.");
+        if (OperatingSystem.IsWindows())
+        {
+            try { OldClientContainer.Release(root, PlayerAssets.ClientIn(root), Path.Combine(root, "support-v1", "dotnet"), progress ?? new Progress<string>()); }
+            catch (Exception error)
+            {
+                progress?.Report("The earlier launcher's client permissions are taken back when EVE next starts: " + error.Message);
+            }
+        }
+        return true;
+    }
+}

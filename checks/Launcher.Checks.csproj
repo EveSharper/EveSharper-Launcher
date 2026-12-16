@@ -11,7 +11,7 @@
   <ItemGroup>
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0"/>
     <Compile Include="../App/Hosting/*.cs" LinkBase="Hosting" />
-    <Compile Include="../App/PlayerWorld.cs;../App/PlayerAssets.cs;../App/SetupRemoval.cs" LinkBase="App" />
+    <Compile Include="../App/PlayerWorld.cs;../App/PlayerAssets.cs;../App/SetupRemoval.cs;../App/OldInstall.cs" LinkBase="App" />
     <Compile Include="../App/LauncherFeed.cs;../App/WorldSharing.cs;../App/WorldConnectionLink.cs;../App/WorldAssetCatalog.cs" LinkBase="App" />
   </ItemGroup>
 </Project>

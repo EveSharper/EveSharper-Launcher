@@ -824,10 +824,6 @@ internal static class HostingChecks
         Check(accounts.Length == 2 && accounts[0] == new WorldAccount("alpha", false, null) && accounts[1].Username == "beta_2" && accounts[1].IsDisabled,
             "list-eve-accounts output is parsed.");
 
-        string old = Directory.CreateDirectory(Path.Combine(root, "package-era")).FullName;
-        File.WriteAllText(Path.Combine(old, SetupRemoval.MarkerFile), "EveSharper world 1");
-        await Throws<IOException>(() => { PlayerWorld.InspectFolder(old); return Task.CompletedTask; }, "A package-era world is refused and kept.", "Docker Compose");
-
         // A set-up world whose data is removed: the database volume goes first, through down --volumes, then the files.
         string install = Path.Combine(root, "install"), source = Path.Combine(root, "source");
         foreach (var file in Tree) { Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(source, file))!); File.WriteAllText(Path.Combine(source, file), ""); }

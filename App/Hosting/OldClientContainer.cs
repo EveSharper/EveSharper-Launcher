@@ -24,6 +24,13 @@ internal static class OldClientContainer
     internal static string NameFor(string root) => "EveSharper.Client." + Convert.ToHexString(SHA256.HashData(
         Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)).ToUpperInvariant())))[..24];
 
+    internal static SecurityIdentifier SidFor(string root)
+    {
+        Marshal.ThrowExceptionForHR(DeriveAppContainerSidFromAppContainerName(NameFor(root), out var raw));
+        try { return new SecurityIdentifier(raw); }
+        finally { FreeSid(raw); }
+    }
+
     // Every folder or file an earlier launcher granted to its container.
     internal static IEnumerable<string> GrantedPaths(string root, string client, string runtime)
     {
@@ -46,10 +53,8 @@ internal static class OldClientContainer
         string done = Path.Combine(root, DoneFile);
         if (File.Exists(done)) return;
         string name = NameFor(root);
-        Marshal.ThrowExceptionForHR(DeriveAppContainerSidFromAppContainerName(name, out var raw));
-        SecurityIdentifier sid;
-        try { sid = new SecurityIdentifier(raw); }
-        finally { FreeSid(raw); }
+        // Only the container whose SID derives from this folder's name is the old launcher's; other grants stay.
+        var sid = SidFor(root);
         bool reported = false;
         foreach (string path in GrantedPaths(root, client, runtime))
         {

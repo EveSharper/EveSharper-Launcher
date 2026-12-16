@@ -63,6 +63,12 @@ world options: [--mode local|remote-tls|remote-plaintext] [--listen <ip>] [--add
 
 `account create` reads the password from `EVESHARPER_EVE_PASSWORD`. The install folder defaults to the one the window uses. `play` and `connect` wait until the game closes.
 
+## Installs from the earlier launcher
+
+An install folder the earlier launcher made (with its own PostgreSQL world) is converted on the first start of this launcher, in place: the folder, its name and the EVE client stay where they are and nothing is copied or moved. The account list and every saved password are kept (the first account's password from `login.dat` is saved where this launcher reads it, the world owner's password in `owner.dat`), and every old file stays, the world's database included; `earlier-world.json` records the kept database. The earlier launcher's container permissions on the client are then taken back and its container profile deleted; only the container whose SID derives from this folder's name is touched. A conversion that cannot finish (for example `login.dat` protected for another Windows user) takes back what it wrote, leaves the old records as they were and says why.
+
+The old world's accounts and characters stay in its own database, which this launcher cannot move into a Docker Compose world yet, so it sets up no new world over it: host a new world from another folder. The converted folder's client still connects to other worlds.
+
 ## Launcher updates
 
 The Windows launcher checks for a newer stable `launcher-vX.Y.Z` release on startup, verifies the GitHub asset checksum and tests the new executable; the next start uses it. The channel is pinned in `App/launcher-channel.json`. [Download the latest launcher](https://github.com/EveSharper/EveSharper-Launcher/releases/latest/download/EveSharper.Launcher.exe)
@@ -74,6 +80,10 @@ dotnet run --project App/EveSharper.Launcher.csproj
 dotnet run --project checks -c Release     # updates, Docker, source, Compose, tools build, start-client plans, client sets and their stop (a fake multi-client start-client), old-container cleanup, removal (fakes: no Docker, SDK or game)
 dotnet run --project ui-checks -c Release  # close-and-reopen preference checks with disposable profiles
 ```
+
+`checks` also converts synthetic installs in the earlier launcher's exact file layout (kept fields, a failed conversion changes nothing, a second start converts nothing, only the old container's grants go).
+
+A plain `dotnet build` or `dotnet run` of the launcher has no player support archive (the .NET runtime that runs Sharper's tools), so any command that needs it stops with "This launcher build is missing its player support archive". Manual and end-to-end tests use the executable `tools/build-launcher.py` writes (below), which embeds the archive. To test a plain build instead, make the archive once with `python tools/player-support.py <unpacked .NET and ASP.NET Core runtime folder> player-support.zip` and pass `--support-zip player-support.zip` to every command, or build with `dotnet build App/EveSharper.Launcher.csproj -c Release -p:PlayerSupportZip=<full path to player-support.zip>`.
 
 ## Build and publish the player download
 

@@ -20,6 +20,7 @@ try
     await WorldAssetCatalogChecks.Run(directory.FullName);
     await HostingChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) SetupRemovalChecks.Run(directory.FullName);
+    if (OperatingSystem.IsWindows()) OldInstallChecks.Run(directory.FullName);
     const string launcherTag = "launcher-v9.9.9";
     var launcherBytes = "unpublished-test-fixture"u8.ToArray();
     files["/repos/community/launcher/releases/tags/" + launcherTag] = JsonSerializer.SerializeToUtf8Bytes(new {
@@ -48,7 +49,7 @@ finally
     try { directory.Delete(recursive: true); }
     catch (IOException) when (!passed) { }
 }
-Console.WriteLine("Passed launcher update, asset catalog, hosting, start-client and removal checks.");
+Console.WriteLine("Passed launcher update, asset catalog, hosting, start-client, old-install conversion and removal checks.");
 
 sealed class Fixture(Dictionary<string, byte[]> files) : HttpMessageHandler
 {

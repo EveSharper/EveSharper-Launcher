@@ -148,6 +148,8 @@ internal static class Cli
         var progress = new ConsoleProgress();
         string folder = Path.GetFullPath(parsed.Folder ?? DefaultFolder(ProfileDirectory));
         var world = new PlayerWorld(folder, progress, parsed.SupportZip == null ? null : Path.GetFullPath(parsed.SupportZip));
+        // An install the earlier launcher made is converted on the first start of this launcher.
+        world.AdoptOldInstall();
         string? sub = tail.FirstOrDefault(w => !w.StartsWith("--", StringComparison.Ordinal));
         var options = new Options(command is "prepare" or "play" or "connect" or "remove" ? tail : tail.Skip(1));
         string Sub(params string[] allowed) =>

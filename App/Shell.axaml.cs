@@ -563,6 +563,9 @@ public partial class Shell : Window
         // Only repair installations which completed setup: reinstall a missing client. Explicit removal is sticky until Install.
         await Run(async () =>
         {
+            // An install the earlier launcher made is converted on the first start of this launcher.
+            world.AdoptOldInstall();
+            new PlayerWorld(connectionFolder, new Progress<string>(m => JoinStatus.Text = m)).AdoptOldInstall();
             bool host = world.Configured && !SetupRemoval.Removed(worldPath, false) && !SetupRemoval.Removed(worldPath, true) &&
                 !SetupRemoval.DatabaseRemoved(worldPath);
             if (host && !world.ClientInstalled)

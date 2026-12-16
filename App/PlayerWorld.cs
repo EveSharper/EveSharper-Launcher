@@ -302,6 +302,15 @@ internal sealed class PlayerWorld
         progress.Report(await Tools.Revoke(Client, token));
     }
 
+    // Converts an install the earlier launcher made, once; false when there is none to convert.
+    internal bool AdoptOldInstall() => Directory.Exists(root) && OldInstall.Adopt(root, progress);
+
+    // A converted install keeps the earlier launcher's world in its own database; no new world is set up over it.
+    void RefuseKeptWorld()
+    {
+        if (OldInstall.KeptWorldNotice(root) is { } notice) throw new InvalidOperationException(notice);
+    }
+
     // Earlier launchers ran the client in their own AppContainer; take back what they granted, once per folder.
     internal async Task ReleaseOldContainer()
     {
@@ -324,6 +333,7 @@ internal sealed class PlayerWorld
     {
         mode.Validate();
         Claim(root);
+        RefuseKeptWorld();
         using var operation = Lock();
         if (!File.Exists(Cache))
             throw new InvalidOperationException("The world has no static.evescache yet. Build it (cache build) or copy one in (cache import <file>).");
@@ -371,6 +381,7 @@ internal sealed class PlayerWorld
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         options.Mode.Validate();
         Claim(root);
+        RefuseKeptWorld();
         await docker.Ensure(options.InstallDocker, token);
         await FetchSource(token);
         await InstallClient(token);
@@ -538,7 +549,10 @@ internal sealed class PlayerWorld
 
     // ----- Accounts -----
 
-    string PasswordPath(string username)
+    string PasswordPath(string username) => PasswordFile(root, username);
+
+    // Where an account's password is saved, protected for this Windows user; the earlier launcher used the same place.
+    internal static string PasswordFile(string root, string username)
     {
         string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(username.ToUpperInvariant())));
         string path = Path.Combine(root, "account-passwords", key + ".dat");
@@ -551,12 +565,18 @@ internal sealed class PlayerWorld
     internal string? RevealPassword(string username)
     {
         if (!SupportsLocalPlay || !File.Exists(PasswordPath(username))) return null;
-        byte[] bytes = ProtectedData.Unprotect(File.ReadAllBytes(PasswordPath(username)), null, DataProtectionScope.CurrentUser);
+        byte[] bytes = Unprotect(File.ReadAllBytes(PasswordPath(username)));
         try { return Encoding.UTF8.GetString(bytes); }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    static byte[] Protect(string secret)
+    internal static byte[] Unprotect(byte[] secured)
+    {
+        if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
+        return ProtectedData.Unprotect(secured, null, DataProtectionScope.CurrentUser);
+    }
+
+    internal static byte[] Protect(string secret)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         byte[] bytes = Encoding.UTF8.GetBytes(secret);
@@ -650,8 +670,8 @@ internal sealed class PlayerWorld
         if (File.Exists(marker))
         {
             string text = File.ReadAllText(marker);
-            if (text == "EveSharper world 1")
-                throw new IOException("This folder holds a world from an earlier launcher with its own database. Worlds now run with Docker Compose; choose a new folder. These files are kept.");
+            // An install from the earlier launcher is converted on its first start here; this only checks that it can be.
+            if (text == OldInstall.Format) { OldInstall.Check(root); return; }
             if (text != SetupRemoval.Marker) throw new IOException("This installation uses an unknown world format.");
             string client = Path.Combine(root, "client");
             if (Directory.Exists(client) && !PlayerAssets.MatchesBuild(client) && !PlayerAssets.CanRepairMissingBuild(root, client))
@@ -676,7 +696,7 @@ internal sealed class PlayerWorld
         InspectFolder(root);
         Directory.CreateDirectory(root);
         var marker = Path.Combine(root, SetupRemoval.MarkerFile);
-        if (File.Exists(marker)) return;
+        if (OldInstall.Adopt(root) || File.Exists(marker)) return;
         using var output = new StreamWriter(new FileStream(marker, FileMode.CreateNew));
         output.Write(SetupRemoval.Marker);
     }
