@@ -96,7 +96,10 @@ internal sealed class PlayerWorld
 
     internal string Root => root;
     internal string WorldFolder => Path.Combine(root, "world");
-    string Support => Path.Combine(root, "support-v1");
+    // This launcher's own runtime, unpacked from its player support archive; an install from the earlier launcher keeps
+    // that launcher's runtime in OldInstall.SupportFolder, which start-client is never given.
+    internal const string RuntimeFolder = "launcher-runtime";
+    string Support => Path.Combine(root, RuntimeFolder);
     internal string Client => PlayerAssets.ClientIn(root);
     string Downloads => Path.Combine(root, "downloads");
     string Cache => Path.Combine(WorldFolder, "static.evescache");
@@ -309,7 +312,7 @@ internal sealed class PlayerWorld
     internal async Task ReleaseOldContainer()
     {
         if (!SupportsLocalPlay || !SetupRemoval.Claimed(root) || File.Exists(Path.Combine(root, OldClientContainer.DoneFile))) return;
-        await Task.Run(() => { if (OperatingSystem.IsWindows()) OldClientContainer.Release(root, Client, Path.GetDirectoryName(Dotnet)!, progress); });
+        await Task.Run(() => { if (OperatingSystem.IsWindows()) OldClientContainer.Release(root, Client, Path.Combine(root, OldInstall.SupportFolder, "dotnet"), progress); });
     }
 
     // start-client grants the client's AppContainer read on the whole client folder, so that folder must hold the

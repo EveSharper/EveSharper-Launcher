@@ -46,7 +46,7 @@ internal sealed class OldWorldMove(ICommandRunner commands, string docker, strin
         string major = File.ReadAllText(versionFile).Trim();
         // Worlds from before Sharper ran the database kept the launcher's PostgreSQL in support-v1; later ones used the
         // copy Sharper unpacked per version, named like 17.12.0-win-x64.
-        string bundled = Path.Combine(root, "support-v1", "postgres", "bin", "pg_ctl.exe");
+        string bundled = Path.Combine(root, OldInstall.SupportFolder, "postgres", "bin", "pg_ctl.exe");
         string? pgCtl = File.Exists(bundled) ? bundled : Directory.Exists(programs)
             ? Directory.EnumerateDirectories(programs, major + ".*-win-x64")
                 .Select(folder => Path.Combine(folder, "bin", "pg_ctl.exe")).Where(File.Exists)

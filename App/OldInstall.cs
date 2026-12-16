@@ -13,10 +13,14 @@ namespace EveSharper.Launcher;
 // world's database is recorded, and the folder is marked as this launcher's last, so a conversion that cannot finish
 // takes back what it wrote and leaves the old records as they were. Then the old launcher's container permissions on
 // the client are taken back and its container profile deleted. The old world itself moves into the new world's
-// database when the player first sets up hosting here (OldWorldMove); its old files stay until the player removes them.
+// database when the player first sets up hosting here (OldWorldMove); its old files stay until the player removes them,
+// the old runtime in support-v1 too: this launcher runs its own runtime.
 internal static class OldInstall
 {
     internal const string Format = "EveSharper world 1", RecordFile = "earlier-world.json";
+    // The old launcher's runtime and PostgreSQL. Its files may be hard links shared with other folders, which start-client
+    // refuses in a folder it grants the client, so this launcher never runs anything from it.
+    internal const string SupportFolder = "support-v1";
     const string StoreHeader = "EveSharper PostgreSQL store";
 
     // The old world's database, kept where it is: "portable" (pgdata in the folder) or "docker" (the old launcher's
@@ -194,7 +198,7 @@ internal static class OldInstall
         progress?.Report("Converted this install from the earlier launcher. Its accounts and client stay where they are, and its world moves into the new world when you host here.");
         if (OperatingSystem.IsWindows())
         {
-            try { OldClientContainer.Release(root, PlayerAssets.ClientIn(root), Path.Combine(root, "support-v1", "dotnet"), progress ?? new Progress<string>()); }
+            try { OldClientContainer.Release(root, PlayerAssets.ClientIn(root), Path.Combine(root, SupportFolder, "dotnet"), progress ?? new Progress<string>()); }
             catch (Exception error)
             {
                 progress?.Report("The earlier launcher's client permissions are taken back when EVE next starts: " + error.Message);

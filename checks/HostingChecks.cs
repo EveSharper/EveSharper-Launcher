@@ -452,7 +452,7 @@ internal static class HostingChecks
             Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(client, file))!);
             File.WriteAllText(Path.Combine(client, file), file == "tq/start.ini" ? "[main]\nbuild = 3724492\n" : "");
         }
-        foreach (var file in new[] { "support-v1/dotnet/dotnet.exe", NativeTools.Folder + "/EveSharper.Tools.dll" })
+        foreach (var file in new[] { PlayerWorld.RuntimeFolder + "/dotnet/dotnet.exe", NativeTools.Folder + "/EveSharper.Tools.dll" })
         {
             Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, file))!);
             File.WriteAllText(Path.Combine(root, file), "");
@@ -778,7 +778,7 @@ internal static class HostingChecks
     [SupportedOSPlatform("windows")]
     static void OldInstall(string root)
     {
-        string client = FakeInstall(root), tq = Path.Combine(client, "tq"), runtime = Path.Combine(root, "support-v1", "dotnet");
+        string client = FakeInstall(root), tq = Path.Combine(client, "tq"), runtime = Directory.CreateDirectory(Path.Combine(root, EveSharper.Launcher.OldInstall.SupportFolder, "dotnet")).FullName;
         string cache = Directory.CreateDirectory(Path.Combine(tq, "cache")).FullName, settings = Directory.CreateDirectory(Path.Combine(tq, "settings_EveSharper")).FullName;
         string relay = Directory.CreateDirectory(Path.Combine(root, "relay", "v1")).FullName, exe = Path.Combine(tq, "bin64", "exefile.exe");
         string name = OldClientContainer.NameFor(root);
