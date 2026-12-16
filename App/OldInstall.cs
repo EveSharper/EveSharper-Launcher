@@ -10,9 +10,10 @@ namespace EveSharper.Launcher;
 // launcher on such a folder converts the launcher's own records in place: the folder, its name and the client stay where
 // they are, nothing is copied or moved, and every old file is kept. The records the old launcher kept differently are
 // written in this launcher's form (the first pilot's password, the world owner's password, the account list), the old
-// world's database is recorded as kept, and the folder is marked as this launcher's last, so a conversion that cannot
-// finish takes back what it wrote and leaves the old records as they were. Then the old launcher's container
-// permissions on the client are taken back and its container profile deleted.
+// world's database is recorded, and the folder is marked as this launcher's last, so a conversion that cannot finish
+// takes back what it wrote and leaves the old records as they were. Then the old launcher's container permissions on
+// the client are taken back and its container profile deleted. The old world itself moves into the new world's
+// database when the player first sets up hosting here (OldWorldMove); its old files stay until the player removes them.
 internal static class OldInstall
 {
     internal const string Format = "EveSharper world 1", RecordFile = "earlier-world.json";
@@ -21,7 +22,8 @@ internal static class OldInstall
     // The old world's database, kept where it is: "portable" (pgdata in the folder) or "docker" (the old launcher's
     // own container), its database name from player.store and the port login.dat gave it.
     internal sealed record KeptDatabase(string Mode, string? Name, int? Port);
-    internal sealed record Record(string Format, KeptDatabase? Database, string[] Accounts);
+    // Moved: when the old world's database was copied into this folder's Compose world; null until then.
+    internal sealed record Record(string Format, KeptDatabase? Database, string[] Accounts, DateTimeOffset? Moved = null);
     sealed record Keys(string Db, string Game, int Port);
 
     internal static bool Is(string root)
@@ -37,12 +39,26 @@ internal static class OldInstall
         return File.Exists(path) ? JsonSerializer.Deserialize<Record>(File.ReadAllBytes(path)) : null;
     }
 
-    // Why a new world cannot be set up in this folder: the old world's accounts and characters stay in its own database.
-    internal static string? KeptWorldNotice(string root) => Read(root)?.Database is { } database
-        ? $"This folder holds the world from the earlier launcher, and its accounts and characters stay in that world's own " +
-          $"{(database.Mode == "docker" ? "Docker" : "PostgreSQL")} database here. This launcher cannot move that world into a Docker Compose world yet, " +
-          "so it keeps it unchanged and sets up no new world over it. Choose another folder to host a new world; the EVE client in this folder still connects to other worlds."
-        : null;
+    // The old world's database while it still has to move into the new world; null once moved or when there is none.
+    internal static KeptDatabase? PendingMove(string root) => Read(root) is { Database: { } database, Moved: null } ? database : null;
+
+    // Records the move as done: the commit point of OldWorldMove. A retry before it moves the world again.
+    internal static void MarkMoved(string root, DateTimeOffset when) =>
+        PlayerAssets.ReplaceClientFile(Path.Combine(root, RecordFile), JsonSerializer.SerializeToUtf8Bytes(Read(root)! with { Moved = when }));
+
+    // The old world's database password, from login.dat.
+    internal static string DatabasePassword(string root) =>
+        JsonSerializer.Deserialize<Keys>(PlayerWorld.Unprotect(File.ReadAllBytes(Path.Combine(root, "login.dat"))))?.Db
+        ?? throw new InvalidDataException("login.dat is empty.");
+
+    // The id the earlier Sharper gave a world whose database ran in Docker; its container is evesharper-<id>.
+    internal static Guid? DockerId(string root)
+    {
+        string record = Path.Combine(root, "postgres-world.json");
+        if (!File.Exists(record)) return null;
+        using var state = JsonDocument.Parse(File.ReadAllBytes(record));
+        return state.RootElement.TryGetProperty("Id", out var id) && id.TryGetGuid(out var value) ? value : null;
+    }
 
     sealed class NotConverted(string why, Exception? inner) :
         IOException("This folder holds an install from the earlier launcher that could not be converted, so its files are unchanged. " + why, inner);
@@ -175,7 +191,7 @@ internal static class OldInstall
         {
             if (!lockExisted && !SetupRemoval.Claimed(root)) File.Delete(lockPath);
         }
-        progress?.Report("Converted this install from the earlier launcher. Its world, accounts and client stay where they are.");
+        progress?.Report("Converted this install from the earlier launcher. Its accounts and client stay where they are, and its world moves into the new world when you host here.");
         if (OperatingSystem.IsWindows())
         {
             try { OldClientContainer.Release(root, PlayerAssets.ClientIn(root), Path.Combine(root, "support-v1", "dotnet"), progress ?? new Progress<string>()); }

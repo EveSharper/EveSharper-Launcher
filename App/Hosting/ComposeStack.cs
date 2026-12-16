@@ -10,6 +10,20 @@ internal sealed record SharperEnv(string Project, string Mode, string? Bind, str
 {
     internal static SharperEnv? Read(string world)
     {
+        if (Values(world) is not { } values) return null;
+        if (!values.TryGetValue("COMPOSE_PROJECT_NAME", out var project) || project.Length == 0 ||
+            !values.TryGetValue("SHARPER_MODE", out var mode) || mode is not ("local" or "remote"))
+            throw new InvalidDataException("The world's sharper.env is incomplete. Run world setup again.");
+        return new(project, mode, values.GetValueOrDefault("SHARPER_BIND"), values.GetValueOrDefault("SHARPER_CONNECTION"),
+            values.GetValueOrDefault("SHARPER_PLAYER_PORT"));
+    }
+
+    // The world database's password, which only the database containers are given.
+    internal static string DatabasePassword(string world) => Values(world)?.GetValueOrDefault("SHARPER_DB_PASSWORD") is { Length: > 0 } password
+        ? password : throw new InvalidDataException("The world's sharper.env has no database password. Run world setup again.");
+
+    static Dictionary<string, string>? Values(string world)
+    {
         string path = Path.Combine(world, "sharper.env");
         if (!File.Exists(path)) return null;
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -21,11 +35,7 @@ internal sealed record SharperEnv(string Project, string Mode, string? Bind, str
             if (value.Length >= 2 && value[0] == '\'' && value[^1] == '\'') value = value[1..^1];
             values[line[..equals]] = value;
         }
-        if (!values.TryGetValue("COMPOSE_PROJECT_NAME", out var project) || project.Length == 0 ||
-            !values.TryGetValue("SHARPER_MODE", out var mode) || mode is not ("local" or "remote"))
-            throw new InvalidDataException("The world's sharper.env is incomplete. Run world setup again.");
-        return new(project, mode, values.GetValueOrDefault("SHARPER_BIND"), values.GetValueOrDefault("SHARPER_CONNECTION"),
-            values.GetValueOrDefault("SHARPER_PLAYER_PORT"));
+        return values;
     }
 }
 
@@ -78,7 +88,26 @@ internal sealed class ComposeStack(string docker, string source, string world)
 
     internal Command Build(SharperEnv env) => Compose(env, "build", "sharper");
     internal Command PrepareStore(SharperEnv env) => Compose(env, "run", "--rm", "sharper", "tools", "prepare-store", StoreInContainer);
+    internal Command StartDatabase(SharperEnv env) => Compose(env, "up", "-d", "--wait", "db");
     internal Command StopDatabase(SharperEnv env) => Compose(env, "stop", "db");
+    internal Command RebaseStore(SharperEnv env) => Compose(env, "run", "--rm", "sharper", "tools", "rebase-migrations", StoreInContainer);
+    // The network Compose gives the project; a one-off container on it reaches the world's database as db.
+    internal static string Network(SharperEnv env) => env.Project + "_default";
+
+    // The image compose.yaml runs the world's database from: the db service's image line.
+    internal string DatabaseImage()
+    {
+        bool inDb = false;
+        foreach (string line in System.IO.File.ReadAllLines(File("compose.yaml")))
+        {
+            string text = line.Trim();
+            if (line.Length > 0 && !char.IsWhiteSpace(line[0])) inDb = false;
+            else if (line.Length > 2 && line.StartsWith("  ", StringComparison.Ordinal) && !char.IsWhiteSpace(line[2])) inDb = text == "db:";
+            else if (inDb && text.StartsWith("image:", StringComparison.Ordinal) && text["image:".Length..].Trim().Trim('"', '\'') is { Length: > 0 } image)
+                return image;
+        }
+        throw new InvalidDataException("Sharper's compose.yaml names no image for its db service.");
+    }
     internal Command Up(SharperEnv env) => Compose(env, "up", "-d", "--build", "--wait", "--wait-timeout", "900");
     // Never removes the database volume unless the player removes the world's data.
     internal Command Down(SharperEnv env, bool removeData = false) => removeData ? Compose(env, "down", "--volumes") : Compose(env, "down");

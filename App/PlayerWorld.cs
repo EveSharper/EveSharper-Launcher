@@ -305,12 +305,6 @@ internal sealed class PlayerWorld
     // Converts an install the earlier launcher made, once; false when there is none to convert.
     internal bool AdoptOldInstall() => Directory.Exists(root) && OldInstall.Adopt(root, progress);
 
-    // A converted install keeps the earlier launcher's world in its own database; no new world is set up over it.
-    void RefuseKeptWorld()
-    {
-        if (OldInstall.KeptWorldNotice(root) is { } notice) throw new InvalidOperationException(notice);
-    }
-
     // Earlier launchers ran the client in their own AppContainer; take back what they granted, once per folder.
     internal async Task ReleaseOldContainer()
     {
@@ -333,7 +327,6 @@ internal sealed class PlayerWorld
     {
         mode.Validate();
         Claim(root);
-        RefuseKeptWorld();
         using var operation = Lock();
         if (!File.Exists(Cache))
             throw new InvalidOperationException("The world has no static.evescache yet. Build it (cache build) or copy one in (cache import <file>).");
@@ -354,6 +347,9 @@ internal sealed class PlayerWorld
         progress.Report("Preparing the world database…");
         try
         {
+            // A world the earlier launcher kept in this folder moves into this one before Sharper first opens it.
+            if (OldInstall.PendingMove(root) is { } kept)
+                await new OldWorldMove(commands, docker.Cli, root, stack, env, progress).Run(OldWorldMove.Locate(root, kept, OldWorldMove.Programs), token);
             await commands.Checked(stack.PrepareStore(env), "Sharper's prepare-store", token, Progress);
             await PrepareOwner(stack, env, token);
         }
@@ -381,7 +377,6 @@ internal sealed class PlayerWorld
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         options.Mode.Validate();
         Claim(root);
-        RefuseKeptWorld();
         await docker.Ensure(options.InstallDocker, token);
         await FetchSource(token);
         await InstallClient(token);

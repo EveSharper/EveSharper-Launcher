@@ -12,6 +12,9 @@ internal sealed record Command(string File, IReadOnlyList<string> Arguments)
     // A null value removes the variable from the child's environment.
     public IReadOnlyDictionary<string, string?> Environment { get; init; } = new Dictionary<string, string?>();
     public string? WorkingDirectory { get; init; }
+    // The output is not read: a server the program starts keeps the program's pipes open after the program exits
+    // (pg_ctl start on Windows), so reading them would wait for that server to end.
+    public bool OutputUnread { get; init; }
     public override string ToString() => string.Join(' ', new[] { File }.Concat(Arguments).Select(Quote));
     static string Quote(string value) => value.Length > 0 && !value.Any(c => char.IsWhiteSpace(c) || c == '"') ? value : '"' + value.Replace("\"", "\\\"") + '"';
 }
@@ -56,6 +59,18 @@ internal sealed class SystemCommands : ICommandRunner
     {
         token.ThrowIfCancellationRequested();
         var info = Info(command);
+        if (command.OutputUnread)
+        {
+            Process child;
+            try { child = Process.Start(info) ?? throw new IOException("Could not start " + command.File); }
+            catch (Win32Exception error) when (error.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
+            using (child)
+            {
+                started?.Invoke(child.Id);
+                await child.WaitForExitAsync(token);
+                return new(child.ExitCode, "");
+            }
+        }
         info.RedirectStandardOutput = info.RedirectStandardError = true;
         info.StandardOutputEncoding = info.StandardErrorEncoding = Encoding.UTF8;
         using var process = new Process { StartInfo = info };

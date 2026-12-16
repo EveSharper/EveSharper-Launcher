@@ -16,7 +16,7 @@ internal static class OldInstallChecks
 
     // login.dat as the released launcher wrote it: its Keys record, serialized and protected for this Windows user.
     sealed record Keys(string Db, string Game, int Port);
-    const string Game = "Es1!0123456789abcdef01234567", Database = "es_c17c3e53bff0458e85466f9aeac2c431";
+    internal const string Game = "Es1!0123456789abcdef01234567", Database = "es_c17c3e53bff0458e85466f9aeac2c431";
 
     static byte[] Protect(byte[] bytes) => ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser);
     static string Reveal(string path) => Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser));
@@ -24,7 +24,7 @@ internal static class OldInstallChecks
     // The folder the released launcher leaves after Install with portable PostgreSQL, laid out file by file as its code
     // writes them. ownerIdentity: account-setup-v2 (the owner identity and per-account passwords); accountList: the
     // roster it saved with a second account and that account's saved password.
-    static string OldWorld(string root, bool ownerIdentity, bool accountList)
+    internal static string OldWorld(string root, bool ownerIdentity, bool accountList)
     {
         void Write(string name, byte[] bytes)
         {
@@ -62,7 +62,7 @@ internal static class OldInstallChecks
         return root;
     }
 
-    static Dictionary<string, byte[]> Files(string root) => Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+    internal static Dictionary<string, byte[]> Files(string root) => Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
         .ToDictionary(path => Path.GetRelativePath(root, path), File.ReadAllBytes, StringComparer.OrdinalIgnoreCase);
 
     static bool Same(Dictionary<string, byte[]> before, Dictionary<string, byte[]> after, params string[] changed) =>
@@ -116,10 +116,6 @@ internal static class OldInstallChecks
             OldClientContainer.DoneFile, OldInstall.RecordFile, Path.GetRelativePath(root, PlayerWorld.PasswordFile(root, "pilot")) }.Order(), StringComparer.OrdinalIgnoreCase),
             "The conversion adds only the record, the first pilot's password and the container release.");
         Check(lines.Any(line => line.StartsWith("Converted this install", StringComparison.Ordinal)), "The conversion is reported.");
-        Refused(() => world.SetupWorld(WorldMode.Local(), default).GetAwaiter().GetResult(),
-            "No new world is set up over the kept one.", "earlier launcher");
-        Refused(() => world.Prepare(new PrepareOptions(WorldMode.Local()), default).GetAwaiter().GetResult(),
-            "Install does not set up a new world over the kept one.", "earlier launcher");
 
         // A second start converts nothing.
         var converted = Files(root);

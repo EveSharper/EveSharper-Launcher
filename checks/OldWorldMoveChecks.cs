@@ -1,0 +1,259 @@
+using System.Runtime.Versioning;
+using System.Text;
+using System.Text.Json;
+using EveSharper.Launcher;
+using static HostingChecks;
+
+// Hosting in a folder the earlier launcher made moves its world into the new Compose world before Sharper first starts:
+// the old server runs from its own programs only to be copied, the copy is made and restored with the PostgreSQL in the
+// image Sharper's compose.yaml uses, a database newer than that image is refused, a failed move takes the new world's
+// copy back and leaves the old world as it was, and a retry moves it.
+[SupportedOSPlatform("windows")]
+internal static class OldWorldMoveChecks
+{
+    const string Image = "postgres:17", Project = "sharper-world-abc123";
+    static readonly string OldPassword = Convert.ToHexString(new byte[24]);
+
+    static void Check(bool ok, string purpose) { if (!ok) throw new Exception(purpose); }
+    static bool Is(Command command, params string[] start) => command.Arguments.Take(start.Length).SequenceEqual(start);
+    // The program a one-off database container runs, with its arguments.
+    static string Tool(Command command) => command.Arguments is ["run", ..] && command.Arguments.ToList().IndexOf(Image) is int at and >= 0
+        ? string.Join(' ', command.Arguments.Skip(at + 1)) : "";
+    static bool PgCtl(Command command, string verb) => command.File.EndsWith("pg_ctl.exe", StringComparison.OrdinalIgnoreCase) && command.Arguments[0] == verb;
+
+    sealed record Replies(string ServerVersion = "170012", bool FailRestore = false, bool SquashedHistory = false, bool OldRunning = false);
+
+    static FakeRunner Runner(string install, Replies replies, Func<Command, CommandResult?>? first = null)
+    {
+        bool rebased = false;
+        return new(command =>
+        {
+            if (first?.Invoke(command) is { } answer) return answer;
+            if (Is(command, "version")) return new(0, "27.3.1");
+            if (Is(command, "compose", "version")) return new(0, "2.29.7");
+            if (Is(command, "info")) return new(0, "27.3.1");
+            if (Is(command, "compose") && command.Arguments.Contains("ps")) return new(0, "");
+            if (Is(command, "compose") && command.Arguments.Contains("rebase-migrations")) { rebased = true; return new(0, "rebased"); }
+            if (Is(command, "compose") && command.Arguments.Contains("prepare-store") && replies.SquashedHistory && !rebased)
+                return new(1, "The database has the migration history from before the migrations were squashed into one baseline. Move it onto the baseline with EveSharper.Tools rebase-migrations <store-file>.");
+            if (PgCtl(command, "status")) return new(replies.OldRunning ? 0 : 3, "");
+            string tool = Tool(command);
+            if (tool == "pg_dump --version") return new(0, "pg_dump (PostgreSQL) 17.7 (Debian 17.7-3.pgdg13+1)");
+            if (tool.EndsWith("SHOW server_version_num", StringComparison.Ordinal)) return new(0, replies.ServerVersion + "\n");
+            if (tool.StartsWith("pg_dump ", StringComparison.Ordinal))
+            {
+                File.WriteAllBytes(Path.Combine(install, OldWorldMove.StagingFolder, OldWorldMove.DumpFile), [80, 71, 68, 77, 80]);
+                return new(0, "");
+            }
+            if (tool.StartsWith("pg_restore ", StringComparison.Ordinal) && replies.FailRestore) return new(1, "pg_restore: error: could not execute query");
+            return new(0, "ok");
+        });
+    }
+
+    // A converted install of the earlier launcher, with a world, its player portraits, the fetched source and a static cache.
+    static (string Install, string Source) Fixture(string root)
+    {
+        string install = OldInstallChecks.OldWorld(Path.Combine(root, "install"), ownerIdentity: true, accountList: true);
+        Directory.CreateDirectory(Path.Combine(install, "player.store.portraits"));
+        File.WriteAllBytes(Path.Combine(install, "player.store.portraits", "90000001_256.jpg"), [1, 2]);
+        Check(new PlayerWorld(install, new Progress<string>()).AdoptOldInstall(), "Fixture: the old install is converted.");
+        string source = Path.Combine(root, "source");
+        foreach (var file in new[] { "compose.local.yaml", "compose.remote.yaml", "Dockerfile", "src/EveSharper.Tools/EveSharper.Tools.csproj" })
+        { Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(source, file))!); File.WriteAllText(Path.Combine(source, file), ""); }
+        File.WriteAllText(Path.Combine(source, "compose.yaml"), """
+            services:
+              db:
+                image: postgres:17
+                volumes:
+                  - db:/var/lib/postgresql/data
+              sharper:
+                build: .
+                image: evesharper/sharper:local
+            volumes:
+              db:
+            """.Replace("\r\n", "\n"));
+        WriteEnv(Path.Combine(install, "world"), "local", Project);
+        File.WriteAllBytes(Path.Combine(install, "world", "static.evescache"), [7]);
+        return (install, source);
+    }
+
+    static PlayerWorld World(string install, string source, FakeRunner runner)
+    {
+        var world = new PlayerWorld(install, new Progress<string>(), null, runner, new DockerEngine(runner, _ => false, (_, _) => Task.CompletedTask, new Progress<string>()));
+        world.SetSource(SharperSource.Local(source));
+        return world;
+    }
+
+    static async Task<Exception?> Setup(PlayerWorld world)
+    {
+        try { await world.SetupWorld(WorldMode.Local("127.0.0.3"), default); return null; }
+        catch (Exception error) { return error; }
+    }
+
+    // Every file the old world kept, unchanged; only the converted record and this launcher's own folders may differ.
+    static bool OldFilesKept(Dictionary<string, byte[]> before, string install) =>
+        before.Where(pair => !pair.Key.Equals(OldInstall.RecordFile, StringComparison.OrdinalIgnoreCase) && !pair.Key.StartsWith("world" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            .All(pair => File.Exists(Path.Combine(install, pair.Key)) && File.ReadAllBytes(Path.Combine(install, pair.Key)).AsSpan().SequenceEqual(pair.Value));
+
+    internal static async Task Run(string testRoot)
+    {
+        await Plan(Path.Combine(testRoot, "move-plan"));
+        await FailureAndRetry(Path.Combine(testRoot, "move-retry"));
+        await NewerRefused(Path.Combine(testRoot, "move-newer"));
+        await SquashedHistory(Path.Combine(testRoot, "move-squashed"));
+        await DockerWorld(Path.Combine(testRoot, "move-docker"));
+        Programs(Path.Combine(testRoot, "move-programs"));
+        Console.WriteLine("Passed old-world move checks.");
+    }
+
+    // The command plan, in order, before Sharper's first start; the copy's passwords travel only through the environment.
+    static async Task Plan(string root)
+    {
+        var (install, source) = Fixture(root);
+        var before = OldInstallChecks.Files(install);
+        var runner = Runner(install, new());
+        var world = World(install, source, runner);
+        Check(await Setup(world) is null, "World setup in a converted folder moves the old world.");
+        var ran = runner.Ran;
+        int At(Func<Command, bool> match, string what) => ran.FindIndex(c => match(c)) is int i and >= 0 ? i : throw new Exception("The move ran " + what + ".");
+        int[] order =
+        [
+            At(c => c.Arguments.Contains("world-setup"), "world-setup"),
+            At(c => Is(c, "compose") && c.Arguments.TakeLast(4).SequenceEqual(["up", "-d", "--wait", "db"]), "the new world's database alone"),
+            At(c => Tool(c) == "pg_dump --version", "the image's pg_dump version"),
+            At(c => PgCtl(c, "status"), "pg_ctl status"),
+            At(c => PgCtl(c, "start"), "pg_ctl start"),
+            At(c => Tool(c).StartsWith("pg_isready", StringComparison.Ordinal), "pg_isready"),
+            At(c => Tool(c).EndsWith("SHOW server_version_num", StringComparison.Ordinal), "the old server's version"),
+            At(c => Tool(c).StartsWith("pg_dump -h", StringComparison.Ordinal), "pg_dump"),
+            At(c => PgCtl(c, "stop"), "pg_ctl stop"),
+            At(c => Tool(c).Contains("CREATE DATABASE", StringComparison.Ordinal), "the new database"),
+            At(c => Tool(c).StartsWith("pg_restore", StringComparison.Ordinal), "pg_restore"),
+            At(c => Tool(c).Contains("COMMENT ON DATABASE", StringComparison.Ordinal), "the database's name"),
+            At(c => c.Arguments.Contains("prepare-store"), "prepare-store"),
+        ];
+        Check(order.Zip(order.Skip(1)).All(pair => pair.First < pair.Second), "The move runs in order: new database, version check, old server, dump, stop, restore, prepare-store.");
+        Check(!ran.Any(c => c.Arguments.Contains("--build") || (c.Arguments.Contains("up") && !c.Arguments.Contains("db"))), "Sharper is not started during setup.");
+        var dump = ran.Single(c => Tool(c).StartsWith("pg_dump -h", StringComparison.Ordinal));
+        string database = OldInstallChecks.Database;
+        Check(Tool(dump) == $"pg_dump -h host.docker.internal -p 56800 -U evesharper -d {database} -Fc -f /move/old-world.dump", "pg_dump copies the old world's database from its port.");
+        Check(dump.Environment["PGPASSWORD"] == OldPassword && !dump.Arguments.Contains(OldPassword) && dump.Arguments.Contains("PGPASSWORD"),
+            "The old database password reaches pg_dump only through the environment.");
+        var restore = ran.Single(c => Tool(c).StartsWith("pg_restore", StringComparison.Ordinal));
+        Check(Tool(restore) == $"pg_restore -h db -U evesharper -d {database} --no-owner --no-acl --exit-on-error --single-transaction /move/old-world.dump" &&
+            restore.Arguments.Contains("--network") && restore.Arguments.Contains(Project + "_default") && restore.Environment["PGPASSWORD"] == "secret" &&
+            restore.Arguments.Any(a => a.EndsWith(",readonly", StringComparison.Ordinal)), "pg_restore restores into the new world's database on its Compose network.");
+        Check(ran.Where(c => Is(c, "run")).All(c => c.File == "docker" && c.Arguments.Take(4).SequenceEqual(["run", "--rm", "--pull", "never"]) && c.Arguments.Contains(Image)),
+            "Every copy step runs in a one-off container of compose.yaml's database image, never pulling a new one.");
+        var start = ran.Single(c => PgCtl(c, "start"));
+        Check(start.File == Path.Combine(install, "support-v1", "postgres", "bin", "pg_ctl.exe") && start.OutputUnread &&
+            start.Arguments.SequenceEqual(["start", "-w", "-t", "600", "-D", Path.Combine(install, "pgdata"), "-l", Path.Combine(install, "postgres.log"),
+                "-o", "-h 127.0.0.1 -p 56800 -c max_connections=300"]), "The old server starts from its own programs as the earlier launcher started it.");
+        Check(OldFilesKept(before, install), "Every old file stays as it was.");
+        Check(File.ReadAllBytes(Path.Combine(install, "world", "player.store")).AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(install, "player.store"))),
+            "The new world's store names the moved database.");
+        Check(File.Exists(Path.Combine(install, "world", "player.store.portraits", "90000001_256.jpg")) &&
+            File.Exists(Path.Combine(install, "player.store.portraits", "90000001_256.jpg")), "The players' portraits are copied into the new world and kept in the old.");
+        Check(OldInstall.Read(install)!.Moved != null && OldInstall.PendingMove(install) == null, "The move is recorded.");
+        Check(!Directory.Exists(Path.Combine(install, OldWorldMove.StagingFolder)), "The copy is removed after the restore.");
+        Check(File.Exists(Path.Combine(install, SetupRemoval.ReadyFile)), "The world is set up.");
+
+        runner.Ran.Clear();
+        Check(await Setup(world) is null && !runner.Ran.Any(c => Tool(c).StartsWith("pg_", StringComparison.Ordinal) || PgCtl(c, "start")),
+            "Setting the world up again moves nothing.");
+    }
+
+    // A failed restore leaves the new world empty and the old one as it was, and says why; a retry moves the world.
+    static async Task FailureAndRetry(string root)
+    {
+        var (install, source) = Fixture(root);
+        var before = OldInstallChecks.Files(install);
+        var failing = Runner(install, new(FailRestore: true));
+        var error = await Setup(World(install, source, failing));
+        Check(error is OldWorldMove.NotMoved && error.Message.Contains("not moved", StringComparison.Ordinal) && error.Message.Contains("pg_restore", StringComparison.Ordinal),
+            "A failed move says the old world was not moved, and why.");
+        int restore = failing.Ran.FindIndex(c => Tool(c).StartsWith("pg_restore", StringComparison.Ordinal));
+        Check(failing.Ran.Skip(restore).Any(c => Tool(c).Contains($"DROP DATABASE IF EXISTS {OldInstallChecks.Database} WITH (FORCE)", StringComparison.Ordinal) && !Tool(c).Contains("CREATE", StringComparison.Ordinal)),
+            "A failed move drops the new world's partial copy.");
+        Check(failing.Ran.Any(c => PgCtl(c, "stop")), "The old server the move started is stopped again.");
+        Check(!File.Exists(Path.Combine(install, "world", "player.store")) && !Directory.Exists(Path.Combine(install, "world", "player.store.portraits")) &&
+            !File.Exists(Path.Combine(install, SetupRemoval.ReadyFile)), "A failed move leaves the new world empty.");
+        Check(OldFilesKept(before, install) && OldInstall.PendingMove(install) != null && !Directory.Exists(Path.Combine(install, OldWorldMove.StagingFolder)),
+            "A failed move leaves the old world as it was, still to move.");
+
+        // What a move stopped midway leaves (a store file, a copied folder) is replaced by the retry.
+        File.WriteAllText(Path.Combine(install, "world", "player.store"), "left over");
+        Directory.CreateDirectory(Path.Combine(install, "world", "player.store.portraits"));
+        var retry = Runner(install, new());
+        Check(await Setup(World(install, source, retry)) is null, "A retry moves the old world.");
+        Check(retry.Ran.Any(c => Tool(c).Contains("DROP DATABASE IF EXISTS", StringComparison.Ordinal) && Tool(c).Contains("CREATE DATABASE", StringComparison.Ordinal)) &&
+            OldInstall.Read(install)!.Moved != null && File.ReadAllText(Path.Combine(install, "world", "player.store")) == File.ReadAllText(Path.Combine(install, "player.store")),
+            "The retry replaces the partial copy and records the move.");
+    }
+
+    // A database newer than the image's pg_dump is refused before anything is copied, and the old server stops again.
+    static async Task NewerRefused(string root)
+    {
+        var (install, source) = Fixture(root);
+        var runner = Runner(install, new(ServerVersion: "180001"));
+        var error = await Setup(World(install, source, runner));
+        Check(error != null && error.Message.Contains("PostgreSQL 18, newer than PostgreSQL 17", StringComparison.Ordinal), "A database newer than the image is refused with the versions.");
+        Check(!runner.Ran.Any(c => Tool(c).StartsWith("pg_dump -h", StringComparison.Ordinal) || Tool(c).Contains("CREATE DATABASE", StringComparison.Ordinal)),
+            "Nothing is copied or restored from a newer database.");
+        Check(runner.Ran.Any(c => PgCtl(c, "stop")) && OldInstall.PendingMove(install) != null, "The refused world's server stops and the world stays to move.");
+    }
+
+    // A store from before Sharper squashed its migrations goes onto the baseline with Sharper's rebase-migrations.
+    static async Task SquashedHistory(string root)
+    {
+        var (install, source) = Fixture(root);
+        var runner = Runner(install, new(SquashedHistory: true, OldRunning: true));
+        Check(await Setup(World(install, source, runner)) is null, "A store with the squashed history is moved.");
+        int rebase = runner.Ran.FindIndex(c => c.Arguments.Contains("rebase-migrations"));
+        Check(rebase > 0 && runner.Ran.Skip(rebase).Any(c => c.Arguments.Contains("prepare-store")), "rebase-migrations runs, then prepare-store again.");
+        Check(!runner.Ran.Any(c => PgCtl(c, "start") || PgCtl(c, "stop")), "An old server that already runs is used and left running.");
+    }
+
+    // A world the earlier Sharper ran in Docker is copied from its own container, reached through that container's network.
+    static async Task DockerWorld(string root)
+    {
+        var (install, source) = Fixture(root);
+        var id = Guid.NewGuid();
+        File.WriteAllBytes(Path.Combine(install, "earlier-world.json"), JsonSerializer.SerializeToUtf8Bytes(OldInstall.Read(install)! with
+        {
+            Database = new OldInstall.KeptDatabase("docker", OldInstallChecks.Database, 56800)
+        }));
+        File.WriteAllText(Path.Combine(install, "postgres-world.json"), $$"""{"Mode":"docker","Id":"{{id}}","Port":56800}""");
+        string container = "evesharper-" + id.ToString("N");
+        var runner = Runner(install, new(), command => Is(command, "container", "inspect") ? new(0, "false\n") : null);
+        Check(await Setup(World(install, source, runner)) is null, "A Docker world is moved.");
+        var ran = runner.Ran;
+        var dump = ran.Single(c => Tool(c).StartsWith("pg_dump -h", StringComparison.Ordinal));
+        Check(dump.Arguments.Contains("container:" + container) && Tool(dump).StartsWith("pg_dump -h 127.0.0.1 -p 5432 ", StringComparison.Ordinal),
+            "pg_dump reaches the old container's database through its network.");
+        Check(ran.FindIndex(c => Is(c, "start", container)) < ran.FindIndex(c => c == dump) && ran.FindIndex(c => Is(c, "stop", container)) > ran.FindIndex(c => c == dump),
+            "The stopped old container is started for the copy and stopped after it.");
+    }
+
+    // The earlier Sharper's own PostgreSQL copy is found by the cluster's major version; a world without its programs is refused.
+    static void Programs(string root)
+    {
+        string install = OldInstallChecks.OldWorld(Path.Combine(root, "install"), ownerIdentity: true, accountList: true);
+        File.Delete(Path.Combine(install, "support-v1", "postgres", "bin", "pg_ctl.exe"));
+        string programs = Path.Combine(root, "programs");
+        var kept = new OldInstall.KeptDatabase("portable", OldInstallChecks.Database, 56800);
+        try { OldWorldMove.Locate(install, kept, programs); throw new Exception("A world without its PostgreSQL programs is refused."); }
+        catch (OldWorldMove.NotMoved error) { Check(error.Message.Contains("PostgreSQL 17 programs", StringComparison.Ordinal), "The refusal names the missing programs."); }
+        foreach (string version in new[] { "16.4.0", "17.2.0", "17.12.0" })
+        {
+            string exe = Path.Combine(programs, version + "-win-x64", "bin", "pg_ctl.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(exe)!);
+            File.WriteAllBytes(exe, []);
+        }
+        var old = OldWorldMove.Locate(install, kept, programs);
+        Check(old.PgCtl == Path.Combine(programs, "17.12.0-win-x64", "bin", "pg_ctl.exe") && old.Password == OldPassword && old.Database == OldInstallChecks.Database,
+            "The newest copy of the cluster's own major version runs it.");
+        try { OldWorldMove.Locate(install, kept with { Name = "postgres" }, programs); throw new Exception("A database name Sharper cannot open is refused."); }
+        catch (OldWorldMove.NotMoved) { }
+    }
+}
