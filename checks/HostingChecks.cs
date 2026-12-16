@@ -467,6 +467,7 @@ internal static class HostingChecks
         await Sessions(Path.Combine(root, "sessions"));
         await Clients(Directory.CreateDirectory(Path.Combine(root, "clients")).FullName);
         if (OperatingSystem.IsWindows()) OldInstall(Path.Combine(root, "old-install"));
+        if (OperatingSystem.IsWindows()) await MinimizedClose();
         await Throws<System.Text.Json.JsonException>(() => Task.FromResult(System.Text.Json.JsonSerializer.Deserialize<WorldSharing>("""{"Address":"127.0.0.1"}""")),
             "A saved sharing choice without its TLS choice is refused.");
         await Throws<InvalidDataException>(() => { new WorldMode("local", "127.0.0.1").Validate(); return Task.CompletedTask; },
@@ -770,6 +771,67 @@ internal static class HostingChecks
             "The other launcher process's client closes with the first start-client and shows Sharper's reason.");
         Check(!other.ClientsOpen && otherRunner.Killed == 0, "The other launcher process's set ends too.");
     }
+
+    // EVE ignores a request to close its window while that window is minimized, so the launcher asks only a window that
+    // is not, and a minimized client gets start-client's Ctrl+Break at once. A child process of these checks stands in for
+    // the client with one window; the checks never ask a window of their own process to close.
+    internal const string WindowArgument = "--minimized-window";
+
+    [SupportedOSPlatform("windows")]
+    static async Task MinimizedClose()
+    {
+        string self = Environment.ProcessPath!;
+        var start = new System.Diagnostics.ProcessStartInfo(self) { UseShellExecute = false, CreateNoWindow = true };
+        if (Path.GetFileNameWithoutExtension(self).Equals("dotnet", StringComparison.OrdinalIgnoreCase)) start.ArgumentList.Add(typeof(HostingChecks).Assembly.Location);
+        start.ArgumentList.Add(WindowArgument);
+        using var child = System.Diagnostics.Process.Start(start)!;
+        try
+        {
+            IntPtr window = IntPtr.Zero;
+            for (int wait = 0; wait < 200 && window == IntPtr.Zero; wait++)
+            {
+                await Task.Delay(50);
+                child.Refresh();
+                window = child.MainWindowHandle;
+            }
+            Check(child.Id != Environment.ProcessId && window != IntPtr.Zero && IsIconic(window), "Fixture: the stand-in client shows one minimized window.");
+            Check(!ClientSession.AskToClose(child.Id, self) && !child.WaitForExit(500),
+                "A minimized client window is not asked to close, so closing the client goes to start-client's Ctrl+Break at once.");
+            ShowWindowAsync(window, 9); // SW_RESTORE
+            for (int wait = 0; wait < 100 && IsIconic(window); wait++) await Task.Delay(50);
+            Check(ClientSession.AskToClose(child.Id, self) && child.WaitForExit(10000), "A client window that is not minimized is asked to close, and closes.");
+        }
+        finally { if (!child.HasExited) child.Kill(); }
+    }
+
+    // The stand-in client: one minimized window, off screen when restored, held until it is closed or for a minute.
+    [SupportedOSPlatform("windows")]
+    internal static void HoldWindow()
+    {
+        const uint overlapped = 0x00CF0000, visible = 0x10000000, minimized = 0x20000000;
+        IntPtr window = CreateWindowExW(0, "STATIC", "EveSharper launcher check", overlapped | visible | minimized, -3000, -3000, 200, 80,
+            IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (window == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        var limit = System.Diagnostics.Stopwatch.StartNew();
+        while (IsWindow(window) && limit.Elapsed < TimeSpan.FromMinutes(1))
+        {
+            while (PeekMessageW(out var message, IntPtr.Zero, 0, 0, 1)) { TranslateMessage(ref message); DispatchMessageW(ref message); }
+            Thread.Sleep(10);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct WindowMessage { public IntPtr Window; public uint Message; public IntPtr WParam, LParam; public uint Time; public int X, Y; public uint Private; }
+
+    [DllImport("user32", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateWindowExW(uint exStyle, string className, string title, uint style, int x, int y, int width, int height,
+        IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32")] static extern bool IsWindow(IntPtr window);
+    [DllImport("user32")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32")] static extern bool ShowWindowAsync(IntPtr window, int command);
+    [DllImport("user32")] static extern bool PeekMessageW(out WindowMessage message, IntPtr window, uint first, uint last, uint remove);
+    [DllImport("user32")] static extern bool TranslateMessage(ref WindowMessage message);
+    [DllImport("user32")] static extern IntPtr DispatchMessageW(ref WindowMessage message);
 
     [DllImport("userenv", CharSet = CharSet.Unicode)] static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
     [DllImport("advapi32")] static extern IntPtr FreeSid(IntPtr sid);

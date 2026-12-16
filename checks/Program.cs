@@ -4,6 +4,12 @@ using System.Text;
 using System.Text.Json;
 using EveSharper.Launcher;
 
+// The child process HostingChecks starts as a stand-in client window.
+if (args is [HostingChecks.WindowArgument])
+{
+    if (OperatingSystem.IsWindows()) HostingChecks.HoldWindow();
+    return;
+}
 const string repository = "community/launcher";
 const int repositoryId = 123;
 var version = new Version(1, 2, 3);

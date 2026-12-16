@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
 namespace EveSharper.Launcher;
@@ -101,16 +102,16 @@ internal sealed class ClientSession
         }
     }
 
-    // Asks this session's client window to close, so the client saves its settings and start-client ends by itself. A
-    // start-client still running after the limit gets Ctrl+Break: it closes its client (the first start-client from the
-    // folder: every client that joined it) and takes its permissions back. One that does not end then is killed; its job
-    // ends every process in it.
+    // Asks this session's client window to close, so the client saves its settings and start-client ends by itself. EVE
+    // ignores that while its window is minimized, so a minimized client, or a start-client still running after the limit,
+    // gets Ctrl+Break: it closes its client (the first start-client from the folder: every client that joined it) and
+    // takes its permissions back. One that does not end then is killed; its job ends every process in it.
     internal async Task Close()
     {
         closing = true;
         if (!Completion.IsCompleted)
         {
-            if (!exited.Task.IsCompleted && CloseWindow()) await Task.WhenAny(Completion, Task.Delay(closeLimit));
+            if (!exited.Task.IsCompleted && AskToClose(Volatile.Read(ref game), program)) await Task.WhenAny(Completion, Task.Delay(closeLimit));
             if (!Completion.IsCompleted && (!await Break() || await Task.WhenAny(Completion, Task.Delay(breakLimit)) != Completion))
                 stop.Cancel();
         }
@@ -125,14 +126,19 @@ internal sealed class ClientSession
         catch (IOException) { return false; }
     }
 
-    bool CloseWindow()
+    // Asks the window of `program` running as `processId` to close; false when it has no window or it is minimized.
+    internal static bool AskToClose(int processId, string program)
     {
-        if (Volatile.Read(ref game) is not (> 0 and var id)) return false;
+        if (processId <= 0) return false;
         try
         {
-            using var process = Process.GetProcessById(id);
-            return string.Equals(process.MainModule?.FileName, program, StringComparison.OrdinalIgnoreCase) && process.CloseMainWindow();
+            using var process = Process.GetProcessById(processId);
+            if (!string.Equals(process.MainModule?.FileName, program, StringComparison.OrdinalIgnoreCase)) return false;
+            IntPtr window = process.MainWindowHandle;
+            return window != IntPtr.Zero && !IsIconic(window) && process.CloseMainWindow();
         }
         catch (Exception error) when (error is ArgumentException or Win32Exception or InvalidOperationException or NotSupportedException) { return false; }
     }
+
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
 }
