@@ -9,11 +9,15 @@ A hosted world runs with **Docker Compose from Sharper's source**, the same stac
 1. Checks Docker. If Docker Desktop is missing, the launcher asks before installing it with `winget` (administrator rights; Docker Desktop needs WSL 2 and may ask for a restart). A stopped Docker Desktop is started.
 2. Fetches Sharper's source: by default `main` of `rrfarmer/EveSharper` from GitHub, or another repository and branch, or a local folder. Until that repository is public, choose a local folder (`source set --folder`).
 3. Installs the EVE client (33.2 GB download, 52.5 GB to extract; matching files and ZIPs in the folder or its `downloads` subfolder are reused).
-4. Builds Sharper's image and copies Sharper's tools out of it; they run on Windows with the .NET runtime the launcher carries.
+4. Builds Sharper's image for the world, and builds Sharper's tools on this PC from the same source with a pinned .NET SDK (10.0.405, downloaded once and checked against its SHA-256); the tools run with the .NET runtime the launcher carries.
 5. Builds the static cache natively from the client and the static data export, or uses a `static.evescache` you copy in (`cache import`).
-6. Runs Sharper's `world-setup`, prepares the database (a Docker volume) and points the client at the world with Sharper's `configure-client`.
+6. Runs Sharper's `world-setup`, prepares the database (a Docker volume) and points the client at 127.0.0.1 with Sharper's `configure-client`.
 
-**Play** starts the world and opens EVE inside the launcher's Windows isolation, using the plan from Sharper's `start-client --dry-run`. The game reaches the launcher's relay at 127.0.0.1, which forwards to the world published on 127.0.0.2. **Launch another client** opens another window with its own settings profile. **Stop** ends the world; its database volume stays.
+**Play** starts the world and opens EVE with Sharper's `start-client`, which runs the client in its own Windows AppContainer with no capabilities, in a job that ends every process it started, and relays the client's ports on 127.0.0.1 to the world published on 127.0.0.2. Before every start the launcher reads `start-client --dry-run` and refuses a plan that is not isolated (an older Sharper source) or that forwards anywhere but this world. Before the first client it runs `configure-client` and `check-dev-client`; a client an earlier launcher changed is put back with `restore-client` first. The first start grants the container read on the client folder, which takes a while once. **Stop** ends the world; its database volume stays.
+
+**Launch another client** runs `start-client` once more: each client is its own `start-client`. A second client on the same client folder needs Sharper's follow-up change that lets `start-client` share the running relay; until that lands, the second start reports `start-client`'s own error.
+
+On first open, a folder an earlier launcher used gets back the folder permissions that launcher gave its own client container, and that container's profile is deleted. The client's files must sit in a `client` folder inside the install folder, not loose beside the world: `start-client` gives the client read on its whole folder.
 
 Worlds made by the earlier package-based launcher are not converted: the launcher refuses such a folder and keeps its files.
 
@@ -25,11 +29,11 @@ Worlds made by the earlier package-based launcher are not converted: the launche
 
 **Settings → Hosted → Allow other players on my home network** sets the world up as a remote world that publishes only its player port (26000); this PC then plays through the same player connection as everyone else. With **Encrypt player connections**, select a PEM certificate and key, or leave both unset and Sharper generates one. Neither the launcher nor Sharper creates firewall rules.
 
-**Connect to a server** installs EVE and takes the host's address and port (default 26000) or an `evesharper://` link. **Require TLS** is on by default. Connect needs no Docker: the launcher writes the client's two connection files itself, with the same values as Sharper's `configure-client`.
+**Connect to a server** installs EVE and Sharper's tools and takes the host's address and port (default 26000) or an `evesharper://` link. **Require TLS** is on by default; a link's pin is checked against the server's key. Connect needs no Docker: the tools are built from Sharper's source with the pinned SDK, and the client starts with `start-client --remote`, which carries chat, the game, images and the gateway through the host's player port. While clients run from a Connect folder, a `connect` from another launcher window or command line to the same server opens one more client; other actions on that folder are refused until EVE closes.
 
 **Market presets and agent portraits** are not available with Compose worlds yet; the window shows them disabled.
 
-**Settings → Remove installation** removes the client, the server setup (source, tools, image) and/or the world data (database volume, world folder, accounts) after you type **REMOVE**. Files go to the Recycle Bin; downloaded archives stay.
+**Settings → Remove installation** removes the client (after `start-client --revoke` takes back the client folder's grant), the server setup (source, tools, the SDK that built them, image) and/or the world data (database volume, world folder, accounts) after you type **REMOVE**. Files go to the Recycle Bin; downloaded archives stay.
 
 ## Command line
 
@@ -42,9 +46,9 @@ EveSharper.Launcher [--folder <install folder>] [--support-zip <player-support.z
   docker status | start | install
   source show | set --github <owner/repo[@ref]> | set --folder <path> | fetch
   image build
-  tools extract
+  tools build
   cache build [--sde <zip>] [--client <folder>] | import <file>
-  client install | configure
+  client install | configure [--remote] | restore | revoke
   world setup [world options] | start | stop | status | logs [--lines <n>]
   world remove [--data] --confirm REMOVE
   account list | create <login> | import <login> <snapshot.json>
@@ -67,7 +71,7 @@ The Windows launcher checks for a newer stable `launcher-vX.Y.Z` release on star
 
 ```powershell
 dotnet run --project App/EveSharper.Launcher.csproj
-dotnet run --project checks -c Release     # updates, client settings, transport, Docker, source, Compose, launch plan, removal (fakes, no Docker)
+dotnet run --project checks -c Release     # updates, Docker, source, Compose, tools build, start-client plans and client sets, old-container cleanup, removal (fakes: no Docker, SDK or game)
 dotnet run --project ui-checks -c Release  # close-and-reopen preference checks with disposable profiles
 ```
 

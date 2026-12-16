@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
 using System.Reflection;
 using System.Text.Json;
 using Avalonia;
@@ -144,18 +142,18 @@ internal static class Program
             win=new Shell();Must(C<TextBox>("ServerPort").Text=="","An explicitly empty port became the default port.");
             if(OperatingSystem.IsWindows())
             {
-                // Refuse the TLS handshake on an ephemeral test service. No game files or public hosts are touched.
-                using var server=new TcpListener(IPAddress.Loopback,0);server.Start();
-                int port=((IPEndPoint)server.LocalEndpoint).Port;Set("ServerPort",port.ToString());
+                // Connect with no client in the saved folder: the click must stop at "Install EVE first.", never reach a
+                // client download, a start-client or a server. No game files or hosts are touched.
+                const string port="26011";Set("ServerPort",port);
                 Flag("JoinTls",false);win.Close();win=new Shell();Must(!On("JoinTls"),"Explicit setting lost.");
                 Flag("JoinTls",true);
-                var accepted=Task.Run(async()=>{using var client=await server.AcceptTcpClientAsync();});
                 typeof(Shell).GetField("clientReady",Hidden)!.SetValue(win,true);
                 Call("JoinClick",null,new Avalonia.Interactivity.RoutedEventArgs());
                 Pump(()=>!(bool)typeof(Shell).GetField("busy",Hidden)!.GetValue(win)!);
-                Must(accepted.IsCompletedSuccessfully && C<TextBlock>("JoinStatus").Text?.Contains("TLS")==true,"Expected loopback TLS failure.");
+                Must(C<TextBlock>("JoinStatus").Text?.Contains("Install EVE first.")==true,"Connect without a client did not ask for the client: "+C<TextBlock>("JoinStatus").Text);
+                Must(typeof(Shell).GetField("joined",Hidden)!.GetValue(win)==null && !Directory.Exists(activeClient),"Connect without a client opened a session or created the client folder.");
                 win.Close();win=new Shell();
-                Must(On("JoinTls") && C<TextBox>("ServerPort").Text==port.ToString(),"Failed connection discarded the selected protection.");
+                Must(On("JoinTls") && C<TextBox>("ServerPort").Text==port,"Failed connection discarded the selected protection.");
             }
             Must(File.ReadAllText(Path.Combine(profile,"world-path.txt"))==old && File.ReadAllText(Path.Combine(profile,"connection.json")).Contains("old-client"),"A draft changed the active installation.");
             win.Close();

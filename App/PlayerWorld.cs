@@ -67,7 +67,7 @@ internal sealed record PrepareOptions(WorldMode Mode, bool InstallDocker = false
 internal sealed class PlayerWorld
 {
     [SupportedOSPlatformGuard("windows")]
-    internal static bool SupportsLocalPlay => OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+    internal static bool SupportsLocalPlay =>OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
     internal const string PlatformNotice = "Local Play requires the Windows x64 client and verified Windows isolation on this build.";
     internal const string SuppliedCertificate = "player-certificate.pem", SuppliedKey = "player-key.pem";
     const string OwnerEmail = "pilot@localhost.invalid";
@@ -305,7 +305,7 @@ internal sealed class PlayerWorld
     internal async Task ReleaseOldContainer()
     {
         if (!SupportsLocalPlay || !SetupRemoval.Claimed(root) || File.Exists(Path.Combine(root, OldClientContainer.DoneFile))) return;
-        await Task.Run(() => OldClientContainer.Release(root, Client, Path.GetDirectoryName(Dotnet)!, progress));
+        await Task.Run(() => { if (OperatingSystem.IsWindows()) OldClientContainer.Release(root, Client, Path.GetDirectoryName(Dotnet)!, progress); });
     }
 
     // start-client grants the client's AppContainer read on the whole client folder, so that folder must hold the

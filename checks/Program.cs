@@ -14,6 +14,7 @@ var files = new Dictionary<string, byte[]> {
 using var client = new HttpClient(new Fixture(files));
 var feed = new LauncherFeed(client, repository, repositoryId);
 var directory = Directory.CreateTempSubdirectory("evesharper-checks-");
+bool passed = false;
 try
 {
     await WorldAssetCatalogChecks.Run(directory.FullName);
@@ -39,8 +40,14 @@ try
     try { await feed.DownloadLauncher(launcher,exe,default); throw new Exception("Accepted altered launcher"); }
     catch (InvalidDataException) { }
     if (File.Exists(exe)) throw new Exception("Retained rejected launcher");
+    passed = true;
 }
-finally { directory.Delete(recursive: true); }
+finally
+{
+    // A failed check can leave a client set holding its folder; the check's own failure is the one to report.
+    try { directory.Delete(recursive: true); }
+    catch (IOException) when (!passed) { }
+}
 Console.WriteLine("Passed launcher update, asset catalog, hosting, start-client and removal checks.");
 
 sealed class Fixture(Dictionary<string, byte[]> files) : HttpMessageHandler

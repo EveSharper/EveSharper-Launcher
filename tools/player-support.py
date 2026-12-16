@@ -1,4 +1,4 @@
-"""Bundle the .NET runtimes used by Sharper and the isolated Windows relay."""
+"""Bundle the .NET runtime that runs Sharper's tools (start-client, configure-client, build-static-cache) on Windows."""
 import argparse
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
