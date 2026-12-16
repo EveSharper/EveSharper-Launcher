@@ -25,7 +25,12 @@ internal sealed class ClientSession
         "The start-client whose relay this client would join could not start it",
         "The start-client whose relay carried this client to the world ended"
     ];
+    // start-client's line after a Ctrl+Break; the launcher sends that itself, so the player sees no Ctrl+C named.
+    const string BrokenLine = "Stopped: Ctrl+C closed the EVE client";
     static readonly Regex StartedProcess = new(@"^Started the EVE client \(process (\d+)\)", RegexOptions.CultureInvariant);
+    // start-client's error output: why it refused or stopped. The player sees it once, as the failure, or as progress
+    // when start-client ends well.
+    readonly List<string> errors = [];
     readonly CancellationTokenSource stop = new();
     readonly TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly TaskCompletionSource exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -53,19 +58,28 @@ internal sealed class ClientSession
         using (held)
         {
             CommandResult result;
-            try { result = await commands.Run(command, stop.Token, line => Read(line, progress), id => Volatile.Write(ref startClient, id)); }
+            try
+            {
+                result = await commands.Run(command, stop.Token, line => Read(line, progress), id => Volatile.Write(ref startClient, id),
+                    line => { if (!string.IsNullOrWhiteSpace(line)) lock (errors) errors.Add(line.TrimEnd()); });
+            }
             catch (OperationCanceledException) when (closing) { return; }
             finally { exited.TrySetResult(); }
+            string said;
+            lock (errors) said = string.Join("\n", errors);
             // Closing ends a joined start-client with its first one's, which reports that as a failure; the launcher asked for it.
             if (result.ExitCode != 0 && !closing)
-                throw new IOException(Reason(result.Output) ?? $"Sharper's start-client stopped the EVE client (exit {result.ExitCode}). {result.Tail}".Trim());
+                throw new IOException(Reason(said.Length > 0 ? said : result.Output) ?? (said.Length > 0 ? said[Math.Max(0, said.Length - 900)..] :
+                    $"Sharper's start-client stopped the EVE client (exit {result.ExitCode}). {result.Tail}".Trim()));
+            foreach (string line in said.Split('\n', StringSplitOptions.RemoveEmptyEntries)) Read(line, progress);
         }
     }
 
     void Read(string line, IProgress<string> progress)
     {
         if (string.IsNullOrWhiteSpace(line)) return;
-        progress.Report(line.Length > 160 ? line[..160] : line);
+        string shown = line.StartsWith(BrokenLine, StringComparison.Ordinal) ? "Closed the EVE client" + line[BrokenLine.Length..] : line;
+        progress.Report(shown.Length > 160 ? shown[..160] : shown);
         if (line.StartsWith(ExitedLine, StringComparison.Ordinal)) exited.TrySetResult();
         else if (line.StartsWith(StartedLine, StringComparison.Ordinal))
         {

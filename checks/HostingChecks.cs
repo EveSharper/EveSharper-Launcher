@@ -15,7 +15,8 @@ internal static class HostingChecks
     {
         internal readonly List<Command> Ran = [];
         internal readonly List<Command> Launched = [];
-        public Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null)
+        public Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null,
+            Action<string>? error = null)
         {
             Ran.Add(command);
             return Task.FromResult(reply(command));
@@ -302,7 +303,8 @@ internal static class HostingChecks
         internal int CheckFailures, Killed;
         internal bool IgnoreBreaks;
 
-        public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null)
+        public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null,
+            Action<string>? error = null)
         {
             if (command.Arguments.Contains(ConsoleBreak.Argument))
             {
@@ -320,6 +322,8 @@ internal static class HostingChecks
             {
                 var output = new StringBuilder();
                 void Say(string text) { output.Append(text).Append('\n'); line?.Invoke(text); }
+                // start-client writes why it refuses to its error output.
+                void Refuse(string text) { output.Append(text).Append('\n'); (error ?? line)?.Invoke(text); }
                 string folder = command.Arguments[2];
                 string key = string.Join(' ', command.Arguments.Skip(3).TakeWhile(a => a != "--"));
                 FakeStart self;
@@ -342,14 +346,14 @@ internal static class HostingChecks
                         Say("Another start-client runs isolated EVE clients; asking to join its relay.");
                         if (owner.Folder != folder)
                         {
-                            Say($"Isolated EVE clients from {owner.Folder} run through another start-client, which holds the world's ports at " +
+                            Refuse($"Isolated EVE clients from {owner.Folder} run through another start-client, which holds the world's ports at " +
                                 "127.0.0.1 on this PC. A client from another folder runs in an AppContainer of its own that cannot reach " +
                                 $"that relay: start further clients from {owner.Folder}, or close those clients first.");
                             return new(1, output.ToString());
                         }
                         if (owner.Route != key)
                         {
-                            Say("Isolated EVE clients from this folder play the world through another start-client. Every EVE client reaches " +
+                            Refuse("Isolated EVE clients from this folder play the world through another start-client. Every EVE client reaches " +
                                 "its world at 127.0.0.1 on the same fixed ports (5222, 26000, 26001, 26002, 26003), and the world tells it " +
                                 "to find chat and images there, so this PC plays one world at a time: start this client for the world, or " +
                                 "close those clients first.");
@@ -630,11 +634,15 @@ internal static class HostingChecks
         await Refused(() => joined.Completion, "The start-client whose relay carried this client to the world ended, so start-client closed the EVE client.",
             "A joined client whose first start-client ended reports Sharper's reason as it is.");
 
-        // Ctrl+Break to a joined start-client closes its own client only.
+        // Ctrl+Break to a joined start-client closes its own client only. The launcher sent that Ctrl+Break, so the player
+        // reads that the client closed, with no Ctrl+C named.
         owner = await Start(runner);
-        joined = await Start(runner);
+        lock (lines) lines.Clear();
+        joined = await Start(runner, lines);
         await joined.Close();
         Check(joined.Completion.IsCompletedSuccessfully && !owner.Completion.IsCompleted, "Closing a joined client leaves the first one running.");
+        lock (lines) Check(lines.Contains("Closed the EVE client.") && !lines.Any(l => l.Contains("Ctrl+C closed", StringComparison.Ordinal)),
+            "Closing a joined client says the client closed and names no Ctrl+C.");
         await owner.Close();
 
         // Closing all at once (the window or the world): joined start-clients that end with the first one are no failure.
@@ -647,8 +655,12 @@ internal static class HostingChecks
         // Sharper refuses a second world or another client folder while clients run, and says why.
         owner = await Start(runner);
         var otherWorld = new ClientRunner(client, ClientRoute.Local("127.0.0.4"), runner.Pc);
-        await Refused(() => Start(otherWorld, start: tools.StartClient(client, ClientRoute.Local("127.0.0.4"), [])),
+        lock (lines) lines.Clear();
+        await Refused(() => Start(otherWorld, lines, tools.StartClient(client, ClientRoute.Local("127.0.0.4"), [])),
             "Isolated EVE clients from this folder play the world through another start-client.", "A start for another world while clients run is refused with Sharper's reason.");
+        // start-client writes its refusal to its error output: the player reads it once, as the failure, not also as progress.
+        lock (lines) Check(lines.Count > 0 && !lines.Any(l => l.StartsWith("Isolated EVE clients", StringComparison.Ordinal)),
+            "A refusal start-client writes to its error output is the failure only, never also progress.");
         string elsewhere = Path.Combine(Path.GetDirectoryName(client)!, "other-client");
         await Refused(() => Start(new ClientRunner(elsewhere, local, runner.Pc), start: tools.StartClient(elsewhere, local, [])),
             $"Isolated EVE clients from {client} run through another start-client", "A start from another client folder while clients run is refused with Sharper's reason.");

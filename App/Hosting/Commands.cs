@@ -32,8 +32,10 @@ internal sealed class CommandNotFoundException(string file) : IOException($"{fil
 internal interface ICommandRunner
 {
     // `started` receives the process ID once the program runs. Each program runs with a console of its own (no window),
-    // so a Ctrl+Break sent to one (ConsoleBreak) reaches that program alone.
-    Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null);
+    // so a Ctrl+Break sent to one (ConsoleBreak) reaches that program alone. `line` receives each output line; with
+    // `error`, the lines of the program's error output go there instead.
+    Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null,
+        Action<string>? error = null);
     // Starts a program that outlives the launcher, such as Docker Desktop.
     void Launch(Command command);
 }
@@ -55,7 +57,8 @@ internal sealed class SystemCommands : ICommandRunner
         return info;
     }
 
-    public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null)
+    public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null,
+        Action<string>? error = null)
     {
         token.ThrowIfCancellationRequested();
         var info = Info(command);
@@ -63,7 +66,7 @@ internal sealed class SystemCommands : ICommandRunner
         {
             Process child;
             try { child = Process.Start(info) ?? throw new IOException("Could not start " + command.File); }
-            catch (Win32Exception error) when (error.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
+            catch (Win32Exception failure) when (failure.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
             using (child)
             {
                 started?.Invoke(child.Id);
@@ -75,16 +78,16 @@ internal sealed class SystemCommands : ICommandRunner
         info.StandardOutputEncoding = info.StandardErrorEncoding = Encoding.UTF8;
         using var process = new Process { StartInfo = info };
         var output = new StringBuilder();
-        void Received(object sender, DataReceivedEventArgs args)
+        DataReceivedEventHandler Received(Action<string>? to) => (_, args) =>
         {
             if (args.Data == null) return;
             lock (output) output.Append(args.Data).Append('\n');
-            line?.Invoke(args.Data);
-        }
-        process.OutputDataReceived += Received;
-        process.ErrorDataReceived += Received;
+            to?.Invoke(args.Data);
+        };
+        process.OutputDataReceived += Received(line);
+        process.ErrorDataReceived += Received(error ?? line);
         try { process.Start(); }
-        catch (Win32Exception error) when (error.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
+        catch (Win32Exception failure) when (failure.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
         started?.Invoke(process.Id);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();

@@ -1,5 +1,6 @@
 using System.IO;
 using System.Runtime.Versioning;
+using System.Text;
 
 namespace EveSharper.Launcher;
 
@@ -81,6 +82,11 @@ internal static class Cli
 
     internal static int Run(string[] args)
     {
+        // A redirected stream carries UTF-8, so text such as "…" reads in a file or a pipe as in a terminal; Windows would
+        // write it in a console code page, and a launcher run without a console has none.
+        var utf8 = new UTF8Encoding(false);
+        if (Console.IsOutputRedirected) Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true });
+        if (Console.IsErrorRedirected) Console.SetError(new StreamWriter(Console.OpenStandardError(), utf8) { AutoFlush = true });
         using var cancel = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancel.Cancel(); };
         try { return RunAsync(args, cancel.Token).GetAwaiter().GetResult(); }

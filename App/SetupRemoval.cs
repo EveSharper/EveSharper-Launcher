@@ -156,11 +156,19 @@ internal static class SetupRemoval
             Microsoft.VisualBasic.FileIO.FileSystem.DeleteDirectory(backup,
                 Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs, Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin,
                 Microsoft.VisualBasic.FileIO.UICancelOption.ThrowException);
+            // The folders the removal emptied go too: the client's own folder and the one holding removed setups.
+            if (client && plan.ClientFolder != ".") DeleteIfEmpty(Local(plan.ClientFolder));
+            DeleteIfEmpty(Path.GetDirectoryName(backup)!);
             return "Removed setup files were sent to the Recycle Bin.";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
         {
             return "Removal complete. Windows could not recycle all the files. Remaining files are in " + backup;
         }
+    }
+
+    static void DeleteIfEmpty(string folder)
+    {
+        if (Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder);
     }
 }

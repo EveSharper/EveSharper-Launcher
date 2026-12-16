@@ -31,7 +31,24 @@ internal static class Program
                     foreach (var arg in new[] { typeof(Program).Assembly.Location, "--server-root", dir.FullName, phase }) start.ArgumentList.Add(arg);
                     using var child = Process.Start(start)!; child.WaitForExit(); if (child.ExitCode != 0) return child.ExitCode;
                 }
-                Console.WriteLine("Passed launcher preference checks in two separate processes."); return 0;
+                if (OperatingSystem.IsWindows())
+                {
+                    // A launcher command whose output is redirected writes UTF-8, so "…" reads as it is in a file or a pipe.
+                    // The support archive is missing, so the command stops right after its first progress line.
+                    var cli = new ProcessStartInfo(Path.ChangeExtension(typeof(App).Assembly.Location, ".exe")) { UseShellExecute = false,
+                        CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                        StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 };
+                    foreach (var arg in new[] { "--folder", Path.Combine(dir.FullName, "cli-world"), "--support-zip", Path.Combine(dir.FullName, "missing.zip"), "tools", "build" })
+                        cli.ArgumentList.Add(arg);
+                    using var launcher = Process.Start(cli)!;
+                    var output = launcher.StandardOutput.ReadToEndAsync();
+                    string said = launcher.StandardError.ReadToEnd();
+                    launcher.WaitForExit();
+                    output.Wait();
+                    if (launcher.ExitCode != 1 || !said.Contains("Installing the .NET runtime…", StringComparison.Ordinal))
+                        throw new Exception($"Redirected launcher output is not UTF-8 (exit {launcher.ExitCode}): {said}");
+                }
+                Console.WriteLine("Passed launcher preference checks in two separate processes and the launcher's UTF-8 redirected output."); return 0;
             }
             finally { dir.Delete(true); }
         }

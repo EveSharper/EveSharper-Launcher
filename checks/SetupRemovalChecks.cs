@@ -68,6 +68,8 @@ internal static class SetupRemovalChecks
                 File.Exists(At("sharper-tools/EveSharper.Tools.dll")) != choice.HasFlag(Parts.Server), "Server selection " + mask);
             Check(File.Exists(At("world/sharper.env")) != choice.HasFlag(Parts.Database) && File.Exists(At("owner.dat")) != choice.HasFlag(Parts.Database) && DatabaseRemoved(world) == choice.HasFlag(Parts.Database), "Database selection " + mask);
             Check(File.Exists(At("downloads/keep.zip")), "Archive preserved");
+            Check(Directory.Exists(At("client")) != choice.HasFlag(Parts.Client) && !Directory.Exists(At("Removed setups")),
+                "The emptied client folder and the emptied Removed setups folder go " + mask);
         }
         world = Path.Combine(testRoot, "legacy-pending");
         Put(".evesharper-world", "EveSharper world 2");
