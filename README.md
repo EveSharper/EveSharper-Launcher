@@ -15,7 +15,7 @@ A hosted world runs with **Docker Compose from Sharper's source**, the same stac
 
 **Play** starts the world and opens EVE with Sharper's `start-client`, which runs the client in its own Windows AppContainer with no capabilities, in a job that ends every process it started, and relays the client's ports on 127.0.0.1 to the world published on 127.0.0.2. Before every start the launcher reads `start-client --dry-run` and refuses a plan that is not isolated (an older Sharper source) or that forwards anywhere but this world. Before the first client it runs `configure-client` and `check-dev-client`; a client an earlier launcher changed is put back with `restore-client` first. The first start grants the container read on the client folder, which takes a while once. **Stop** ends the world; its database volume stays.
 
-**Launch another client** runs `start-client` once more: each client is its own `start-client`. A second client on the same client folder needs Sharper's follow-up change that lets `start-client` share the running relay; until that lands, the second start reports `start-client`'s own error.
+**Launch another client** runs `start-client` once more, one per client, each in a console of its own. The first `start-client` from a client folder holds the relay and starts every client from that folder in the same AppContainer; a later one joins its relay. The first one stays after its own client closes while the others run, so the launcher counts a client as closed when `start-client` says it exited, and ends the set when the last `start-client` ends. Closing the launcher window, **Stop**, or Ctrl+C on a `play` or `connect` command first asks each client window to close, then sends Ctrl+Break to that command's `start-client` through a small helper (the launcher run with `--ctrl-break <process>`); Ctrl+Break to the first `start-client` closes every client from the folder, also those another launcher window or command opened, which then show why their client closed. A `start-client` that has not ended a minute later is killed, and its job ends its clients. The PC plays one world at a time from one client folder: a start for another world, from another client folder, or while another Windows user's `start-client` holds the ports is refused, and the launcher shows Sharper's reason as it is. This needs Sharper's `multi-client` change to `start-client`; an older one refuses the second start because the relay ports are busy.
 
 On first open, a folder an earlier launcher used gets back the folder permissions that launcher gave its own client container, and that container's profile is deleted. The client's files must sit in a `client` folder inside the install folder, not loose beside the world: `start-client` gives the client read on its whole folder.
 
@@ -71,7 +71,7 @@ The Windows launcher checks for a newer stable `launcher-vX.Y.Z` release on star
 
 ```powershell
 dotnet run --project App/EveSharper.Launcher.csproj
-dotnet run --project checks -c Release     # updates, Docker, source, Compose, tools build, start-client plans and client sets, old-container cleanup, removal (fakes: no Docker, SDK or game)
+dotnet run --project checks -c Release     # updates, Docker, source, Compose, tools build, start-client plans, client sets and their stop (a fake multi-client start-client), old-container cleanup, removal (fakes: no Docker, SDK or game)
 dotnet run --project ui-checks -c Release  # close-and-reopen preference checks with disposable profiles
 ```
 
