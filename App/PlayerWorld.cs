@@ -943,23 +943,50 @@ internal sealed class PlayerWorld
     string AccountRecord => Path.Combine(root, "local-accounts.json");
     internal string[] KnownAccounts => File.Exists(AccountRecord) ? JsonSerializer.Deserialize<string[]>(File.ReadAllBytes(AccountRecord)) ?? [] : [];
 
-    // Runs a Tools command in the container; a stopped world's database is stopped again afterwards.
+    // Runs a Tools command in the container and returns what it printed on its standard output (Docker's own messages go
+    // to the error output); a stopped world's database is stopped again afterwards.
     async Task<string> WorldTool(Dictionary<string, string>? secrets, string what, CancellationToken token, params string[] arguments)
     {
         var env = Env ?? throw new InvalidOperationException("Set up the world first.");
         var stack = Stack;
         bool wasRunning = (await RefreshStatus(token)).Running;
-        try { return await commands.Checked(stack.Tool(env, secrets, arguments), what, token); }
+        try { return (await commands.CheckedResult(stack.Tool(env, secrets, arguments), what, token)).StandardOutput; }
         finally { if (!wasRunning) await commands.Run(stack.StopDatabase(env), CancellationToken.None); }
     }
 
-    internal static WorldAccount[] ParseAccounts(string output) =>
-        Regex.Matches(output, @"(?m)^\d+ (.+) GM=(?:True|False) disabled=(True|False)\s*$", RegexOptions.IgnoreCase)
-            .Select(match => new WorldAccount(match.Groups[1].Value, match.Groups[2].Value.Equals("True", StringComparison.OrdinalIgnoreCase), null)).ToArray();
+    // One account as list-eve-accounts prints it: "<id> <login>" and then name=value fields. Sharper has added and dropped
+    // fields (GM= went with 2026-12-16's staff roles), so only the id and the login are required and only disabled= is read.
+    static readonly Regex AccountLine = new(@"^(\d+) (\S+)((?: [A-Za-z][A-Za-z0-9_]*=\S*)*)\z");
 
+    // The accounts list-eve-accounts printed. Its standard output holds nothing but account lines, so any other line means a
+    // Sharper whose format this launcher does not know: that is an error naming the Sharper version, never "no accounts".
+    internal static WorldAccount[] ParseAccounts(string standardOutput, string sharper)
+    {
+        var accounts = new List<WorldAccount>();
+        foreach (var line in standardOutput.Split('\n').Select(text => text.Trim()).Where(text => text.Length > 0))
+        {
+            var match = AccountLine.Match(line);
+            bool disabled = false;
+            bool understood = match.Success;
+            if (understood)
+                foreach (var field in match.Groups[3].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                    if (field.StartsWith("disabled=", StringComparison.OrdinalIgnoreCase))
+                        understood &= bool.TryParse(field["disabled=".Length..], out disabled);
+            if (!understood)
+                throw new InvalidDataException($"The launcher could not read this world's accounts: the Sharper this folder runs ({sharper}) printed \"{line}\", a format " +
+                    "this launcher does not know. Nothing was changed and every saved file is kept; update the launcher, or use a Sharper version it knows.");
+            accounts.Add(new WorldAccount(match.Groups[2].Value, disabled, null));
+        }
+        return accounts.ToArray();
+    }
+
+    // The Sharper this folder runs, as messages name it.
+    string SharperName => (Building ?? Source).Describe;
+
+    // local-accounts.json is written only from a listing that was read in full.
     internal async Task<WorldAccount[]> ReadRoster(CancellationToken token)
     {
-        var accounts = ParseAccounts(await WorldTool(null, "Listing the world's accounts", token, "list-eve-accounts", ComposeStack.StoreInContainer, OwnerEmail));
+        var accounts = ParseAccounts(await WorldTool(null, "Listing the world's accounts", token, "list-eve-accounts", ComposeStack.StoreInContainer, OwnerEmail), SharperName);
         PlayerAssets.ReplaceClientFile(AccountRecord, JsonSerializer.SerializeToUtf8Bytes(accounts.Where(a => !a.IsDisabled).Select(a => a.Username).ToArray()));
         return accounts;
     }
@@ -992,13 +1019,11 @@ internal sealed class PlayerWorld
         {
             await WorldTool(new() { ["EVESHARPER_EVE_PASSWORD"] = password }, "Creating the account", token,
                 "create-eve-account", ComposeStack.StoreInContainer, OwnerEmail, username);
-            if (!(await ListAccounts(token)).Contains(username, StringComparer.OrdinalIgnoreCase))
-                throw new IOException("Sharper could not confirm the new account.");
         }
         catch
         {
-            // Only the password this call saved is taken back, and only once the world shows no such account: a
-            // creation that went through before failing keeps the password its account logs in with.
+            // Only the password this call saved is taken back, and only when Sharper reported the creation failed and the
+            // world shows no such account: a creation that went through before failing keeps the password it logs in with.
             if (!await MayHaveAccount(username))
             {
                 if (earlier != null) PrivateAccess.ReplaceFile(path, earlier);
@@ -1006,6 +1031,9 @@ internal sealed class PlayerWorld
             }
             throw;
         }
+        // Sharper reported the account created, so its password stays saved whatever the confirmation below finds.
+        if (!(await ListAccounts(token)).Contains(username, StringComparer.OrdinalIgnoreCase))
+            throw new IOException("Sharper reported the account created, but its account list does not show it. Its password stays saved on this PC.");
     }
 
     // Whether the world may hold the account; true when its accounts cannot be read.

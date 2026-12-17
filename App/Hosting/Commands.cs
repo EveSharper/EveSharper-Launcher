@@ -23,6 +23,8 @@ internal sealed record Command(string File, IReadOnlyList<string> Arguments)
 
 internal sealed record CommandResult(int ExitCode, string Output)
 {
+    // The program's standard output alone; Output also holds its error output.
+    public string StandardOutput { get; init; } = "";
     internal string Tail => Output.Length <= 900 ? Output : Output[^900..];
 }
 
@@ -81,14 +83,19 @@ internal sealed class SystemCommands : ICommandRunner
         info.StandardOutputEncoding = info.StandardErrorEncoding = Encoding.UTF8;
         using var process = new Process { StartInfo = info };
         var output = new StringBuilder();
-        DataReceivedEventHandler Received(Action<string>? to) => (_, args) =>
+        var standard = new StringBuilder();
+        DataReceivedEventHandler Received(Action<string>? to, StringBuilder? only) => (_, args) =>
         {
             if (args.Data == null) return;
-            lock (output) output.Append(args.Data).Append('\n');
+            lock (output)
+            {
+                output.Append(args.Data).Append('\n');
+                only?.Append(args.Data).Append('\n');
+            }
             to?.Invoke(args.Data);
         };
-        process.OutputDataReceived += Received(line);
-        process.ErrorDataReceived += Received(error ?? line);
+        process.OutputDataReceived += Received(line, standard);
+        process.ErrorDataReceived += Received(error ?? line, null);
         try { process.Start(); }
         catch (Win32Exception failure) when (failure.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
         if (command.EndsWithLauncher) LauncherJob.Hold(process);
@@ -103,7 +110,7 @@ internal sealed class SystemCommands : ICommandRunner
             throw;
         }
         process.WaitForExit();
-        lock (output) return new(process.ExitCode, output.ToString().Trim());
+        lock (output) return new(process.ExitCode, output.ToString().Trim()) { StandardOutput = standard.ToString() };
     }
 
     public void Launch(Command command)
@@ -118,10 +125,14 @@ internal static class CommandRunnerExtensions
 {
     // Runs the command and returns its output, or throws with the command's own message when it fails.
     internal static async Task<string> Checked(this ICommandRunner runner, Command command, string what, CancellationToken token,
+        Action<string>? line = null) => (await runner.CheckedResult(command, what, token, line)).Output;
+
+    // As Checked, returning the whole result: a caller that reads what the program printed reads its standard output alone.
+    internal static async Task<CommandResult> CheckedResult(this ICommandRunner runner, Command command, string what, CancellationToken token,
         Action<string>? line = null)
     {
         var result = await runner.Run(command, token, line);
         if (result.ExitCode != 0) throw new IOException($"{what} failed (exit {result.ExitCode}). {result.Tail}".Trim());
-        return result.Output;
+        return result;
     }
 }

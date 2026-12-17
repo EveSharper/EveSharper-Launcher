@@ -1100,9 +1100,26 @@ internal static partial class HostingChecks
 
     static async Task World(string root)
     {
-        var accounts = PlayerWorld.ParseAccounts("Accounts for pilot@localhost.invalid:\n1 alpha GM=False disabled=False\n2 beta_2 GM=True disabled=True\r\n");
+        // list-eve-accounts exactly as Sharper prints it: before 2026-12-16 (74de6e48) with GM=, since f608ba61 without.
+        const string sharper = "Sharper's main at commit 0123456789ab";
+        var accounts = PlayerWorld.ParseAccounts("1 alpha GM=False disabled=False\n2 beta_2 GM=True disabled=True\r\n", sharper);
         Check(accounts.Length == 2 && accounts[0] == new WorldAccount("alpha", false, null) && accounts[1].Username == "beta_2" && accounts[1].IsDisabled,
-            "list-eve-accounts output is parsed.");
+            "list-eve-accounts output of Sharper before f608ba61 (with GM=) is parsed.");
+        accounts = PlayerWorld.ParseAccounts("140000001 station-supply disabled=False\n140000002 pilot disabled=True\n", sharper);
+        Check(accounts.Length == 2 && accounts[0] == new WorldAccount("station-supply", false, null) && accounts[1].Username == "pilot" && accounts[1].IsDisabled,
+            "list-eve-accounts output of current Sharper main (no GM=) is parsed.");
+        accounts = PlayerWorld.ParseAccounts("1 alpha\n2 beta disabled=True region=north\n", sharper);
+        Check(accounts.Length == 2 && !accounts[0].IsDisabled && accounts[1].IsDisabled, "A field Sharper drops or adds later still parses.");
+        Check(PlayerWorld.ParseAccounts("\n", sharper).Length == 0, "A world without accounts lists none.");
+        foreach (var unknown in new[] { "Account 1: alpha", "1 alpha disabled=maybe", "1 alpha GM=False disabled=False\nalpha (disabled)" })
+            await Throws<InvalidDataException>(() => Task.FromResult(PlayerWorld.ParseAccounts(unknown, sharper)),
+                $"An account list the launcher cannot read is an error naming Sharper's version, never \"no accounts\": {unknown}", sharper);
+        if (OperatingSystem.IsWindows())
+        {
+            var printed = await SystemCommands.Instance.Run(new Command("cmd.exe", ["/d", "/c", "echo 1 alpha disabled=False& echo  Container world-db-1  Running 1>&2"]), default);
+            Check(printed.StandardOutput.Trim() == "1 alpha disabled=False" && printed.Output.Contains("Container world-db-1", StringComparison.Ordinal),
+                "A program's standard output is kept apart from Docker's messages on its error output.");
+        }
 
         // A set-up world whose data is removed: the database volume goes first, through down --volumes, then the files.
         string install = Path.Combine(root, "install"), source = Path.Combine(root, "source");
@@ -1443,18 +1460,22 @@ internal static partial class HostingChecks
         var accounts = new List<string>();
         var savedFirst = new List<bool>();
         string fail = "";
+        bool unreadable = false;
         var runner = new FakeRunner(command =>
         {
             if (Is(command, "compose") && command.Arguments.Contains("ps")) return new(0, "");
+            // Current Sharper main's format (f608ba61, no GM=), with Docker's own messages on the error output.
             if (command.Arguments.Contains("list-eve-accounts"))
-                return new(0, string.Concat(accounts.Select((name, at) => $"{at + 1} {name} GM=False disabled=False\n")));
+                return new(0, " Container world-db-1  Running\n" + string.Concat(accounts.Select((name, at) => $"{at + 1} {name} disabled=False\n")))
+                { StandardOutput = unreadable ? "Accounts: " + string.Join(", ", accounts) + "\n" : string.Concat(accounts.Select((name, at) => $"{at + 1} {name} disabled=False\n")) };
             if (command.Arguments.Contains("create-eve-account"))
             {
                 string name = command.Arguments[^1];
                 savedFirst.Add(File.Exists(PlayerWorld.PasswordFile(install, name)));
                 if (fail == "before") return new(1, "The store could not be reached.");
-                accounts.Add(name);
+                if (fail != "unlisted") accounts.Add(name);
                 if (fail == "after") return new(1, "The connection closed after the account was made.");
+                return new(0, "Created EVE account 9.");
             }
             return DockerReplies()(command);
         });
@@ -1475,5 +1496,24 @@ internal static partial class HostingChecks
         await Throws<IOException>(() => world.CreateAccount("trader", "Trader-1!", default), "A creation reported as failed is reported.", "Creating the account failed");
         Check(accounts.Contains("trader") && world.RevealPassword("trader") == "Trader-1!", "An account made before its creation failed keeps its saved password.");
         Check(world.RevealPassword("pilot") == "Pilot-1!", "Earlier accounts keep their passwords.");
+
+        // Sharper said it created the account (exit 0), but its list does not show it: the password is never taken back.
+        fail = "unlisted";
+        await Throws<IOException>(() => world.CreateAccount("hauler", "Hauler-1!", default), "An unconfirmed creation is reported.", "Its password stays saved");
+        Check(world.RevealPassword("hauler") == "Hauler-1!", "An account Sharper reported created keeps its saved password though the list does not show it.");
+        fail = "";
+
+        // A list the launcher cannot read stops with a message naming Sharper, and the saved account list and passwords stay.
+        await world.ReadRoster(default);
+        byte[] known = File.ReadAllBytes(Path.Combine(install, "local-accounts.json"));
+        Check(world.KnownAccounts.SequenceEqual(["pilot", "trader"]), "Fixture: the saved account list names the world's accounts.");
+        unreadable = true;
+        await Throws<InvalidDataException>(() => world.ReadRoster(default), "An unreadable account list is an error, not an empty world.", "the Sharper this folder runs");
+        await Throws<InvalidDataException>(() => world.CreateAccount("miner", "Miner-1!", default), "No account is created against an unreadable list.", "could not read");
+        Check(File.ReadAllBytes(Path.Combine(install, "local-accounts.json")).SequenceEqual(known) && world.KnownAccounts.Length == 2,
+            "An unreadable account list leaves the saved account list as it was.");
+        Check(!world.HasPassword("miner") && world.RevealPassword("pilot") == "Pilot-1!" && world.RevealPassword("trader") == "Trader-1!",
+            "An unreadable account list keeps every saved password.");
+        unreadable = false;
     }
 }
