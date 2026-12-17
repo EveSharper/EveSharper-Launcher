@@ -365,30 +365,46 @@ internal sealed class PlayerWorld
         await commands.Checked(stack.WorldSetup(project, mode.Options()), "Sharper's world-setup", token, Progress);
         var env = Env ?? throw new InvalidDataException("world-setup did not write sharper.env.");
         progress.Report("Preparing the world database…");
+        // A world the earlier launcher kept in this folder moves into this one before Sharper first opens it. The move
+        // is committed only once the world is ready; a setup that fails after it takes the moved copy back.
+        var kept = OldInstall.PendingMove(root);
+        var move = kept != null ? new OldWorldMove(commands, docker.Cli, root, stack, env, progress) : null;
+        bool moved = false;
         try
         {
-            // A world the earlier launcher kept in this folder moves into this one before Sharper first opens it.
-            if (OldInstall.PendingMove(root) is { } kept)
-                await new OldWorldMove(commands, docker.Cli, root, stack, env, progress).Run(OldWorldMove.Locate(root, kept, OldWorldMove.Programs), token);
+            if (move != null)
+            {
+                await move.Run(OldWorldMove.Locate(root, kept!, OldWorldMove.Programs), token);
+                moved = true;
+            }
             await commands.Checked(stack.PrepareStore(env), "Sharper's prepare-store", token, Progress);
             await PrepareOwner(stack, env, token);
+            move?.Commit();
+        }
+        catch (Exception error) when (moved && OldInstall.PendingMove(root) != null)
+        {
+            var failure = await move!.RollBack(error);
+            if (failure == error) throw;
+            throw failure;
         }
         finally { await commands.Run(stack.StopDatabase(env), CancellationToken.None); }
         PlayerAssets.ReplaceClientFile(ReadyMarker, Encoding.ASCII.GetBytes(env.Project));
         SetupRemoval.Installed(root, true);
     }
 
-    // The launcher keeps one management identity per world; every EVE login it creates belongs to it.
+    // The launcher keeps one management identity per world; every EVE login it creates belongs to it. A saved owner
+    // password is used again, so a world whose database is new (a copied install's) gets the identity it names.
     async Task PrepareOwner(ComposeStack stack, SharperEnv env, CancellationToken token)
     {
         string path = Path.Combine(root, "owner.dat");
-        if (File.Exists(path)) return;
-        string password = "Es1!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        bool saved = File.Exists(path);
+        string password = saved ? Encoding.UTF8.GetString(Unprotect(File.ReadAllBytes(path)))
+            : "Es1!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         var result = await commands.Run(stack.Tool(env, new Dictionary<string, string> { ["EVESHARPER_IDENTITY_PASSWORD"] = password },
             "create-identity", ComposeStack.StoreInContainer, OwnerEmail), token);
         if (result.ExitCode != 0 && !result.Output.Contains("already taken", StringComparison.OrdinalIgnoreCase))
             throw new IOException($"Sharper's create-identity failed (exit {result.ExitCode}). {result.Tail}");
-        PlayerAssets.ReplaceClientFile(path, Protect(password));
+        if (!saved) PlayerAssets.ReplaceClientFile(path, Protect(password));
     }
 
     // The whole first-time setup the Install button runs: Docker, source, client, image, tools, game data, world, client settings.

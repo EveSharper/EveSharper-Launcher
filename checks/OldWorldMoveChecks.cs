@@ -6,8 +6,10 @@ using static HostingChecks;
 
 // Hosting in a folder the earlier launcher made moves its world into the new Compose world before Sharper first starts:
 // the old server runs from its own programs only to be copied, the copy is made and restored with the PostgreSQL in the
-// image Sharper's compose.yaml uses, a database newer than that image is refused, a failed move takes the new world's
-// copy back and leaves the old world as it was, and a retry moves it.
+// image Sharper's compose.yaml uses, into a new database of the new world, a database newer than that image is refused,
+// the move deletes only what it made (a folder, store or database already there is kept), a failed or stopped move takes
+// back what it made and leaves the old world as it was, the move is committed only once the world is ready, and a retry
+// moves it.
 [SupportedOSPlatform("windows")]
 internal static class OldWorldMoveChecks
 {
@@ -20,8 +22,18 @@ internal static class OldWorldMoveChecks
     static string Tool(Command command) => command.Arguments is ["run", ..] && command.Arguments.ToList().IndexOf(Image) is int at and >= 0
         ? string.Join(' ', command.Arguments.Skip(at + 1)) : "";
     static bool PgCtl(Command command, string verb) => command.File.EndsWith("pg_ctl.exe", StringComparison.OrdinalIgnoreCase) && command.Arguments[0] == verb;
+    // The host folder a copy step mounts on /move: the move's own staging folder.
+    static string Staging(Command command) => command.Arguments.Single(a => a.StartsWith("type=bind,source=", StringComparison.Ordinal))
+        ["type=bind,source=".Length..].Split(",target=")[0];
+    // The database the move restored into, from its pg_restore.
+    static string Restored(FakeRunner runner) => runner.Ran.Select(Tool).Single(t => t.StartsWith("pg_restore", StringComparison.Ordinal)).Split(' ')[6];
+    static bool Ran(FakeRunner runner, string sql) => runner.Ran.Any(c => Tool(c).Contains(sql, StringComparison.Ordinal));
+    // Nothing of a move is left: no staging folder of its own, no journal.
+    static bool NoMoveLeft(string install) => !Directory.EnumerateDirectories(install, OldWorldMove.StagingFolder + "-*").Any() &&
+        !File.Exists(Path.Combine(install, OldWorldMove.JournalFile));
 
-    sealed record Replies(string ServerVersion = "170012", bool FailRestore = false, bool SquashedHistory = false, bool OldRunning = false);
+    sealed record Replies(string ServerVersion = "170012", bool FailRestore = false, bool SquashedHistory = false, bool OldRunning = false,
+        bool FailDrop = false, bool CancelStart = false, bool FailOwner = false);
 
     static FakeRunner Runner(string install, Replies replies, Func<Command, CommandResult?>? first = null)
     {
@@ -36,16 +48,19 @@ internal static class OldWorldMoveChecks
             if (Is(command, "compose") && command.Arguments.Contains("rebase-migrations")) { rebased = true; return new(0, "rebased"); }
             if (Is(command, "compose") && command.Arguments.Contains("prepare-store") && replies.SquashedHistory && !rebased)
                 return new(1, "The database has the migration history from before the migrations were squashed into one baseline. Move it onto the baseline with EveSharper.Tools rebase-migrations <store-file>.");
+            if (Is(command, "compose") && command.Arguments.Contains("create-identity") && replies.FailOwner) return new(1, "The identity store could not be reached.");
             if (PgCtl(command, "status")) return new(replies.OldRunning ? 0 : 3, "");
+            if (PgCtl(command, "start") && replies.CancelStart) throw new OperationCanceledException();
             string tool = Tool(command);
             if (tool == "pg_dump --version") return new(0, "pg_dump (PostgreSQL) 17.7 (Debian 17.7-3.pgdg13+1)");
             if (tool.EndsWith("SHOW server_version_num", StringComparison.Ordinal)) return new(0, replies.ServerVersion + "\n");
             if (tool.StartsWith("pg_dump ", StringComparison.Ordinal))
             {
-                File.WriteAllBytes(Path.Combine(install, OldWorldMove.StagingFolder, OldWorldMove.DumpFile), [80, 71, 68, 77, 80]);
+                File.WriteAllBytes(Path.Combine(Staging(command), OldWorldMove.DumpFile), [80, 71, 68, 77, 80]);
                 return new(0, "");
             }
             if (tool.StartsWith("pg_restore ", StringComparison.Ordinal) && replies.FailRestore) return new(1, "pg_restore: error: could not execute query");
+            if (tool.Contains("DROP DATABASE", StringComparison.Ordinal) && replies.FailDrop) return new(1, "psql: error: database is being accessed");
             return new(0, "ok");
         });
     }
@@ -99,6 +114,8 @@ internal static class OldWorldMoveChecks
     {
         await Plan(Path.Combine(testRoot, "move-plan"));
         await FailureAndRetry(Path.Combine(testRoot, "move-retry"));
+        await Stopped(Path.Combine(testRoot, "move-stopped"));
+        await OwnerFails(Path.Combine(testRoot, "move-owner"));
         await NewerRefused(Path.Combine(testRoot, "move-newer"));
         await SquashedHistory(Path.Combine(testRoot, "move-squashed"));
         await DockerWorld(Path.Combine(testRoot, "move-docker"));
@@ -110,6 +127,9 @@ internal static class OldWorldMoveChecks
     static async Task Plan(string root)
     {
         var (install, source) = Fixture(root);
+        // A folder of the player's own that happens to carry the move's name is not the move's to delete.
+        Directory.CreateDirectory(Path.Combine(install, OldWorldMove.StagingFolder));
+        File.WriteAllText(Path.Combine(install, OldWorldMove.StagingFolder, "notes.txt"), "mine");
         var before = OldInstallChecks.Files(install);
         var runner = Runner(install, new());
         var world = World(install, source, runner);
@@ -135,27 +155,32 @@ internal static class OldWorldMoveChecks
         Check(order.Zip(order.Skip(1)).All(pair => pair.First < pair.Second), "The move runs in order: new database, version check, old server, dump, stop, restore, prepare-store.");
         Check(!ran.Any(c => c.Arguments.Contains("--build") || (c.Arguments.Contains("up") && !c.Arguments.Contains("db"))), "Sharper is not started during setup.");
         var dump = ran.Single(c => Tool(c).StartsWith("pg_dump -h", StringComparison.Ordinal));
-        string database = OldInstallChecks.Database;
+        string database = OldInstallChecks.Database, restored = Restored(runner);
         Check(Tool(dump) == $"pg_dump -h host.docker.internal -p 56800 -U evesharper -d {database} -Fc -f /move/old-world.dump", "pg_dump copies the old world's database from its port.");
         Check(dump.Environment["PGPASSWORD"] == OldPassword && !dump.Arguments.Contains(OldPassword) && dump.Arguments.Contains("PGPASSWORD"),
             "The old database password reaches pg_dump only through the environment.");
+        Check(System.Text.RegularExpressions.Regex.IsMatch(restored, "^es_[0-9a-f]{32}$") && restored != database && Ran(runner, $"CREATE DATABASE {restored}") &&
+            !Ran(runner, "DROP DATABASE"), "The old world is restored into a new database of the move's own; no database is dropped.");
         var restore = ran.Single(c => Tool(c).StartsWith("pg_restore", StringComparison.Ordinal));
-        Check(Tool(restore) == $"pg_restore -h db -U evesharper -d {database} --no-owner --no-acl --exit-on-error --single-transaction /move/old-world.dump" &&
+        Check(Tool(restore) == $"pg_restore -h db -U evesharper -d {restored} --no-owner --no-acl --exit-on-error --single-transaction /move/old-world.dump" &&
             restore.Arguments.Contains("--network") && restore.Arguments.Contains(Project + "_default") && restore.Environment["PGPASSWORD"] == "secret" &&
             restore.Arguments.Any(a => a.EndsWith(",readonly", StringComparison.Ordinal)), "pg_restore restores into the new world's database on its Compose network.");
         Check(ran.Where(c => Is(c, "run")).All(c => c.File == "docker" && c.Arguments.Take(4).SequenceEqual(["run", "--rm", "--pull", "never"]) && c.Arguments.Contains(Image)),
             "Every copy step runs in a one-off container of compose.yaml's database image, never pulling a new one.");
+        Check(Path.GetFileName(Staging(dump)).StartsWith(OldWorldMove.StagingFolder + "-", StringComparison.Ordinal) &&
+            Path.GetDirectoryName(Staging(dump)) == install, "The dump goes to a staging folder of the move's own.");
         var start = ran.Single(c => PgCtl(c, "start"));
         Check(start.File == Path.Combine(install, "support-v1", "postgres", "bin", "pg_ctl.exe") && start.OutputUnread &&
             start.Arguments.SequenceEqual(["start", "-w", "-t", "600", "-D", Path.Combine(install, "pgdata"), "-l", Path.Combine(install, "postgres.log"),
                 "-o", "-h 127.0.0.1 -p 56800 -c max_connections=300"]), "The old server starts from its own programs as the earlier launcher started it.");
-        Check(OldFilesKept(before, install), "Every old file stays as it was.");
-        Check(File.ReadAllBytes(Path.Combine(install, "world", "player.store")).AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(install, "player.store"))),
-            "The new world's store names the moved database.");
+        Check(OldFilesKept(before, install), "Every old file stays as it was, the player's own world-move folder too.");
+        string[] oldStore = File.ReadAllLines(Path.Combine(install, "player.store")), newStore = File.ReadAllLines(Path.Combine(install, "world", "player.store"));
+        Check(newStore.Length == oldStore.Length && newStore[1] == restored && newStore.Where((_, at) => at != 1).SequenceEqual(oldStore.Where((_, at) => at != 1)),
+            "The new world's store names the moved database and keeps the old store's other lines.");
         Check(File.Exists(Path.Combine(install, "world", "player.store.portraits", "90000001_256.jpg")) &&
             File.Exists(Path.Combine(install, "player.store.portraits", "90000001_256.jpg")), "The players' portraits are copied into the new world and kept in the old.");
         Check(OldInstall.Read(install)!.Moved != null && OldInstall.PendingMove(install) == null, "The move is recorded.");
-        Check(!Directory.Exists(Path.Combine(install, OldWorldMove.StagingFolder)), "The copy is removed after the restore.");
+        Check(NoMoveLeft(install), "The move's staging folder and journal are removed after the restore.");
         Check(File.Exists(Path.Combine(install, SetupRemoval.ReadyFile)), "The world is set up.");
 
         runner.Ran.Clear();
@@ -163,32 +188,76 @@ internal static class OldWorldMoveChecks
             "Setting the world up again moves nothing.");
     }
 
-    // A failed restore leaves the new world empty and the old one as it was, and says why; a retry moves the world.
+    // A failed restore leaves the new world empty and the old one as it was, and says why; a store already in the new
+    // world is kept and refused; a copy the move could not take back is named and removed by the next try, which moves.
     static async Task FailureAndRetry(string root)
     {
         var (install, source) = Fixture(root);
         var before = OldInstallChecks.Files(install);
         var failing = Runner(install, new(FailRestore: true));
         var error = await Setup(World(install, source, failing));
-        Check(error is OldWorldMove.NotMoved && error.Message.Contains("not moved", StringComparison.Ordinal) && error.Message.Contains("pg_restore", StringComparison.Ordinal),
-            "A failed move says the old world was not moved, and why.");
+        Check(error is OldWorldMove.NotMoved && error.Message.Contains("not moved", StringComparison.Ordinal) && error.Message.Contains("stays empty", StringComparison.Ordinal) &&
+            error.Message.Contains("pg_restore", StringComparison.Ordinal), "A failed move says the old world was not moved, and why.");
+        string restored = Restored(failing);
         int restore = failing.Ran.FindIndex(c => Tool(c).StartsWith("pg_restore", StringComparison.Ordinal));
-        Check(failing.Ran.Skip(restore).Any(c => Tool(c).Contains($"DROP DATABASE IF EXISTS {OldInstallChecks.Database} WITH (FORCE)", StringComparison.Ordinal) && !Tool(c).Contains("CREATE", StringComparison.Ordinal)),
-            "A failed move drops the new world's partial copy.");
+        Check(failing.Ran.Skip(restore).Any(c => Tool(c).Contains($"DROP DATABASE IF EXISTS {restored} WITH (FORCE)", StringComparison.Ordinal)) &&
+            !failing.Ran.Any(c => Tool(c).Contains("DROP DATABASE", StringComparison.Ordinal) && !Tool(c).Contains(restored, StringComparison.Ordinal)),
+            "A failed move drops the database it made, and no other.");
         Check(failing.Ran.Any(c => PgCtl(c, "stop")), "The old server the move started is stopped again.");
         Check(!File.Exists(Path.Combine(install, "world", "player.store")) && !Directory.Exists(Path.Combine(install, "world", "player.store.portraits")) &&
             !File.Exists(Path.Combine(install, SetupRemoval.ReadyFile)), "A failed move leaves the new world empty.");
-        Check(OldFilesKept(before, install) && OldInstall.PendingMove(install) != null && !Directory.Exists(Path.Combine(install, OldWorldMove.StagingFolder)),
+        Check(OldFilesKept(before, install) && OldInstall.PendingMove(install) != null && NoMoveLeft(install),
             "A failed move leaves the old world as it was, still to move.");
 
-        // What a move stopped midway leaves (a store file, a copied folder) is replaced by the retry.
-        File.WriteAllText(Path.Combine(install, "world", "player.store"), "left over");
-        Directory.CreateDirectory(Path.Combine(install, "world", "player.store.portraits"));
+        // A store the move did not make is kept, and the move says why it stopped before restoring anything.
+        string store = Path.Combine(install, "world", "player.store");
+        File.WriteAllText(store, "the player's own");
+        var refused = Runner(install, new());
+        error = await Setup(World(install, source, refused));
+        Check(error is OldWorldMove.NotMoved && error.Message.Contains("already holds", StringComparison.Ordinal) && File.ReadAllText(store) == "the player's own" &&
+            !Ran(refused, "CREATE DATABASE") && !Ran(refused, "DROP DATABASE") && OldInstall.PendingMove(install) != null && NoMoveLeft(install),
+            "A store already in the new world is kept and refused; nothing is restored or dropped.");
+        File.Delete(store);
+
+        // A copy whose removal fails is named, stays in the journal, and the next try removes it first.
+        var stuck = Runner(install, new(FailRestore: true, FailDrop: true));
+        error = await Setup(World(install, source, stuck));
+        string left = Restored(stuck);
+        Check(error is OldWorldMove.NotMoved && error.Message.Contains("still holds part of its copy", StringComparison.Ordinal) && error.Message.Contains(left, StringComparison.Ordinal) &&
+            !error.Message.Contains("stays empty", StringComparison.Ordinal) && OldWorldMove.ReadJournal(install)?.Database == left,
+            "A move whose copy could not be removed says so and keeps it in its journal.");
         var retry = Runner(install, new());
         Check(await Setup(World(install, source, retry)) is null, "A retry moves the old world.");
-        Check(retry.Ran.Any(c => Tool(c).Contains("DROP DATABASE IF EXISTS", StringComparison.Ordinal) && Tool(c).Contains("CREATE DATABASE", StringComparison.Ordinal)) &&
-            OldInstall.Read(install)!.Moved != null && File.ReadAllText(Path.Combine(install, "world", "player.store")) == File.ReadAllText(Path.Combine(install, "player.store")),
-            "The retry replaces the partial copy and records the move.");
+        int drop = retry.Ran.FindIndex(c => Tool(c).Contains($"DROP DATABASE IF EXISTS {left} WITH (FORCE)", StringComparison.Ordinal));
+        Check(drop >= 0 && drop < retry.Ran.FindIndex(c => Tool(c).Contains("CREATE DATABASE", StringComparison.Ordinal)) &&
+            OldInstall.Read(install)!.Moved != null && File.ReadAllLines(store)[1] == Restored(retry) && NoMoveLeft(install),
+            "The retry first drops the copy the earlier try left, then moves the world and records it.");
+    }
+
+    // A move stopped while the old server starts stops that server again and leaves nothing of its own.
+    static async Task Stopped(string root)
+    {
+        var (install, source) = Fixture(root);
+        var runner = Runner(install, new(CancelStart: true));
+        var error = await Setup(World(install, source, runner));
+        Check(error is OperationCanceledException, "A stopped move stays stopped.");
+        Check(runner.Ran.FindIndex(c => PgCtl(c, "stop")) > runner.Ran.FindIndex(c => PgCtl(c, "start")) && runner.Ran.Any(c => PgCtl(c, "start")),
+            "The old server a stopped move was starting is stopped again.");
+        Check(OldInstall.PendingMove(install) != null && NoMoveLeft(install), "A stopped move leaves the old world to move and nothing of its own.");
+    }
+
+    // A world setup that fails after the copy takes the copy back; the move is recorded only once the world is ready.
+    static async Task OwnerFails(string root)
+    {
+        var (install, source) = Fixture(root);
+        var runner = Runner(install, new(FailOwner: true));
+        var error = await Setup(World(install, source, runner));
+        string restored = Restored(runner);
+        Check(error is OldWorldMove.NotMoved && error.Message.Contains("create-identity", StringComparison.Ordinal) && error.Message.Contains("stays empty", StringComparison.Ordinal),
+            "A setup that fails after the move says the old world was not moved, and why.");
+        Check(Ran(runner, $"DROP DATABASE IF EXISTS {restored} WITH (FORCE)") && !File.Exists(Path.Combine(install, "world", "player.store")) &&
+            !Directory.Exists(Path.Combine(install, "world", "player.store.portraits")) && NoMoveLeft(install), "The moved copy is taken back.");
+        Check(OldInstall.PendingMove(install) != null && !File.Exists(Path.Combine(install, SetupRemoval.ReadyFile)), "The move is not recorded and the world is not set up.");
     }
 
     // A database newer than the image's pg_dump is refused before anything is copied, and the old server stops again.
