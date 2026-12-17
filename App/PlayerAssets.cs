@@ -135,38 +135,6 @@ internal static class PlayerAssets
             throw new IOException($"{drive.Name} needs at least {(bytes + (512L << 20)) / 1e9:F1} GB free for this step.");
     }
 
-    public static void ExtractPortraits(string zip, string folder, CancellationToken token)
-    {
-        using var pack = ZipFile.OpenRead(zip);
-        var files = pack.Entries.Where(e => System.Text.RegularExpressions.Regex.IsMatch(e.Name, @"^[0-9]{1,18}_[0-9]{1,4}\.jpg\z",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase)).ToArray();
-        if (files.Length is 0 or > 200000 || files.Any(e => e.Length is < 4 or > 8 * 1024 * 1024) ||
-            files.Sum(e => e.Length) > (5L << 30)) throw new InvalidDataException("Expected a portrait ZIP containing numbered character JPEGs.");
-        RequireSpace(Path.GetDirectoryName(folder)!, files.Sum(e => e.Length));
-        string temp = folder + "." + Guid.NewGuid().ToString("N"); Directory.CreateDirectory(temp);
-        try
-        {
-            var buffer = new byte[81920];
-            foreach (var e in files)
-            {
-                token.ThrowIfCancellationRequested();
-                using var input = e.Open();
-                using var file = new FileStream(Path.Combine(temp,e.Name.ToLowerInvariant()),FileMode.CreateNew);
-                if (input.ReadByte() != 255 || input.ReadByte() != 216) throw new InvalidDataException("Invalid JPEG in portrait pack.");
-                file.WriteByte(255); file.WriteByte(216);
-                int count;
-                while ((count = input.Read(buffer)) != 0)
-                {
-                    if (file.Length + count > e.Length) throw new InvalidDataException("Invalid portrait size.");
-                    file.Write(buffer,0,count);
-                }
-                if (file.Length != e.Length) throw new InvalidDataException("Incomplete portrait.");
-            }
-            Directory.Move(temp, folder);
-        }
-        finally { if (Directory.Exists(temp)) Directory.Delete(temp,true); }
-    }
-
     // Called with a hash-verified archive. Extract only into a new launcher-owned directory.
     public static void ExtractClient(string zip, string folder, IProgress<string> progress, CancellationToken token, bool restoreMissingBuild = false)
     {

@@ -19,7 +19,7 @@ A hosted world runs with **Docker Compose from Sharper's source**, the same stac
 
 On first open, a folder an earlier launcher used gets back the folder permissions that launcher gave its own client container, and that container's profile is deleted. The client's files must sit in a `client` folder inside the install folder, not loose beside the world: `start-client` gives the client read on its whole folder.
 
-Worlds made by the earlier package-based launcher are not converted: the launcher refuses such a folder and keeps its files.
+An install folder the earlier package-based launcher made is converted in place on the first start, and its world moves into the new Compose world when you host there; see [Installs from the earlier launcher](#installs-from-the-earlier-launcher).
 
 ## Accounts
 
