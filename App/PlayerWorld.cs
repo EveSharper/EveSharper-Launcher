@@ -106,7 +106,8 @@ internal sealed class PlayerWorld
     string ReadyMarker => Path.Combine(root, SetupRemoval.ReadyFile);
     string Dotnet => Path.Combine(Support, "dotnet", "dotnet.exe");
     internal SharperSource Source => SharperSource.Load(root);
-    internal SharperEnv? Env => SharperEnv.Read(WorldFolder);
+    // The world's sharper.env, made this folder's own first: every Compose command reads it through here.
+    internal SharperEnv? Env => OwnEnv();
     NativeTools Tools => new(commands, Dotnet, Path.Combine(root, NativeTools.Folder));
 
     string SdkDotnet => Path.Combine(root, NativeTools.SdkFolder, "dotnet.exe");
@@ -144,6 +145,41 @@ internal sealed class PlayerWorld
     string SourceFolder => Source.Current(root) ?? throw new InvalidOperationException("Fetch Sharper's source first (EveSharper.Launcher source fetch).");
     ComposeStack Stack => new(docker.Cli, SourceFolder, WorldFolder);
     string Project => Env?.Project ?? ComposeStack.ProjectFor(WorldFolder);
+
+    // A sharper.env names the world folder it was written for (SHARPER_WORLD, which Compose mounts) and its Compose
+    // project, whose volume holds the world's database. In a copied folder both still name the original world, so every
+    // command would mount the original's files and reach its database, and removing the copy's data would delete the
+    // original's. A copy (the named folder still holds its sharper.env) gets a project of its own and is set up again;
+    // a moved folder (the named folder is gone) keeps its project, so its database stays with it.
+    SharperEnv? OwnEnv()
+    {
+        var env = SharperEnv.Read(WorldFolder);
+        if (env?.World is not { } named) return env;
+        string here = Path.TrimEndingDirectorySeparator(Path.GetFullPath(WorldFolder)), there;
+        try { there = Path.TrimEndingDirectorySeparator(Path.GetFullPath(named)); }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException) { there = ""; }
+        if (there.Equals(here, StringComparison.OrdinalIgnoreCase) || SameFolder(here, there)) return env;
+        var changes = new Dictionary<string, string> { ["SHARPER_WORLD"] = here };
+        if (there.Length > 0 && File.Exists(Path.Combine(there, "sharper.env")))
+        {
+            // Not set up until world setup has run for the new project; the marker goes first, so a rewrite that
+            // fails leaves the copy unready and found again.
+            File.Delete(ReadyMarker);
+            changes["COMPOSE_PROJECT_NAME"] = ComposeStack.ProjectFor(WorldFolder);
+        }
+        SharperEnv.Rewrite(WorldFolder, changes);
+        return SharperEnv.Read(WorldFolder);
+    }
+
+    // Whether two paths reach one folder (a link or another drive letter for it): a file made in one shows in the other.
+    static bool SameFolder(string here, string there)
+    {
+        if (there.Length == 0 || !Directory.Exists(there)) return false;
+        string probe = Path.Combine(here, ".same-folder-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllBytes(probe, []);
+        try { return File.Exists(Path.Combine(there, Path.GetFileName(probe))); }
+        finally { File.Delete(probe); }
+    }
 
     internal async Task BuildImage(CancellationToken token)
     {
@@ -829,6 +865,10 @@ internal sealed class PlayerWorld
     {
         if (parts.HasFlag(SetupRemoval.Parts.Database) && Env != null && Source.Current(root) == null)
             throw new InvalidOperationException("Removing the world's database needs Sharper's source. Fetch it again first (source fetch).");
+        // The database volume is deleted only under this folder's own project; a moved world keeps the one it had.
+        if (parts.HasFlag(SetupRemoval.Parts.Database) && Env is { } own && own.Project != ComposeStack.ProjectFor(WorldFolder))
+            throw new InvalidOperationException($"This world was moved here from another folder, and its database is kept under the name it had there ({own.Project}). " +
+                "The launcher deletes only a database it set up in this folder, so nothing was removed.");
         if ((parts & (SetupRemoval.Parts.Server | SetupRemoval.Parts.Database)) != 0 && Env is { } env && Source.Current(root) != null)
         {
             await docker.Ensure(false, token);

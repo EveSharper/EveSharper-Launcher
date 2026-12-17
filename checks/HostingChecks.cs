@@ -173,13 +173,14 @@ internal static class HostingChecks
 
     // ----- Compose -----
 
-    internal static void WriteEnv(string world, string mode, string project = "sharper-world-abc123")
+    internal static void WriteEnv(string world, string mode, string project = "sharper-world-abc123", string? named = null)
     {
         Directory.CreateDirectory(world);
         File.WriteAllText(Path.Combine(world, "sharper.env"), $"""
             # written by world-setup
             COMPOSE_PROJECT_NAME='{project}'
             SHARPER_MODE={mode}
+            SHARPER_WORLD='{named ?? world}'
             SHARPER_BIND='127.0.0.3'
             SHARPER_DB_PASSWORD='secret'
             SHARPER_CONNECTION='evesharper://play.example:26000?tls=on&pin={new string('A', 64)}'
@@ -208,7 +209,7 @@ internal static class HostingChecks
 
         WriteEnv(world, "local");
         var env = SharperEnv.Read(world)!;
-        Check(env == new SharperEnv("sharper-world-abc123", "local", "127.0.0.3", "evesharper://play.example:26000?tls=on&pin=" + new string('A', 64), "26000"), "sharper.env is parsed with quotes removed.");
+        Check(env == new SharperEnv("sharper-world-abc123", "local", "127.0.0.3", "evesharper://play.example:26000?tls=on&pin=" + new string('A', 64), "26000", world), "sharper.env is parsed with quotes removed.");
         string run = $"compose --project-directory {source} --env-file {Path.Combine(world, "sharper.env")} -p sharper-world-abc123 " +
             $"-f {Path.Combine(source, "compose.yaml")} -f {Path.Combine(source, "compose.local.yaml")}";
         Check(Line(stack.Up(env)) == run + " up -d --build --wait --wait-timeout 900", "up command line.");
@@ -902,7 +903,8 @@ internal static class HostingChecks
         string install = Path.Combine(root, "install"), source = Path.Combine(root, "source");
         foreach (var file in Tree) { Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(source, file))!); File.WriteAllText(Path.Combine(source, file), ""); }
         PlayerWorld.Claim(install);
-        WriteEnv(Path.Combine(install, "world"), "local");
+        string own = ComposeStack.ProjectFor(Path.Combine(install, "world"));
+        WriteEnv(Path.Combine(install, "world"), "local", own);
         File.WriteAllText(Path.Combine(install, SetupRemoval.ReadyFile), "sharper-world-abc123");
         var runner = new FakeRunner(command => Is(command, "compose") && command.Arguments.Contains("ps") ? new(0, "") : DockerReplies()(command));
         var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner));
@@ -910,7 +912,7 @@ internal static class HostingChecks
         await world.ApplyMode(WorldMode.Local("127.0.0.3"), default);
         Check(runner.Ran.Count == 0, "An unchanged sharing choice does not run world setup again.");
         string worldFolder = Path.Combine(install, "world"), cert = Path.Combine(root, "cert.pem"), key = Path.Combine(root, "key.pem");
-        WriteEnv(worldFolder, "remote");
+        WriteEnv(worldFolder, "remote", own);
         File.WriteAllText(cert, "certificate"); File.WriteAllText(key, "key");
         File.Copy(cert, Path.Combine(worldFolder, PlayerWorld.SuppliedCertificate)); File.Copy(key, Path.Combine(worldFolder, PlayerWorld.SuppliedKey));
         var shared = new WorldMode("remote-tls", "127.0.0.3", "play.example", 26000, cert, key);
@@ -918,8 +920,9 @@ internal static class HostingChecks
         Check(runner.Ran.Count == 0, "The same shared world with the same certificate does not run world setup again.");
         File.WriteAllText(cert, "renewed certificate");
         await Throws<InvalidOperationException>(() => world.ApplyMode(shared, default), "A newly chosen certificate runs world setup again.", "static.evescache");
-        WriteEnv(worldFolder, "local");
+        WriteEnv(worldFolder, "local", own);
         if (OperatingSystem.IsWindows()) await Accounts(install, source, worldFolder);
+        await Copies(root, install, own);
         await world.Remove(SetupRemoval.Parts.Server, default);
         Check(runner.Ran.All(c => !c.Arguments.Contains("--volumes")) && runner.Ran.Any(c => Line(c) == "image rm evesharper/sharper:local") &&
             File.Exists(Path.Combine(install, "world", "sharper.env")), "Removing the setup keeps the world's database.");
@@ -927,6 +930,47 @@ internal static class HostingChecks
         await world.Remove(SetupRemoval.Parts.Database, default);
         Check(runner.Ran.Count(c => c.Arguments.Contains("--volumes")) == 1 && !Directory.Exists(Path.Combine(install, "world")),
             "Removing the world's data removes its volume and its folder.");
+    }
+
+    // A copied install names the original's world folder and Compose project in its sharper.env: the copy gets a project
+    // of its own and its data removal never reaches the original's volume; a moved install keeps its project, and its
+    // database is not deleted from the new folder.
+    static async Task Copies(string root, string install, string own)
+    {
+        static void CopyTree(string from, string to)
+        {
+            foreach (string file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+            {
+                string target = Path.Combine(to, Path.GetRelativePath(from, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(file, target);
+            }
+        }
+        string original = File.ReadAllText(Path.Combine(install, "world", "sharper.env"));
+        string copy = Path.Combine(root, "install-copy"), copyWorld = Path.Combine(copy, "world");
+        CopyTree(install, copy);
+        var runner = new FakeRunner(command => Is(command, "compose") && command.Arguments.Contains("ps") ? new(0, "") : DockerReplies()(command));
+        var copied = new PlayerWorld(copy, new Progress<string>(), null, runner, Engine(runner));
+        Check(copied.Env is { } env && env.Project == ComposeStack.ProjectFor(copyWorld) && env.Project != own && env.World == copyWorld,
+            "A copied install gets a Compose project of its own and mounts its own world folder.");
+        Check(!copied.Configured && File.ReadAllText(Path.Combine(install, "world", "sharper.env")) == original,
+            "The copy is set up again before it runs; the original's sharper.env is unchanged.");
+        await copied.Remove(SetupRemoval.Parts.Database, default);
+        Check(!runner.Ran.Any(c => c.Arguments.Contains(own)) && runner.Ran.Count(c => c.Arguments.Contains("--volumes")) == 1 &&
+            File.Exists(Path.Combine(install, "world", "sharper.env")), "Removing the copy's data never runs a command on the original's project.");
+
+        // Moved: the folder its sharper.env names is gone. It keeps its project, and its database stays.
+        string moved = Path.Combine(root, "install-moved"), movedWorld = Path.Combine(moved, "world"), gone = Path.Combine(root, "gone", "world");
+        CopyTree(install, moved);
+        string kept = ComposeStack.ProjectFor(gone);
+        WriteEnv(movedWorld, "local", kept, gone);
+        var movedRunner = new FakeRunner(command => Is(command, "compose") && command.Arguments.Contains("ps") ? new(0, "") : DockerReplies()(command));
+        var world = new PlayerWorld(moved, new Progress<string>(), null, movedRunner, Engine(movedRunner));
+        Check(world.Env is { } movedEnv && movedEnv.Project == kept && movedEnv.World == movedWorld && world.Configured,
+            "A moved install keeps its project and stays set up, now mounting the folder it is in.");
+        await Throws<InvalidOperationException>(() => world.Remove(SetupRemoval.Parts.Database, default), "A moved world's database is not deleted from here.", "moved here");
+        Check(!movedRunner.Ran.Any(c => c.Arguments.Contains("--volumes")) && File.Exists(Path.Combine(movedWorld, "sharper.env")),
+            "The refusal comes before anything is deleted.");
     }
 
     // A set-up world's accounts, against a Sharper that keeps the accounts it creates: the password is saved on this PC

@@ -5,8 +5,9 @@ using System.Text.Json;
 
 namespace EveSharper.Launcher;
 
-// The values world-setup writes to the world's sharper.env that the launcher needs.
-internal sealed record SharperEnv(string Project, string Mode, string? Bind, string? Connection, string? PlayerPort)
+// The values world-setup writes to the world's sharper.env that the launcher needs. World: the world folder it was
+// written for (SHARPER_WORLD, which Compose mounts as /world), so a copied or moved folder can be told apart.
+internal sealed record SharperEnv(string Project, string Mode, string? Bind, string? Connection, string? PlayerPort, string? World = null)
 {
     internal static SharperEnv? Read(string world)
     {
@@ -15,7 +16,22 @@ internal sealed record SharperEnv(string Project, string Mode, string? Bind, str
             !values.TryGetValue("SHARPER_MODE", out var mode) || mode is not ("local" or "remote"))
             throw new InvalidDataException("The world's sharper.env is incomplete. Run world setup again.");
         return new(project, mode, values.GetValueOrDefault("SHARPER_BIND"), values.GetValueOrDefault("SHARPER_CONNECTION"),
-            values.GetValueOrDefault("SHARPER_PLAYER_PORT"));
+            values.GetValueOrDefault("SHARPER_PLAYER_PORT"), values.GetValueOrDefault("SHARPER_WORLD"));
+    }
+
+    // Sets the named values in the world's sharper.env, keeping every other line as it is.
+    internal static void Rewrite(string world, IReadOnlyDictionary<string, string> changes)
+    {
+        string path = Path.Combine(world, "sharper.env");
+        var lines = File.ReadAllLines(path).ToList();
+        foreach (var (name, value) in changes)
+        {
+            string line = name + "='" + value + "'";
+            int at = lines.FindIndex(l => l.StartsWith(name + "=", StringComparison.Ordinal));
+            if (at >= 0) lines[at] = line;
+            else lines.Add(line);
+        }
+        PlayerAssets.ReplaceClientFile(path, Encoding.UTF8.GetBytes(string.Join('\n', lines) + "\n"));
     }
 
     // The world database's password, which only the database containers are given.
