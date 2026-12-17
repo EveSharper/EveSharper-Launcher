@@ -608,7 +608,8 @@ internal sealed class PlayerWorld
             }
             else await EnsureNativeTools(token);
             var plan = await Tools.Plan(Client, route, extra, token);
-            var session = await ClientSession.Start(commands, Tools.StartClient(Client, route, extra), plan.Program, progress, token);
+            var session = await ClientSession.Start(commands, Tools.StartClient(Client, route, extra), plan.Program, progress, token,
+                startLimit: ClientStartLimit);
             lock (sessions)
             {
                 if (sessions.Count == 0) { clientsClosed = new(TaskCreationOptions.RunContinuationsAsynchronously); clientFailure = null; openRoute = route; }
@@ -620,6 +621,9 @@ internal sealed class PlayerWorld
         }
         finally { held?.Dispose(); }
     }
+
+    // How long a start-client may take to say its client started (ClientSession.StartLimit).
+    internal TimeSpan ClientStartLimit { get; init; } = ClientSession.StartLimit;
 
     ClientRoute? openRoute;
 

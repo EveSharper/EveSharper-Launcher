@@ -14,6 +14,10 @@ internal sealed class ClientSession
 {
     internal const string StartedLine = "Started the EVE client";
     internal const string ExitedLine = "The EVE client and every process it started exited (code ";
+    // How long a start waits for StartedLine. The first start from a folder grants the client's AppContainer read on the
+    // whole client folder first, which takes minutes on a slow disk; a start-client that says nothing the launcher knows
+    // by then (a Sharper whose wording changed) is stopped, so it cannot hold the world's lock with no end.
+    internal static readonly TimeSpan StartLimit = TimeSpan.FromMinutes(10);
     // Lines in which Sharper says why a client did not start or stopped; the player sees them as they are. A start for
     // another world or from another client folder while clients run, another Windows user's start-client holding the
     // world's ports, a first start-client that could not start the joined client, and a first start-client that ended
@@ -92,20 +96,29 @@ internal sealed class ClientSession
     internal static string? Reason(string output) =>
         output.Split('\n').Select(line => line.Trim()).LastOrDefault(line => Reasons.Any(start => line.StartsWith(start, StringComparison.Ordinal)));
 
-    // Returns once start-client reports the client started; a start-client that ends first reports why. `held` (the
-    // install folder's lock) is released when start-client ends.
+    // Returns once start-client reports the client started; a start-client that ends first reports why, and one that has
+    // not said so within startLimit (StartLimit) is stopped and reported. `held` (the install folder's lock) is released
+    // when start-client ends.
     internal static async Task<ClientSession> Start(ICommandRunner commands, Command command, string program, IProgress<string> progress,
-        CancellationToken token, IDisposable? held = null, TimeSpan? closeLimit = null, TimeSpan? breakLimit = null)
+        CancellationToken token, IDisposable? held = null, TimeSpan? closeLimit = null, TimeSpan? breakLimit = null, TimeSpan? startLimit = null)
     {
         var session = new ClientSession(commands, command, program, progress, held, closeLimit ?? TimeSpan.FromSeconds(5),
             breakLimit ?? TimeSpan.FromSeconds(60));
         using var waiting = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var limit = startLimit ?? StartLimit;
         try
         {
-            var first = await Task.WhenAny(session.started.Task, session.Completion, Task.Delay(Timeout.Infinite, waiting.Token));
+            var first = await Task.WhenAny(session.started.Task, session.Completion, Task.Delay(limit, waiting.Token));
             waiting.Cancel();
             if (first == session.started.Task) return session;
             token.ThrowIfCancellationRequested();
+            if (first != session.Completion)
+            {
+                string said;
+                lock (session.errors) said = string.Join(" ", session.errors);
+                throw new IOException($"Sharper's start-client did not say the EVE client started within {Describe(limit)}, so the launcher stopped it. " +
+                    "Its Sharper may be newer or older than this launcher expects." + (said.Length > 0 ? " It said: " + said[Math.Max(0, said.Length - 600)..] : ""));
+            }
             await session.Completion;
             throw new IOException("Sharper's start-client ended before the EVE client started.");
         }
@@ -115,6 +128,10 @@ internal sealed class ClientSession
             throw;
         }
     }
+
+    static string Describe(TimeSpan limit) => limit.TotalMinutes >= 1
+        ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{limit.TotalMinutes:0} minutes")
+        : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{limit.TotalSeconds:0.#} seconds");
 
     // Asks this session's client window to close, so the client saves its settings and start-client ends by itself. EVE
     // ignores that while its window is minimized, so a minimized client, or a start-client still running after the limit,

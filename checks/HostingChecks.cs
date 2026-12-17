@@ -363,6 +363,8 @@ internal static class HostingChecks
         internal readonly List<Command> Breaks = [];
         internal int CheckFailures, Killed;
         internal bool IgnoreBreaks;
+        // start-client opens the client but words its started line in a way this launcher does not know.
+        internal bool Renamed;
 
         public async Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null,
             Action<string>? error = null)
@@ -435,7 +437,8 @@ internal static class HostingChecks
             try
             {
                 say("Giving the client's AppContainer its folders.");
-                say($"Started the EVE client (process {int.MaxValue}) in its AppContainer for the world. " +
+                say(Renamed ? $"EVE client up (process {int.MaxValue}); start-client stays until the client exits."
+                    : $"Started the EVE client (process {int.MaxValue}) in its AppContainer for the world. " +
                     "start-client stays until the client exits; Ctrl+C closes the client.");
                 await WhenAny(token, self.Closed.Task, self.Break.Task);
                 if (!self.Break.Task.IsCompleted)
@@ -532,6 +535,7 @@ internal static class HostingChecks
         await ToolCommands(Directory.CreateDirectory(Path.Combine(root, "tools")).FullName);
         await Sessions(Path.Combine(root, "sessions"));
         await Clients(Directory.CreateDirectory(Path.Combine(root, "clients")).FullName);
+        await StartBound(Directory.CreateDirectory(Path.Combine(root, "start-bound")).FullName);
         if (OperatingSystem.IsWindows()) OldInstall(Path.Combine(root, "old-install"));
         if (OperatingSystem.IsWindows()) await MinimizedClose();
         if (OperatingSystem.IsWindows()) await EndsWithLauncher(root);
@@ -746,6 +750,29 @@ internal static class HostingChecks
             new Progress<string>(), default), "A start-client that fails before the client starts reports its own reason.", "must be free");
         await Throws<IOException>(() => ClientSession.Start(new FakeRunner(_ => Ok), command, program, new Progress<string>(), default),
             "A start-client that ends without starting the client is reported.", "ended before the EVE client started");
+    }
+
+    // A start-client that opens EVE but never says the started line this launcher knows (a Sharper whose wording changed)
+    // is stopped at the start limit with that reason, and world.lock and clients.lock are free again: a start cannot hold
+    // the world with no end. Without the limit the start never returns, which the 30 s bound turns into a failure.
+    static async Task StartBound(string root)
+    {
+        var link = new WorldConnectionLink("play.example", 26000, true, new string('A', 64));
+        string install = Path.Combine(root, "renamed");
+        var runner = new ClientRunner(FakeInstall(install), ClientRoute.Listener(link)) { Renamed = true };
+        var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(new FakeRunner(DockerReplies())))
+            { ClientStartLimit = TimeSpan.FromMilliseconds(300) };
+        Exception? failure = null;
+        try { await world.Join(link, default).WaitAsync(TimeSpan.FromSeconds(30)); }
+        catch (Exception error) { failure = error; }
+        Check(failure is IOException { Message: var said } && said.Contains("did not say the EVE client started within 0.3 seconds", StringComparison.Ordinal),
+            "A start-client that never says its client started is stopped at the start limit, with that reason: " + failure?.Message);
+        Check(runner.Breaks.Count == 1 && runner.Pc.Starts.Values.All(s => s.Finished.Task.IsCompleted) && !world.ClientsOpen,
+            "The start-client stopped at the start limit is closed with Ctrl+Break and ends.");
+        bool free;
+        try { using (new FileStream(Path.Combine(install, "world.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) free = true; }
+        catch (IOException) { free = false; }
+        Check(free && SetupRemoval.OpenClients(install) == null, "A start stopped at the start limit releases world.lock and clients.lock.");
     }
 
     // Whether `count` reported lines start with `start` within 5 s (start-client's lines arrive on other threads).
