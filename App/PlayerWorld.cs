@@ -437,6 +437,12 @@ internal sealed class PlayerWorld
     {
         Claim(root);
         using var operation = Lock();
+        CopyStaticCache(file);
+    }
+
+    // Callers hold the folder's lock.
+    void CopyStaticCache(string file)
+    {
         if (!File.Exists(file)) throw new FileNotFoundException("No static cache at " + file);
         PrivateAccess.Folder(WorldFolder);
         string temp = Cache + "." + Guid.NewGuid().ToString("N");
@@ -669,6 +675,12 @@ internal sealed class PlayerWorld
         mode.Validate();
         Claim(root);
         using var operation = Lock();
+        // A converted install brings the static cache the earlier launcher built; it is copied in as cache import would.
+        if (!File.Exists(Cache) && OldInstall.StaticCache(root) is { } earlier)
+        {
+            progress.Report($"Using the static cache the earlier launcher built ({Path.GetRelativePath(root, earlier)})…");
+            CopyStaticCache(earlier);
+        }
         if (!File.Exists(Cache))
             throw new InvalidOperationException("The world has no static.evescache yet. Build it (cache build) or copy one in (cache import <file>).");
         await docker.Ensure(false, token);
@@ -747,7 +759,8 @@ internal sealed class PlayerWorld
         // Built only when missing or from another source: a client found in place already had them built for its check.
         await InstallPlayerTools(token);
         if (options.StaticCache != null) ImportStaticCache(options.StaticCache);
-        else if (!File.Exists(Cache)) await BuildStaticCache(options.Sde, null, token);
+        // World setup copies in a converted install's earlier static cache, so none is built for it.
+        else if (!File.Exists(Cache) && OldInstall.StaticCache(root) == null) await BuildStaticCache(options.Sde, null, token);
         await SetupWorld(options.Mode, token);
         await ConfigureClient(options.Mode.Remote, token);
     }

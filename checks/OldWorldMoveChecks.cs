@@ -121,8 +121,32 @@ internal static class OldWorldMoveChecks
         await NewerRefused(Path.Combine(testRoot, "move-newer"));
         await SquashedHistory(Path.Combine(testRoot, "move-squashed"));
         await DockerWorld(Path.Combine(testRoot, "move-docker"));
+        await EarlierCache(Path.Combine(testRoot, "move-cache"));
         Programs(Path.Combine(testRoot, "move-programs"));
         Console.WriteLine("Passed old-world move checks.");
+    }
+
+    // A converted install whose world has no static cache yet: world setup copies in the newest one the earlier launcher
+    // built (cache import, done for the player) and keeps the old ones; with none there it still asks for one.
+    static async Task EarlierCache(string root)
+    {
+        var (install, source) = Fixture(root);
+        File.Delete(Path.Combine(install, "world", "static.evescache"));
+        string older = Path.Combine(install, "cache", "0.1.3", "static.evescache"), newer = Path.Combine(install, "cache", "3724492.1", "static.evescache");
+        File.SetLastWriteTimeUtc(older, DateTime.UtcNow.AddDays(-2));
+        Directory.CreateDirectory(Path.GetDirectoryName(newer)!);
+        File.WriteAllBytes(newer, [5, 5, 5]);
+        Check(await Setup(World(install, source, Runner(install, new()))) is null, "World setup in a converted folder without a static cache uses the earlier launcher's.");
+        Check(File.ReadAllBytes(Path.Combine(install, "world", "static.evescache")).SequenceEqual(new byte[] { 5, 5, 5 }) &&
+            File.ReadAllBytes(older).SequenceEqual(new byte[] { 9, 8, 7 }) && File.ReadAllBytes(newer).SequenceEqual(new byte[] { 5, 5, 5 }),
+            "The newest earlier static cache is copied into the world and the earlier ones stay as they were.");
+
+        (install, source) = Fixture(Path.Combine(root, "none"));
+        File.Delete(Path.Combine(install, "world", "static.evescache"));
+        File.Delete(Path.Combine(install, "cache", "0.1.3", "static.evescache"));
+        Check(await Setup(World(install, source, Runner(install, new()))) is InvalidOperationException { Message: var message } &&
+            message.StartsWith("The world has no static.evescache yet.", StringComparison.Ordinal),
+            "A converted folder without any static cache still asks for one.");
     }
 
     // The command plan, in order, before Sharper's first start; the copy's passwords travel only through the environment.

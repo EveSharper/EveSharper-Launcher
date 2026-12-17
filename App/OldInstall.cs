@@ -64,6 +64,16 @@ internal static class OldInstall
     internal static void MarkMoved(string root, DateTimeOffset when) =>
         PlayerAssets.ReplaceClientFile(Path.Combine(root, RecordFile), JsonSerializer.SerializeToUtf8Bytes(Read(root)! with { Moved = when }));
 
+    // The static cache the earlier launcher built for the client (cache\<version>\static.evescache; the newest one when it
+    // kept several), for a converted install only; null when there is none.
+    internal static string? StaticCache(string root)
+    {
+        string folder = Path.Combine(root, "cache");
+        if (Read(root) == null || !Directory.Exists(folder)) return null;
+        return Directory.EnumerateDirectories(folder).Select(version => new FileInfo(Path.Combine(version, "static.evescache")))
+            .Where(file => file.Exists).OrderByDescending(file => file.LastWriteTimeUtc).FirstOrDefault()?.FullName;
+    }
+
     // The old world's database password, from login.dat.
     internal static string DatabasePassword(string root) =>
         JsonSerializer.Deserialize<Keys>(PlayerWorld.Unprotect(File.ReadAllBytes(Path.Combine(root, "login.dat"))))?.Db
