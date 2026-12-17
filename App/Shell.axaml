@@ -245,12 +245,10 @@
                                     <Border Classes="settingGroup"><StackPanel Spacing="3">
                                         <TextBlock Classes="settingTitle" Text="Starting market"/>
                                         <ComboBox x:Name="MarketChoice" MinWidth="190" AutomationProperties.Name="Market preset" IsEnabled="False" Margin="0,3,10,3"/>
-                                        <TextBlock x:Name="MarketHint" Classes="hint" Text="Market presets and agent portraits are not available with Compose worlds yet."/>
                                     </StackPanel></Border>
                                     <Border Classes="settingGroup"><StackPanel Spacing="3">
                                         <TextBlock Classes="settingTitle" Text="Agent portraits"/>
                                         <CheckBox x:Name="InstallPortraits" IsEnabled="False" Content="Use the optional portrait pack"/>
-                                        <TextBlock Classes="hint" x:Name="PortraitHint" Text="Market presets and agent portraits are not available with Compose worlds yet."/>
                                     </StackPanel></Border>
                                 </StackPanel>
                             </TabItem>
