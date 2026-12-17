@@ -100,9 +100,10 @@ internal static class OldInstallChecks
         Check(!world.ClientInstalled, "Fixture: the old install is not yet this launcher's.");
 
         Check(world.AdoptOldInstall(), "The first start converts an install the released launcher made.");
-        Check(SetupRemoval.Claimed(root) && File.ReadAllText(Path.Combine(root, SetupRemoval.MarkerFile)) == SetupRemoval.Marker, "The converted folder is this launcher's.");
+        Check(SetupRemoval.Claimed(root) && !SetupRemoval.Marked(root) && OldInstall.Is(root),
+            "The converted folder is this launcher's and keeps the released launcher's marker, so the released launcher still opens it.");
         var after = Files(root);
-        Check(Same(before, after, SetupRemoval.MarkerFile), "Every file of the old install is kept byte for byte: database, logins, caches, client, settings.");
+        Check(Same(before, after), "Every file of the old install is kept byte for byte: marker, database, logins, caches, client, settings.");
         Check(world.KnownAccounts.SequenceEqual(["pilot", "station-supply"]), "The account list is kept.");
         Check(world.HasPassword("station-supply") && world.RevealPassword("station-supply") == "Station-1!", "A saved account password still reveals.");
         Check(world.HasPassword("pilot") && world.RevealPassword("pilot") == Game, "The first pilot's password from login.dat is saved where this launcher reads it.");
@@ -123,6 +124,14 @@ internal static class OldInstallChecks
         PlayerWorld.InspectFolder(root);
         PlayerWorld.Claim(root);
         Check(Unchanged(converted, root), "A second start and a later claim change no file.");
+
+        // Only a change the released launcher could not follow (a removal, or the world moved and ready) marks the folder
+        // as this launcher's alone; the released launcher then refuses it rather than host a copy that diverged.
+        OldInstall.Commit(root);
+        Check(SetupRemoval.Marked(root) && !OldInstall.Is(root) && !OldInstall.Converted(root) && world.ClientInstalled && !world.AdoptOldInstall(),
+            "A committed folder is this launcher's alone and converts nothing again.");
+        OldInstall.Commit(root);
+        Check(SetupRemoval.Marked(root), "Committing again changes nothing.");
     }
 
     // A world with the owner identity and no saved roster: the owner keeps its password and the first account shows.
@@ -131,11 +140,15 @@ internal static class OldInstallChecks
         OldWorld(root, ownerIdentity: true, accountList: false);
         var before = Files(root);
         PlayerWorld.Claim(root);
-        Check(SetupRemoval.Claimed(root) && Same(before, Files(root), SetupRemoval.MarkerFile), "Claiming an old install converts it and keeps its files.");
+        Check(SetupRemoval.Claimed(root) && OldInstall.Is(root) && Same(before, Files(root)), "Claiming an old install converts it and keeps its files, its marker too.");
         var world = new PlayerWorld(root, new Progress<string>());
         Check(Reveal(Path.Combine(root, "owner.dat")) == Game, "The world owner's identity keeps its password.");
         Check(world.KnownAccounts.SequenceEqual(["pilot"]), "A ready world without a saved roster still shows its first account.");
         Check(!world.HasPassword("pilot"), "Accounts after the owner identity keep only the passwords that were saved.");
+
+        // A removal changes what the released launcher uses, so it marks the folder as this launcher's alone first.
+        SetupRemoval.Remove(root, SetupRemoval.Parts.Client);
+        Check(SetupRemoval.Marked(root) && !OldInstall.Is(root) && SetupRemoval.Removed(root, false), "A removal in a converted folder makes it this launcher's alone.");
     }
 
     // Conversions that cannot finish leave every old record as it was and say why.
@@ -213,6 +226,9 @@ internal static class OldInstallChecks
                 Directory.CreateDirectory(Path.GetDirectoryName(file)!);
                 File.WriteAllText(file, "");
             }
+            world.ReleaseOldContainer().GetAwaiter().GetResult();
+            Check(Has(client, old) && runner.Ran.Count == 0, "While the released launcher still uses the folder, its container keeps its grants.");
+            OldInstall.Commit(root);
             world.ReleaseOldContainer().GetAwaiter().GetResult();
             Check(revokes.SequenceEqual([true]) && runner.Ran.Single().Arguments.Skip(1).SequenceEqual(["start-client", client, "--revoke"]),
                 "start-client --revoke runs once, while the old grants are still there, before they are taken back.");

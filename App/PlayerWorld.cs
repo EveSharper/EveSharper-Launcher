@@ -320,7 +320,8 @@ internal sealed class PlayerWorld
     // for the first client start, which builds the tools before it.
     async Task ReleaseOldContainer(bool revoked, CancellationToken token)
     {
-        if (!SupportsLocalPlay || !SetupRemoval.Claimed(root) || File.Exists(Path.Combine(root, OldClientContainer.DoneFile))) return;
+        // A folder the released launcher still uses keeps its container's grants until it is this launcher's alone.
+        if (!SupportsLocalPlay || !SetupRemoval.Marked(root) || File.Exists(Path.Combine(root, OldClientContainer.DoneFile))) return;
         if (!revoked && File.Exists(OldClientContainer.StartClientRecord(Client)))
         {
             if (!CanRevoke) return;
@@ -379,6 +380,9 @@ internal sealed class PlayerWorld
             }
             await commands.Checked(stack.PrepareStore(env), "Sharper's prepare-store", token, Progress);
             await PrepareOwner(stack, env, token);
+            // The world is ready here: a converted folder becomes this launcher's alone before the move is final, so
+            // the released launcher never hosts the old copy beside the moved one.
+            OldInstall.Commit(root);
             move?.Commit();
         }
         catch (Exception error) when (moved && OldInstall.PendingMove(root) != null)
@@ -703,8 +707,8 @@ internal sealed class PlayerWorld
         {
             string text = File.ReadAllText(marker);
             // An install from the earlier launcher is converted on its first start here; this only checks that it can be.
-            if (text == OldInstall.Format) { OldInstall.Check(root); return; }
-            if (text != SetupRemoval.Marker) throw new IOException("This installation uses an unknown world format.");
+            if (text == OldInstall.Format && !OldInstall.Converted(root)) { OldInstall.Check(root); return; }
+            if (!SetupRemoval.Claimed(root)) throw new IOException("This installation uses an unknown world format.");
             string client = Path.Combine(root, "client");
             if (Directory.Exists(client) && !PlayerAssets.MatchesBuild(client) && !PlayerAssets.CanRepairMissingBuild(root, client))
                 throw new IOException("This installation has an incomplete or different EVE client. Choose another folder to keep these files.");

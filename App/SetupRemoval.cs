@@ -10,7 +10,11 @@ internal static class SetupRemoval
 
     static string RemovedMarker(string root, bool server) => Path.Combine(root, server ? ".server-removed" : ".client-removed");
     static string Pending(string root) => Path.Combine(root, ".removal-pending.json");
-    internal static bool Claimed(string root) => File.Exists(Path.Combine(root, MarkerFile)) &&
+    // This launcher's folder: marked as its own, or converted from the released launcher's and not yet committed
+    // (OldInstall.Commit), which both launchers still use.
+    internal static bool Claimed(string root) => Marked(root) || OldInstall.Converted(root);
+    // Marked as this launcher's alone; the released launcher refuses the folder.
+    internal static bool Marked(string root) => File.Exists(Path.Combine(root, MarkerFile)) &&
         File.ReadAllText(Path.Combine(root, MarkerFile)) == Marker;
     internal static bool Removed(string root, bool server) => File.Exists(RemovedMarker(root, server)) || File.Exists(Pending(root));
     internal static bool PendingRemoval(string root) => File.Exists(Pending(root));
@@ -137,6 +141,8 @@ internal static class SetupRemoval
         }
         string backup = Local(Path.Combine("Removed setups", plan.Id.ToString("N")));
         var moves = names.Select(part => (From: Local(part), To: Local(Path.Combine(backup, part)))).ToArray();
+        // A removal changes what the released launcher uses, so a converted folder becomes this launcher's alone first.
+        OldInstall.Commit(root);
         Directory.CreateDirectory(backup);
         if (!resume) PlayerAssets.ReplaceClientFile(pending, JsonSerializer.SerializeToUtf8Bytes(plan));
         foreach (var (from,to) in moves)

@@ -105,9 +105,11 @@ internal static class OldWorldMoveChecks
         catch (Exception error) { return error; }
     }
 
-    // Every file the old world kept, unchanged; only the converted record and this launcher's own folders may differ.
+    // Every file the old world kept, unchanged; only the converted record, the marker (checked on its own) and this
+    // launcher's own folders may differ.
     static bool OldFilesKept(Dictionary<string, byte[]> before, string install) =>
-        before.Where(pair => !pair.Key.Equals(OldInstall.RecordFile, StringComparison.OrdinalIgnoreCase) && !pair.Key.StartsWith("world" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        before.Where(pair => !pair.Key.Equals(OldInstall.RecordFile, StringComparison.OrdinalIgnoreCase) &&
+            !pair.Key.Equals(SetupRemoval.MarkerFile, StringComparison.OrdinalIgnoreCase) && !pair.Key.StartsWith("world" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             .All(pair => File.Exists(Path.Combine(install, pair.Key)) && File.ReadAllBytes(Path.Combine(install, pair.Key)).AsSpan().SequenceEqual(pair.Value));
 
     internal static async Task Run(string testRoot)
@@ -133,7 +135,9 @@ internal static class OldWorldMoveChecks
         var before = OldInstallChecks.Files(install);
         var runner = Runner(install, new());
         var world = World(install, source, runner);
+        Check(OldInstall.Is(install) && !SetupRemoval.Marked(install), "Fixture: the converted folder keeps the released launcher's marker.");
         Check(await Setup(world) is null, "World setup in a converted folder moves the old world.");
+        Check(SetupRemoval.Marked(install) && !OldInstall.Is(install), "Once the moved world is ready the folder is this launcher's alone; the released launcher refuses it.");
         var ran = runner.Ran;
         int At(Func<Command, bool> match, string what) => ran.FindIndex(c => match(c)) is int i and >= 0 ? i : throw new Exception("The move ran " + what + ".");
         int[] order =
@@ -208,6 +212,7 @@ internal static class OldWorldMoveChecks
             !File.Exists(Path.Combine(install, SetupRemoval.ReadyFile)), "A failed move leaves the new world empty.");
         Check(OldFilesKept(before, install) && OldInstall.PendingMove(install) != null && NoMoveLeft(install),
             "A failed move leaves the old world as it was, still to move.");
+        Check(OldInstall.Is(install) && !SetupRemoval.Marked(install), "After a failed move the released launcher still opens and hosts the folder.");
 
         // A store the move did not make is kept, and the move says why it stopped before restoring anything.
         string store = Path.Combine(install, "world", "player.store");
@@ -258,6 +263,7 @@ internal static class OldWorldMoveChecks
         Check(Ran(runner, $"DROP DATABASE IF EXISTS {restored} WITH (FORCE)") && !File.Exists(Path.Combine(install, "world", "player.store")) &&
             !Directory.Exists(Path.Combine(install, "world", "player.store.portraits")) && NoMoveLeft(install), "The moved copy is taken back.");
         Check(OldInstall.PendingMove(install) != null && !File.Exists(Path.Combine(install, SetupRemoval.ReadyFile)), "The move is not recorded and the world is not set up.");
+        Check(OldInstall.Is(install) && !SetupRemoval.Marked(install), "A setup that fails after the move leaves the folder to the released launcher as before.");
     }
 
     // A database newer than the image's pg_dump is refused before anything is copied, and the old server stops again.

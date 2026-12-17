@@ -9,12 +9,16 @@ namespace EveSharper.Launcher;
 // folder (pgdata, player.store, login.dat), the client, the accounts and their saved passwords. The first start of this
 // launcher on such a folder converts the launcher's own records in place: the folder, its name and the client stay where
 // they are, nothing is copied or moved, and every old file is kept. The records the old launcher kept differently are
-// written in this launcher's form (the first pilot's password, the world owner's password, the account list), the old
-// world's database is recorded, and the folder is marked as this launcher's last, so a conversion that cannot finish
-// takes back what it wrote and leaves the old records as they were. The old launcher's container permissions on the
-// client are taken back afterwards, after start-client's own kept grant (PlayerWorld.ReleaseOldContainer). The old
-// world itself moves into the new world's database when the player first sets up hosting here (OldWorldMove); its old
-// files stay until the player removes them, the old runtime in support-v1 too: this launcher runs its own runtime.
+// written in this launcher's form (the first pilot's password, the world owner's password, the account list) and the
+// old world's database is recorded last (earlier-world.json), so a conversion that cannot finish takes back what it
+// wrote and leaves the old records as they were. The folder keeps the released launcher's marker, which ignores these
+// files, so the released launcher still opens and hosts the world as before. Only once this launcher changes what the
+// released launcher uses (Commit: the world moved and ready here, or a removal) is the folder marked as this launcher's;
+// the released launcher then refuses it ("This installation uses an unknown world format."), so the two never host
+// diverging copies of one world. The old launcher's container permissions on the client are taken back afterwards,
+// after start-client's own kept grant (PlayerWorld.ReleaseOldContainer). The old world itself moves into the new world's
+// database when the player first sets up hosting here (OldWorldMove); its old files stay until the player removes them,
+// the old runtime in support-v1 too: this launcher runs its own runtime.
 internal static class OldInstall
 {
     internal const string Format = "EveSharper world 1", RecordFile = "earlier-world.json";
@@ -34,6 +38,16 @@ internal static class OldInstall
     {
         string marker = Path.Combine(root, SetupRemoval.MarkerFile);
         return File.Exists(marker) && File.ReadAllText(marker) == Format;
+    }
+
+    // Converted, still with the released launcher's marker: this launcher's to use, and the released launcher's still.
+    internal static bool Converted(string root) => Is(root) && File.Exists(Path.Combine(root, RecordFile));
+
+    // Marks a converted folder as this launcher's, at the first change the released launcher could not follow. From
+    // here the released launcher refuses the folder as an unknown world format.
+    internal static void Commit(string root)
+    {
+        if (Converted(root)) PlayerAssets.ReplaceClientFile(Path.Combine(root, SetupRemoval.MarkerFile), Encoding.ASCII.GetBytes(SetupRemoval.Marker));
     }
 
     // The converted install's record of the old world, or null for a folder this launcher made.
@@ -123,8 +137,6 @@ internal static class OldInstall
         }
 
         var writes = new List<(string, byte[])>();
-        if (!File.Exists(Path.Combine(root, RecordFile)))
-            writes.Add((Path.Combine(root, RecordFile), JsonSerializer.SerializeToUtf8Bytes(new Record(Format, database, accounts))));
         if (writeAccounts) writes.Add((accountsPath, JsonSerializer.SerializeToUtf8Bytes(accounts)));
         if (keys != null)
         {
@@ -137,6 +149,9 @@ internal static class OldInstall
             if (!File.Exists(Path.Combine(root, "account-setup-v2")) && !File.Exists(pilot))
                 writes.Add((pilot, PlayerWorld.Protect(keys.Game)));
         }
+        // The record goes last: it is what makes the folder converted (Converted), so a start that stops before it converts again.
+        if (!File.Exists(Path.Combine(root, RecordFile)))
+            writes.Add((Path.Combine(root, RecordFile), JsonSerializer.SerializeToUtf8Bytes(new Record(Format, database, accounts))));
         return writes;
     }
 
@@ -149,11 +164,12 @@ internal static class OldInstall
         throw new InvalidDataException("Unknown database mode.");
     }
 
-    // Converts the install once; false when the folder is not an old install (a second start converts nothing).
+    // Converts the install once; false when the folder is not an old install or is converted already (a second start
+    // converts nothing). The folder keeps the released launcher's marker until Commit.
     internal static bool Adopt(string root, IProgress<string>? progress = null)
     {
         root = Path.GetFullPath(root);
-        if (!Is(root)) return false;
+        if (!Is(root) || Converted(root)) return false;
         string lockPath = Path.Combine(root, "world.lock");
         bool lockExisted = File.Exists(lockPath);
         FileStream held;
@@ -168,19 +184,17 @@ internal static class OldInstall
         {
             using (held)
             {
-                if (!Is(root)) return false;
+                if (!Is(root) || Converted(root)) return false;
                 try
                 {
+                    // The record, written last, completes the conversion: until it exists a start converts again from the old records.
                     foreach (var (path, bytes) in Plan(root))
                     {
                         string folder = Path.GetDirectoryName(path)!;
                         if (!Directory.Exists(folder)) { Directory.CreateDirectory(folder); folders.Add(folder); }
                         PlayerAssets.ReplaceClientFile(path, bytes);
                         written.Add(path);
-                    }
-                    // The commit: until the marker says this launcher's format, a start converts again from the old records.
-                    PlayerAssets.ReplaceClientFile(Path.Combine(root, SetupRemoval.MarkerFile), Encoding.ASCII.GetBytes(SetupRemoval.Marker));
-                }
+                    }                }
                 catch (Exception error)
                 {
                     foreach (string path in Enumerable.Reverse(written)) File.Delete(path);
