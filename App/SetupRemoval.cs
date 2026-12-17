@@ -7,6 +7,8 @@ namespace EveSharper.Launcher;
 internal static class SetupRemoval
 {
     internal const string MarkerFile = ".evesharper-world", Marker = "EveSharper world 2", ReadyFile = "world-ready";
+    // Where a removal sets the removed parts aside before they go to the Recycle Bin.
+    internal const string RemovedFolder = "Removed setups";
 
     static string RemovedMarker(string root, bool server) => Path.Combine(root, server ? ".server-removed" : ".client-removed");
     static string Pending(string root) => Path.Combine(root, ".removal-pending.json");
@@ -80,8 +82,9 @@ internal static class SetupRemoval
         PlayerAssets.CheckClientPath(root, path);
         if (!File.Exists(path)) return null;
         var plan = JsonSerializer.Deserialize<Removal>(File.ReadAllBytes(path));
-        if (plan == null || plan.Id == Guid.Empty || plan.ClientFolder is not ("." or "client" or "EVE Online - 3724492") ||
-            plan.Selection() == Parts.None) throw new InvalidDataException("This installation’s pending removal record is invalid.");
+        // The client folder is the launcher's own, an earlier launcher's, or one the player already had inside the folder.
+        if (plan == null || plan.Id == Guid.Empty || plan.ClientFolder is null || Path.IsPathRooted(plan.ClientFolder) ||
+            plan.ClientFolder.Split('\\', '/').Any(part => part is "" or "..") || plan.Selection() == Parts.None) throw new InvalidDataException("This installation’s pending removal record is invalid.");
         return plan;
     }
 
@@ -174,9 +177,9 @@ internal static class SetupRemoval
             // Moving these known game trees also works when the original client was unpacked directly in the root.
             foreach (string name in new[] { "index_tranquility.txt", "index_singularity.txt", "ResFiles", "tq" })
                 names.Add(Path.Combine(plan.ClientFolder, name));
-            names.AddRange(["client-profile", "client-installed"]);
+            names.AddRange(["client-profile", "client-installed", ClientFinder.RecordFile]);
         }
-        string backup = Local(Path.Combine("Removed setups", plan.Id.ToString("N")));
+        string backup = Local(Path.Combine(RemovedFolder, plan.Id.ToString("N")));
         var moves = names.Select(part => (From: Local(part), To: Local(Path.Combine(backup, part)))).ToArray();
         Directory.CreateDirectory(backup);
         if (!resume) PlayerAssets.ReplaceClientFile(pending, JsonSerializer.SerializeToUtf8Bytes(plan));

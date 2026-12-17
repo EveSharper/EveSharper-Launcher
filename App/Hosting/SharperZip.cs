@@ -19,9 +19,11 @@ internal sealed record SharperZip(string File, string Sha256, string? Commit, Da
 
     internal string Name => Path.GetFileName(File);
 
-    // The zips in a folder, other than the EVE client and static data downloads the launcher keeps there.
+    // The zips in a folder, other than the EVE client and static data downloads the launcher keeps there and a client archive
+    // under another name (the client archive's size; ClientFinder checks it).
     internal static string[] In(string folder) => !Directory.Exists(folder) ? []
-        : new DirectoryInfo(folder).EnumerateFiles("*.zip").Where(file => !IsDownload(file.Name)).Select(file => file.FullName)
+        : new DirectoryInfo(folder).EnumerateFiles("*.zip").Where(file => !IsDownload(file.Name) && file.Length != PlayerAssets.Client.Bytes)
+            .Select(file => file.FullName)
             .Order(StringComparer.OrdinalIgnoreCase).ToArray();
 
     static bool IsDownload(string name) => name.Equals(PlayerAssets.Client.Name, StringComparison.OrdinalIgnoreCase) ||

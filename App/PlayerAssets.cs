@@ -50,8 +50,7 @@ internal static class PlayerAssets
         if (File.Exists(path))
         {
             progress.Report($"Verifying {archive.Name}…");
-            using var input = File.OpenRead(path);
-            if (input.Length != archive.Bytes || !Convert.ToHexString(await SHA256.HashDataAsync(input, token)).Equals(archive.Sha256))
+            if (!await Matches(archive, path, token))
                 throw new InvalidDataException($"The existing {archive.Name} does not match the pinned download.");
             return path;
         }
@@ -61,8 +60,18 @@ internal static class PlayerAssets
         return cached;
     }
 
+    // A file holds the archive: its exact size and pinned SHA-256, whatever its name.
+    internal static async Task<bool> Matches(Archive archive, string path, CancellationToken token)
+    {
+        using var input = File.OpenRead(path);
+        return input.Length == archive.Bytes && Convert.ToHexString(await SHA256.HashDataAsync(input, token)).Equals(archive.Sha256, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // The client folder of an install folder: a client the player already had there and the launcher uses in place (recorded
+    // by ClientFinder), else the launcher's own client folder or one an earlier launcher used.
     internal static string ClientIn(string root)
     {
+        if (ClientFinder.Recorded(root) is { } found && MatchesBuild(found)) return found;
         foreach (var name in new[] { "client", "EVE Online - 3724492", "." })
         {
             string path = Path.GetFullPath(Path.Combine(root, name));
@@ -70,35 +79,42 @@ internal static class PlayerAssets
         }
         return Path.Combine(root, "client");
     }
-    internal static bool HasClient(string folder)
-    {
-        string tq = Path.Combine(folder, "tq");
-        return MatchesBuild(folder) && File.Exists(Path.Combine(tq,"bin64","exefile.exe")) &&
-            File.Exists(Path.Combine(tq,"bin64","blue.dll")) && File.Exists(Path.Combine(tq,"bin64","cacert.pem")) &&
-            File.Exists(Path.Combine(tq,"bin64","launchdarkly_stackless_client_sdk.pyd")) &&
-            File.Exists(Path.Combine(tq,"bin64","packages","certifi","cacert.pem")) && File.Exists(Path.Combine(tq,"code.ccp")) && File.Exists(Path.Combine(folder,"index_tranquility.txt")) &&
-            Directory.Exists(Path.Combine(folder,"ResFiles"));
-    }
+
+    // The files every client of the build holds, relative to its folder; ResFiles is a folder.
+    static readonly string[] Needed = [@"tq\bin64\exefile.exe", @"tq\bin64\blue.dll", @"tq\bin64\cacert.pem",
+        @"tq\bin64\launchdarkly_stackless_client_sdk.pyd", @"tq\bin64\packages\certifi\cacert.pem", @"tq\code.ccp", "index_tranquility.txt", "ResFiles"];
+    // The needed files a client folder lacks.
+    internal static IReadOnlyList<string> MissingFiles(string folder) => Needed.Select(name => name.Replace('\\', Path.DirectorySeparatorChar))
+        .Where(name => name == "ResFiles" ? !Directory.Exists(Path.Combine(folder, name)) : !File.Exists(Path.Combine(folder, name))).ToList();
+
+    internal static bool HasClient(string folder) => MatchesBuild(folder) && MissingFiles(folder).Count == 0;
 
     internal static bool CanRepairMissingBuild(string root, string client) =>
         SetupRemoval.Claimed(root) && !File.Exists(Path.Combine(client, "tq", "start.ini")) &&
         (SetupRemoval.Removed(root, false) || SetupRemoval.HasServer(root) || File.Exists(Path.Combine(root, "client-installed")));
 
-    internal static bool MatchesBuild(string folder)
+    internal static bool MatchesBuild(string folder) => BuildOf(folder) == "3724492";
+
+    // The build a client folder's tq\start.ini names, or null when it names none.
+    internal static string? BuildOf(string folder)
     {
         string ini = Path.Combine(folder,"tq","start.ini");
         CheckClientPath(folder, ini);
-        if (!File.Exists(ini)) return false;
-        return new FileInfo(ini).Length < 65536 && File.ReadLines(ini).Any(line => line.Split('=', 2, StringSplitOptions.TrimEntries) is [var key, "3724492"] &&
-            key.Equals("build", StringComparison.OrdinalIgnoreCase));
+        if (!File.Exists(ini) || new FileInfo(ini).Length >= 65536) return null;
+        return File.ReadLines(ini).Select(line => line.Split('=', 2, StringSplitOptions.TrimEntries))
+            .FirstOrDefault(pair => pair is [var key, _] && key.Equals("build", StringComparison.OrdinalIgnoreCase))?[1];
     }
 
-    public static void CheckInstallSpace(string world, string? sources, bool clientOnly = false)
+    // A client or client archive found in the install folder is used in place or named, never downloaded, so it needs no
+    // room here; unpacking a found archive checks the room its files take.
+    public static void CheckInstallSpace(string world, string? sources, bool clientOnly = false, Archive? client = null)
     {
+        client ??= Client;
         if (HasClient(ClientIn(world))) return;
-        long bytes = MatchesBuild(ClientIn(world)) || CanRepairMissingBuild(world, ClientIn(world)) ? 0 : 52_452_111_953; // Expanded size of the pinned client archive.
-        foreach (var archive in clientOnly ? new[] { Client } : new[] { Client, Sde })
-            if (!File.Exists(Path.Combine(world, "downloads", archive.Name)) &&
+        bool found = ClientFinder.Scan(world, client).Paths.Any();
+        long bytes = found || MatchesBuild(ClientIn(world)) || CanRepairMissingBuild(world, ClientIn(world)) ? 0 : 52_452_111_953; // Expanded size of the pinned client archive.
+        foreach (var archive in clientOnly ? new[] { client } : new[] { client, Sde })
+            if (!(found && archive == client) && !File.Exists(Path.Combine(world, "downloads", archive.Name)) &&
                 (sources == null || !File.Exists(Path.Combine(sources, archive.Name))))
                 bytes += archive.Bytes - ArchiveDownload.OnDisk(Path.Combine(world, "downloads", archive.Name));
         RequireSpace(world, bytes);

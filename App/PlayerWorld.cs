@@ -466,18 +466,70 @@ internal sealed class PlayerWorld
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         Claim(root);
         using var operation = Lock();
-        PlayerAssets.CheckInstallSpace(root, root, clientOnly: true);
+        PlayerAssets.CheckInstallSpace(root, root, clientOnly: true, ClientArchive);
         await EnsureSupport(token);
         await EnsureClient(token);
         SetupRemoval.Installed(root, false);
     }
 
+    // The pinned client archive; checks use a small one.
+    internal PlayerAssets.Archive ClientArchive { get; init; } = PlayerAssets.Client;
+
+    // A client the player already put in the install folder is used, never downloaded again: an unpacked client folder in
+    // place (no copy, no move) once Sharper's check-dev-client passes it, else a client archive under any name once its
+    // SHA-256 matches, unpacked. A client found but not usable (another build, missing or changed files, an archive with
+    // other contents) is named and nothing is downloaded; only a folder holding no client downloads it. Callers hold the
+    // folder's lock.
     async Task EnsureClient(CancellationToken token)
     {
         if (PlayerAssets.HasClient(Client)) return;
-        string zip = await PlayerAssets.Obtain(PlayerAssets.Client, Downloads, root, progress, token);
-        await Task.Run(() => PlayerAssets.ExtractClient(zip, Client, progress, token, PlayerAssets.CanRepairMissingBuild(root, Client)), token);
-        if (!PlayerAssets.HasClient(Client)) throw new InvalidDataException("The selected installation is missing files for EVE build 3724492.");
+        progress.Report("Looking for an EVE client already in this folder…");
+        var found = await Task.Run(() => ClientFinder.Scan(root, ClientArchive), token);
+        var problems = new List<string>();
+        if (found.Clients.Count != 0) await EnsureNativeTools(token);
+        foreach (string folder in found.Clients)
+        {
+            string name = ClientFinder.Relative(root, folder);
+            if (PlayerAssets.MissingFiles(folder) is { Count: > 0 } missing)
+            {
+                problems.Add($"{name} is missing {string.Join(", ", missing)}.");
+                continue;
+            }
+            progress.Report($"Checking the EVE client in {name}…");
+            try { await PrepareClient(folder, false, token); }
+            catch (Exception error) when (error is InvalidDataException or IOException)
+            {
+                problems.Add($"{name}: {error.Message}");
+                continue;
+            }
+            ClientFinder.Record(root, folder);
+            progress.Report($"Using the EVE client found in {name}.");
+            return;
+        }
+        problems.AddRange(found.Rejected.Select(rejected => rejected.Reason));
+        foreach (string archive in found.Archives)
+        {
+            string name = ClientFinder.Relative(root, archive);
+            progress.Report($"Checking {name}…");
+            if (!await PlayerAssets.Matches(ClientArchive, archive, token))
+            {
+                problems.Add($"{name} has the EVE client archive's size but other contents (its SHA-256 differs).");
+                continue;
+            }
+            progress.Report($"Using the EVE client archive found in {name}.");
+            await Extract(archive);
+            return;
+        }
+        if (problems.Count != 0)
+            throw new InvalidDataException("The EVE client in this folder cannot be used, so nothing was downloaded. " + string.Join(" ", problems) +
+                " Replace or remove these files, then try again.");
+        await Extract(await PlayerAssets.Obtain(ClientArchive, Downloads, root, progress, token));
+
+        async Task Extract(string zip)
+        {
+            await Task.Run(() => PlayerAssets.ExtractClient(zip, Client, progress, token, PlayerAssets.CanRepairMissingBuild(root, Client)), token);
+            if (!PlayerAssets.HasClient(Client)) throw new InvalidDataException("The selected installation is missing files for EVE build 3724492.");
+        }
     }
 
     // Points the client at start-client's relay with Sharper's configure-client (remote: a player listener).
@@ -486,25 +538,26 @@ internal sealed class PlayerWorld
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         Claim(root);
         using var operation = Lock();
-        await PrepareClient(remote, token);
+        await PrepareClient(Client, remote, token);
     }
 
-    // configure-client, then check-dev-client; a client an earlier launcher or Sharper's legacy setup-client changed is
-    // put back with restore-client and configured again, and must then pass. Callers hold the folder's lock.
-    async Task PrepareClient(bool remote, CancellationToken token)
+    // configure-client, then check-dev-client, which checks the client's files against its build's whole manifest; a
+    // client an earlier launcher or Sharper's legacy setup-client changed is put back with restore-client and configured
+    // again, and must then pass. Callers hold the folder's lock.
+    async Task PrepareClient(string client, bool remote, CancellationToken token)
     {
-        if (!PlayerAssets.HasClient(Client)) throw new InvalidOperationException("Install the EVE client first.");
+        if (!PlayerAssets.HasClient(client)) throw new InvalidOperationException("Install the EVE client first.");
         await EnsureNativeTools(token);
         try
         {
-            await Tools.ConfigureClient(Client, remote, token);
-            if (await Tools.CheckClient(Client, token) is null) return;
+            await Tools.ConfigureClient(client, remote, token);
+            if (await Tools.CheckClient(client, token) is null) return;
         }
         catch (IOException) { }
         progress.Report("Restoring the EVE client's own files…");
-        await Tools.RestoreClient(Client, progress, token);
-        await Tools.ConfigureClient(Client, remote, token);
-        if (await Tools.CheckClient(Client, token) is { } reasons)
+        await Tools.RestoreClient(client, progress, token);
+        await Tools.ConfigureClient(client, remote, token);
+        if (await Tools.CheckClient(client, token) is { } reasons)
             throw new InvalidDataException("Sharper's check-dev-client still refuses this EVE client after restore-client. " + reasons);
     }
 
@@ -650,7 +703,8 @@ internal sealed class PlayerWorld
         await FetchSource(token);
         await InstallClient(token);
         await BuildImage(token);
-        await BuildTools(token);
+        // Built only when missing or from another source: a client found in place already had them built for its check.
+        await InstallPlayerTools(token);
         if (options.StaticCache != null) ImportStaticCache(options.StaticCache);
         else if (!File.Exists(Cache)) await BuildStaticCache(options.Sde, null, token);
         await SetupWorld(options.Mode, token);
@@ -747,7 +801,7 @@ internal sealed class PlayerWorld
             {
                 await EnsureNativeTools(token);
                 await ReleaseOldContainer(token);
-                await PrepareClient(route.Remote, token);
+                await PrepareClient(Client, route.Remote, token);
             }
             else await EnsureNativeTools(token);
             (int slot, slotLock) = TakeSlot();
@@ -1016,12 +1070,18 @@ internal sealed class PlayerWorld
     }
 
     // What a folder that is not an installation yet holds besides what a new install may start from: the launcher's own
-    // program file, Sharper source zips, and the EVE client and static data downloads with their folders. A link is refused.
+    // program file, Sharper source zips, the EVE client and static data downloads with their folders, and a folder holding
+    // an EVE client or client archive the player already had (at any depth; a wrong one is named when the client is
+    // installed). A link is refused.
     static string[] OtherFiles(string root)
     {
         var others = new List<string>();
+        HashSet<string>? holding = null;
         foreach (var entry in new DirectoryInfo(root).EnumerateFileSystemInfos())
         {
+            if (entry is DirectoryInfo && (entry.Attributes & FileAttributes.ReparsePoint) == 0 &&
+                (holding ??= ClientFinder.Scan(root).Paths.Select(path => ClientFinder.Relative(root, path).Split(Path.DirectorySeparatorChar)[0])
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase)).Contains(entry.Name)) continue;
             if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException($"This folder contains a link ({entry.Name}). Choose an empty folder or an existing EveSharper installation.");
             if (entry is FileInfo && (entry.Name.Equals(PlayerAssets.Client.Name, StringComparison.OrdinalIgnoreCase) ||
                 entry.Name.Equals(PlayerAssets.Sde.Name, StringComparison.OrdinalIgnoreCase) || IsLauncher(root, entry.Name) ||
