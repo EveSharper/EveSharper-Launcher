@@ -27,7 +27,7 @@ Worlds made by the earlier package-based launcher are not converted: the launche
 
 ## Sharing and connecting
 
-**Settings → Hosted → Allow other players on my home network** sets the world up as a remote world that publishes only its player port (26000); this PC then plays through the same player connection as everyone else. With **Encrypt player connections**, select a PEM certificate and key, or leave both unset and Sharper generates one. Neither the launcher nor Sharper creates firewall rules.
+**Settings → Hosted → Allow other players on my home network** sets the world up as a remote world that publishes only its player port (26000); this PC then plays through the same player connection as everyone else. The setting shows how the world is set up, also when the command line set it up; **Play** runs world setup again only after you change it here. With **Encrypt player connections**, select a PEM certificate and key, or leave both unset and Sharper generates one. Neither the launcher nor Sharper creates firewall rules.
 
 **Connect to a server** installs EVE and Sharper's tools and takes the host's address and port (default 26000) or an `evesharper://` link. **Require TLS** is on by default; a link's pin is checked against the server's key. Connect needs no Docker: the tools are built from Sharper's source with the pinned SDK, and the client starts with `start-client --remote`, which carries chat, the game, images and the gateway through the host's player port. While clients run from a Connect folder, a `connect` from another launcher window or command line to the same server opens one more client; other actions on that folder are refused until EVE closes.
 
@@ -37,7 +37,7 @@ Worlds made by the earlier package-based launcher are not converted: the launche
 
 ## Command line
 
-Every action is also a command. The launcher is a window app: from PowerShell use `EveSharper.Launcher.exe <command> | Out-Host` to wait and see the exit code; cmd scripts and Git Bash wait on their own. Progress goes to standard error, results to standard output. Exit codes: 0 done, 1 failed, 2 usage error.
+Every action is also a command. The launcher is a window app: from PowerShell use `EveSharper.Launcher.exe <command> | Out-Host` to wait and see the exit code, and Ctrl+C still reaches the command; cmd scripts and Git Bash wait on their own. Progress goes to standard error, results to standard output. Exit codes: 0 done, 1 failed, 2 usage error.
 
 ```
 EveSharper.Launcher [--folder <install folder>] [--support-zip <player-support.zip>] <command>

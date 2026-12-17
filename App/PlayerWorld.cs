@@ -30,6 +30,17 @@ internal sealed record WorldMode(string Mode, string Listen, string? Address = n
     internal static WorldMode Local(string? bind = null) => new("local", bind ?? LocalAddress);
     internal bool Remote => Mode != "local";
 
+    // How world-setup last shared the world, read back from its sharper.env, which is the one record of it that the
+    // window and the command line share: the window shows it and Play keeps it unless the player changes it there. It
+    // names who reaches the world, not the certificate, which stays as world-setup left it.
+    internal static WorldMode Saved(SharperEnv env)
+    {
+        if (env.Mode == "local") return Local(env.Bind);
+        var link = WorldConnectionLink.Parse(env.Connection ?? "") ?? throw new InvalidDataException("sharper.env has no valid player connection link.");
+        return new(link.Tls ? "remote-tls" : "remote-plaintext", env.Bind ?? link.Address, link.Address,
+            int.TryParse(env.PlayerPort, out int port) ? port : link.Port);
+    }
+
     // The address a shared world listens on when none is named, as the window does: the address players enter when it is
     // one of this PC's network addresses, else this PC's only network address; null when that cannot be told.
     internal static string? DefaultListen(string? address, IReadOnlyCollection<IPAddress> network) =>
@@ -132,6 +143,8 @@ internal sealed class PlayerWorld
     internal bool Configured => File.Exists(Path.Combine(WorldFolder, "sharper.env")) && File.Exists(Cache) && File.Exists(ReadyMarker);
     public bool Ready => ClientInstalled && Configured && !SetupRemoval.Removed(root, true);
     internal string? ConnectionLink => Env is { Mode: "remote" } env ? env.Connection : null;
+    // The sharing world-setup last gave this world (WorldMode.Saved); null before the world is set up.
+    internal WorldMode? SavedMode => Env is { } env ? WorldMode.Saved(env) : null;
 
     // ----- Docker, source, image and tools -----
 

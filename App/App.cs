@@ -25,8 +25,7 @@ public sealed partial class App : Application
         }
         if (Cli.Handles(args))
         {
-            // The launcher is a window app; a command run from a terminal writes to that terminal unless its output is redirected.
-            if (!Console.IsOutputRedirected) AttachConsole(AttachParentProcess);
+            AttachTerminal();
             return Cli.Run(args);
         }
         if (LauncherUpdates.ForUser().StartInstalled(args)) return 0;
@@ -53,9 +52,25 @@ public sealed partial class App : Application
             if (archive.GetEntry(name) is not { Length: > 0 }) throw new InvalidDataException($"Missing player runtime {name}.");
     }
 
-    const int AttachParentProcess = -1;
+    // The launcher is a window app with no console of its own. A command run from a terminal joins that terminal's
+    // console also when its output goes into a pipeline (PowerShell's "| Out-Host"), so Ctrl+C there reaches it; the
+    // streams the terminal redirected stay where they point, and the others write to the terminal.
+    internal static void AttachTerminal()
+    {
+        int[] streams = [StdInput, StdOutput, StdError];
+        var given = streams.Select(GetStdHandle).ToArray();
+        if (!AttachConsole(AttachParentProcess)) return;
+        for (int i = 0; i < streams.Length; i++)
+            if (given[i] != 0 && given[i] != -1) SetStdHandle(streams[i], given[i]);
+    }
+
+    const int AttachParentProcess = -1, StdInput = -10, StdOutput = -11, StdError = -12;
     [System.Runtime.InteropServices.DllImport("kernel32.dll")]
     static extern bool AttachConsole(int processId);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern nint GetStdHandle(int stream);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern bool SetStdHandle(int stream, nint handle);
 
     public override void Initialize() => AvaloniaXamlLoader.Load(this);
 

@@ -1045,6 +1045,9 @@ internal static class HostingChecks
         var shared = new WorldMode("remote-tls", "127.0.0.3", "play.example", 26000, cert, key);
         await world.ApplyMode(shared, default);
         Check(runner.Ran.Count == 0, "The same shared world with the same certificate does not run world setup again.");
+        Check(world.SavedMode == new WorldMode("remote-tls", "127.0.0.3", "play.example", 26000), "The world's sharing is read back from sharper.env.");
+        await world.ApplyMode(world.SavedMode!, default);
+        Check(runner.Ran.Count == 0, "The sharing read back from sharper.env is the world's own: applying it runs no world setup.");
         File.WriteAllText(cert, "renewed certificate");
         await Throws<InvalidOperationException>(() => world.ApplyMode(shared, default), "A newly chosen certificate runs world setup again.", "static.evescache");
         WriteEnv(worldFolder, "local", own);

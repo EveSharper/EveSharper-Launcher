@@ -11,6 +11,8 @@ internal static class Program
     const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
     [STAThread] static int Main(string[] args)
     {
+        if (args is ["--terminal"]) return TerminalStandIn();
+        if (args is ["--terminal-probe"]) return TerminalProbe();
         if (args.Length == 0)
         {
             // Run the real Shell twice against temporary launcher files. Never read or edit a player profile.
@@ -48,7 +50,8 @@ internal static class Program
                     if (launcher.ExitCode != 1 || !said.Contains("Installing the .NET runtime…", StringComparison.Ordinal))
                         throw new Exception($"Redirected launcher output is not UTF-8 (exit {launcher.ExitCode}): {said}");
                 }
-                Console.WriteLine("Passed launcher preference checks in two separate processes and the launcher's UTF-8 redirected output."); return 0;
+                if (OperatingSystem.IsWindows()) Terminal();
+                Console.WriteLine("Passed launcher preference checks in two separate processes, the launcher's UTF-8 redirected output and its terminal console under a pipeline."); return 0;
             }
             finally { dir.Delete(true); }
         }
@@ -173,8 +176,61 @@ internal static class Program
                 Must(On("JoinTls") && C<TextBox>("ServerPort").Text==port,"Failed connection discarded the selected protection.");
             }
             Must(File.ReadAllText(Path.Combine(profile,"world-path.txt"))==old && File.ReadAllText(Path.Combine(profile,"connection.json")).Contains("old-client"),"A draft changed the active installation.");
+            // A world the command line set up as shared (TLS, on the second address, port 26001) shows that sharing, while
+            // this window's own saved choice for it says local: sharper.env is the one record both use, and Play runs
+            // world setup again only after the player changes the sharing here.
+            Directory.CreateDirectory(Path.Combine(old,"world"));
+            File.WriteAllText(Path.Combine(old,"world","sharper.env"),"COMPOSE_PROJECT_NAME='sharper-world-check'\nSHARPER_MODE=remote\nSHARPER_BIND='"+interfaces[1]+
+                "'\nSHARPER_CONNECTION='evesharper://play.example:26001?tls=on&pin="+new string('A',64)+"'\nSHARPER_PLAYER_PORT=26001\n");
+            Set("HostDestination",old);Call("UpdateSettings");Interfaces();
+            Must(On("ShareWorld") && On("ShareTls") && (string?)C<ComboBox>("ShareInterface").SelectedItem==interfaces[1],
+                "A world set up as shared from the command line shows the window's own choice instead of its sharing.");
+            bool Edited()=>(bool)typeof(Shell).GetField("sharingEdited",Hidden)!.GetValue(win)!;
+            Must(!Edited(),"Showing the world's sharing counts as a change Play would apply.");
+            Flag("ShareTls",false);Must(Edited(),"Turning TLS off is not a change Play applies.");
             win.Close();
         }
         return 0;
     }
+
+    // A launcher command whose output goes into a pipeline still joins the terminal's console, so Ctrl+C there reaches
+    // it (PowerShell's "| Out-Host"). A terminal stand-in with a console of its own and no window starts the probe with
+    // its output redirected; the probe leaves the console it was started in and joins the stand-in's the way the launcher
+    // does.
+    static void Terminal()
+    {
+        string said = Run("--terminal", noWindow: true, out int exit);
+        if (exit != 0 || said != "attached")
+            throw new Exception($"A launcher command with redirected output does not join the terminal's console, so Ctrl+C there cannot reach it (exit {exit}): {said}");
+    }
+
+    static string Run(string role, bool noWindow, out int exit)
+    {
+        var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = noWindow };
+        start.ArgumentList.Add(typeof(Program).Assembly.Location); start.ArgumentList.Add(role);
+        using var child = Process.Start(start)!;
+        string said = child.StandardOutput.ReadToEnd();
+        child.WaitForExit();
+        exit = child.ExitCode;
+        return said;
+    }
+
+    static int TerminalStandIn()
+    {
+        Console.Out.Write(Run("--terminal-probe", noWindow: false, out int exit));
+        return exit;
+    }
+
+    static int TerminalProbe()
+    {
+        FreeConsole();
+        typeof(App).GetMethod("AttachTerminal", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, null);
+        var ids = new uint[64];
+        uint count = GetConsoleProcessList(ids, (uint)ids.Length);
+        Console.Out.Write(ids.Take((int)Math.Min(count, (uint)ids.Length)).Contains((uint)Environment.ProcessId) ? "attached" : "not attached");
+        return 0;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool FreeConsole();
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern uint GetConsoleProcessList(uint[] ids, uint count);
 }

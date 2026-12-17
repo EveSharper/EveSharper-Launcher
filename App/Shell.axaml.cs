@@ -419,13 +419,14 @@ public partial class Shell : Window
         });
     }
 
-    // Re-runs world setup only when the sharing choice changed, then starts the world if needed and opens EVE on it.
+    // Re-runs world setup only when the player changed the sharing settings in this window since the world's own were
+    // shown (a world set up from the command line keeps its sharing), then starts the world if needed and opens EVE on it.
     async Task StartHostedGame()
     {
         if (!PlayerWorld.SupportsLocalPlay) throw new PlatformNotSupportedException(PlayerWorld.PlatformNotice);
-        var mode = CurrentMode();
+        var mode = sharingEdited || world.SavedMode == null ? CurrentMode() : null;
         if (!world.Running) Status.Text = "Starting your world…";
-        await world.ApplyMode(mode, lifetime.Token);
+        if (mode != null) { await world.ApplyMode(mode, lifetime.Token); sharingEdited = false; }
         await world.Play(lifetime.Token);
         Status.Text = OnlineText();
         if (world.ClientCompletion is { } session) _ = FollowClientWindow(session, hosted: true);
@@ -625,9 +626,15 @@ public partial class Shell : Window
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         { SettingsStatus.Text = "Could not read this world's older sharing settings."; }
-        string? address = preferences.Get(worldKey + "interface") ?? saved?.Address;
+        // A world that is set up shows the sharing its world-setup was given, from this window or the command line;
+        // the window's own choices are for a world it has not set up yet.
+        WorldMode? setUp = null;
+        try { setUp = SharperEnv.Read(Path.Combine(hostPreferencePath, "world")) is { } env ? WorldMode.Saved(env) : null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        { SettingsStatus.Text = "Could not read this world's sharing setup: " + ex.Message; }
+        string? address = setUp is { Remote: true } ? setUp.Listen : preferences.Get(worldKey + "interface") ?? saved?.Address;
         bool found = address != null && interfaces.Contains(address);
-        bool enabled = preferences.GetBool(worldKey + "sharing", saved?.Address != null);
+        bool enabled = setUp?.Remote ?? preferences.GetBool(worldKey + "sharing", saved?.Address != null);
         loadingPreferences = true;
         try
         {
@@ -635,12 +642,17 @@ public partial class Shell : Window
             ShareInterface.SelectedItem = found ? address : address == null && !enabled ? interfaces.FirstOrDefault() : null;
             sharingCertPath = preferences.Get(worldKey + "certificate") ?? saved?.CertificateFile;
             sharingKeyPath = preferences.Get(worldKey + "key") ?? saved?.KeyFile;
-            ShareTls.IsChecked = preferences.GetBool(worldKey + "tls", saved?.RequireTls == true);
+            ShareTls.IsChecked = setUp is { Remote: true } ? setUp.Mode == "remote-tls" : preferences.GetBool(worldKey + "tls", saved?.RequireTls == true);
             ShareWorld.IsChecked = enabled;
         }
         finally { loadingPreferences = false; }
+        sharingEdited = false;
         ShowSharingFiles();
     }
+
+    // Whether the player changed the sharing settings since they were shown; only then does Play run world setup again.
+    bool sharingEdited;
+    void SharingEdited() { if (!loadingPreferences) sharingEdited = true; }
 
     void ShowSharingFiles()
     {
@@ -659,6 +671,7 @@ public partial class Shell : Window
     void SelectSharingFile(bool key, string path)
     {
         if (key) sharingKeyPath = path; else sharingCertPath = path;
+        SharingEdited();
         Remember(worldKey + (key ? "key" : "certificate"), path);
         ShowSharingFiles();
     }

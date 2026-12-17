@@ -33,13 +33,14 @@ public partial class Shell
         ServerAddress.PropertyChanged += (_, e) => { if (e.Property == TextBox.TextProperty) EndpointEdited("join.address", ServerAddress.Text); };
         ServerPort.PropertyChanged += (_, e) => { if (e.Property == TextBox.TextProperty) EndpointEdited("join.port", ServerPort.Text); };
         JoinTls.IsCheckedChanged += (_, _) => Remember(LauncherPreferences.Endpoint(ServerAddress.Text, ServerPort.Text), JoinTls.IsChecked != false);
-        ShareInterface.SelectionChanged += (_, _) => { if (ShareInterface.SelectedItem is string ip) Remember(worldKey + "interface", ip); };
+        ShareInterface.SelectionChanged += (_, _) => { SharingEdited(); if (ShareInterface.SelectedItem is string ip) Remember(worldKey + "interface", ip); };
         ShareWorld.IsCheckedChanged += (_, _) =>
         {
+            SharingEdited();
             Remember(worldKey + "sharing", ShareWorld.IsChecked == true);
             if (ShareWorld.IsChecked == true && ShareInterface.SelectedItem is string ip) Remember(worldKey + "interface", ip);
         };
-        ShareTls.IsCheckedChanged += (_, _) => Remember(worldKey + "tls", ShareTls.IsChecked == true);
+        ShareTls.IsCheckedChanged += (_, _) => { SharingEdited(); Remember(worldKey + "tls", ShareTls.IsChecked == true); };
         preferenceTimer.Tick += async (_, _) =>
         {
             preferenceTimer.Stop();
