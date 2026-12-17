@@ -43,6 +43,12 @@ public partial class Shell : Window
     string worldPath;
     PlayerWorld world;
     readonly IProgress<string> progress;
+    // Newer commits of Sharper's main found for the host and connect folders, by folder, offered until the player accepts;
+    // a check that could not reach GitHub keeps its reason instead.
+    readonly Dictionary<string, SharperUpdate> sharperUpdates = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, string> sharperCheckFailures = new(StringComparer.OrdinalIgnoreCase);
+    Task sharperCheck = Task.CompletedTask;
+    DateTime sharperChecked = DateTime.MinValue;
     static string SettingsFile => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EveSharper", "world-path.txt");
 
     public Shell()
@@ -131,6 +137,83 @@ public partial class Shell : Window
         if (PlayerWorld.SupportsLocalPlay) await RepairOnOpen();
         startupCheck = RefreshOnOpen();
         await startupCheck;
+        await CheckSharperUpdates();
+    }
+
+    // Asks GitHub whether Sharper's main has moved past the commit the host and connect folders run, at most every ten
+    // minutes. It only offers the update: nothing is fetched or built until the player accepts it.
+    Task CheckSharperUpdates()
+    {
+        if (!PlayerWorld.SupportsLocalPlay || !sharperCheck.IsCompleted || DateTime.UtcNow - sharperChecked < TimeSpan.FromMinutes(10)) return sharperCheck;
+        sharperChecked = DateTime.UtcNow;
+        return sharperCheck = Check();
+
+        async Task Check()
+        {
+            foreach (string folder in new[] { worldPath, connectionFolder }.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var target = new PlayerWorld(folder, progress);
+                    var update = Directory.Exists(folder) ? await Task.Run(() => target.CheckSharperUpdate(lifetime.Token)) : null;
+                    sharperCheckFailures.Remove(folder);
+                    if (update != null) sharperUpdates[folder] = update; else sharperUpdates.Remove(folder);
+                }
+                catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return; }
+                catch (Exception ex) { sharperCheckFailures[folder] = ex.Message; }
+            }
+            UpdateSharperPanel();
+        }
+    }
+
+    // The Sharper commit the folder of the selected settings tab runs, and the update to main's newest one when there is one.
+    void UpdateSharperPanel()
+    {
+        bool hosted = SettingsTabs.SelectedIndex == 0;
+        string folder = hosted ? worldPath : connectionFolder;
+        try
+        {
+            var target = hosted ? world : new PlayerWorld(folder, progress);
+            SharperInstalled.Text = !target.Source.IsMain ? "This installation builds " + target.Source.Describe + "."
+                : target.InstalledSharper is { } installed ? $"This installation runs Sharper's main at commit {installed.Describe}. Players and the host should run the same commit."
+                : "Sharper is not installed here yet. Installing takes the newest commit of Sharper's main.";
+        }
+        catch (Exception ex) { SharperInstalled.Text = ex.Message; }
+        sharperUpdates.TryGetValue(folder, out var update);
+        SharperOffer.IsVisible = update != null || sharperCheckFailures.ContainsKey(folder);
+        SharperOffer.Text = update != null ? $"Sharper's main has moved on to commit {update.Newest.Describe}."
+            : sharperCheckFailures.TryGetValue(folder, out var failure) ? "Could not check Sharper's main for updates: " + failure : "";
+        UpdateSharper.IsVisible = update != null;
+        UpdateSharper.IsEnabled = !busy && PlayerWorld.SupportsLocalPlay && joined == null && !(hosted && world.Running);
+        SharperNotice.IsVisible = sharperUpdates.Count != 0;
+    }
+
+    void SharperNoticeClick(object? sender, RoutedEventArgs e)
+    {
+        SettingsTabs.SelectedIndex = sharperUpdates.ContainsKey(worldPath) ? 0 : 1;
+        Navigation.SelectedIndex = 3;
+        UpdateSharperPanel();
+    }
+
+    // Updates the selected tab's installation to main's newest commit once the player accepts; a failed update keeps the
+    // installed commit, its tools and its image.
+    async void UpdateSharperClick(object? sender, RoutedEventArgs e)
+    {
+        bool hosted = SettingsTabs.SelectedIndex == 0;
+        string folder = hosted ? worldPath : connectionFolder;
+        if (!sharperUpdates.TryGetValue(folder, out var update)) return;
+        await Run(async () =>
+        {
+            var target = hosted ? world : new PlayerWorld(folder, progress);
+            string rebuilt = target.Env != null ? "Sharper's tools and your world's server image" : "Sharper's tools";
+            if (!await Dialogs.Confirm(this, "Update Sharper?",
+                $"This installation runs Sharper's main at commit {update.Installed.Describe}. Main is now at commit {update.Newest.Describe}.\n\n" +
+                $"Updating downloads that commit, checks it, and builds {rebuilt} again from it. If anything fails, the installed version stays as it is. " +
+                "Players and the host should run the same commit.", "Update")) return;
+            await target.UpdateSharper(update.Newest, lifetime.Token);
+            sharperUpdates.Remove(folder);
+            SettingsStatus.Text = "Sharper updated to main at commit " + update.Newest.Describe + ".";
+        });
     }
 
     nint CaptionHitTest(nint window, uint message, nint wParam, nint lParam, ref bool handled)
@@ -251,6 +334,7 @@ public partial class Shell : Window
         if (Navigation.SelectedIndex != 2) ConcealPasswords();
         UpdateFooter();
         if (Navigation.SelectedIndex == 2 && !busy) BeginRosterRead();
+        if (Navigation.SelectedIndex == 3) { UpdateSharperPanel(); _ = CheckSharperUpdates(); }
     }
 
     void UpdateFooter()
@@ -525,12 +609,16 @@ public partial class Shell : Window
         ShareWorld.IsEnabled = idle;
         SharingOptions.IsEnabled = idle;
         UpdateRemovalAction(idle);
+        UpdateSharperPanel();
     }
 
     void SettingsTabChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (world != null && RemoveSetup != null && e.Source == SettingsTabs)
+        {
             UpdateRemovalAction(!busy && !world.Running && joined == null && PlayerWorld.SupportsLocalPlay);
+            UpdateSharperPanel();
+        }
     }
 
     void UpdateRemovalAction(bool idle)

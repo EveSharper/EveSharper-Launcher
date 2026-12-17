@@ -25,6 +25,9 @@ internal static class HostingChecks
     }
 
     static readonly CommandResult Ok = new(0, "ok"), Failed = new(1, "error");
+    // The commit of Sharper's main a fake install runs (main on 2026-12-16).
+    static readonly SharperCommit Installed = new("74de6e48c2c0e6f807167c5231a0bd4f3c5289f4", "1105db5e65b51c4c2f277683ab3a2cae9201c3c6",
+        DateTimeOffset.Parse("2026-12-16T12:00:00Z", System.Globalization.CultureInfo.InvariantCulture));
     static void Check(bool ok, string purpose) { if (!ok) throw new Exception(purpose); }
     static string Line(Command command) => string.Join(' ', command.Arguments);
     static bool Is(Command command, params string[] start) => command.Arguments.Take(start.Length).SequenceEqual(start);
@@ -43,7 +46,7 @@ internal static class HostingChecks
         Compose(Directory.CreateDirectory(Path.Combine(root, "compose-checks")).FullName);
         await Launch(Directory.CreateDirectory(Path.Combine(root, "launch-checks")).FullName);
         await World(Directory.CreateDirectory(Path.Combine(root, "world-checks")).FullName);
-        Console.WriteLine("Passed Docker, source, Compose, tools, start-client, client set and world command checks.");
+        Console.WriteLine("Passed Docker, source, Sharper main update, Compose, tools, start-client, client set and world command checks.");
     }
 
     // ----- Docker -----
@@ -146,15 +149,20 @@ internal static class HostingChecks
     {
         var source = SharperSource.GitHub("rrfarmer/EveSharper", "feature/dedicated-server-setup");
         Check(source.Archive.ToString() == "https://codeload.github.com/rrfarmer/EveSharper/zip/feature/dedicated-server-setup", "Archive URL for a branch.");
-        Check(SharperSource.Default.Archive.ToString() == "https://codeload.github.com/rrfarmer/EveSharper/zip/" + SharperSource.ReviewedCommit &&
-            System.Text.RegularExpressions.Regex.IsMatch(SharperSource.ReviewedCommit + SharperSource.ReviewedTree, "^[0-9a-f]{80}$"),
-            "The default source is one reviewed commit of rrfarmer/EveSharper, downloaded by its full ID, never a branch.");
-        Check(SharperSource.Default.Reviewed && SharperSource.Default.Describe.Contains("reviewed commit") &&
-            !source.Reviewed && source.Describe.Contains("not Sharper's reviewed commit") && SharperSource.Local(root).Describe.Contains("not Sharper's reviewed commit"),
-            "Any source but the reviewed commit is named as the player's choice.");
+        var installed = SharperSource.Main.At(Installed);
+        Check(SharperSource.Load(Path.Combine(root, "none")).IsMain && installed.Archive.ToString() == "https://codeload.github.com/rrfarmer/EveSharper/zip/" + Installed.Commit,
+            "The default source is Sharper's main, and a commit of it is downloaded by its full ID.");
+        await Throws<InvalidOperationException>(() => SharperSource.Main.Fetch(root, new HttpClient(new Archives(_ => throw new Exception("No download"))), new Progress<string>(), default),
+            "Main is never downloaded as a moving branch, only as one of its commits.");
+        Check(SharperSource.Main.Describe.Contains("Sharper's main") && installed.Describe.Contains("Sharper's main at commit " + Installed.Commit[..12]) &&
+            !source.IsMain && source.Describe.Contains("not Sharper's main") && SharperSource.Local(root).Describe.Contains("not Sharper's main"),
+            "Any source but Sharper's main is named as the player's choice.");
+        Check(SharperSource.MainCommitIn(installed.Identity) == Installed with { Date = null } && SharperSource.MainCommitIn(source.Identity) == null &&
+            SharperSource.MainCommitIn($"github.com/other/EveSharper commit {Installed.Commit} tree {Installed.Tree}") == null,
+            "Tools and trees from an install before the launcher recorded its commit name main's commit; any other source's name none.");
         foreach (var (repository, reference) in new[] { ("rrfarmer", "main"), ("a/b/c", "main"), ("../x", "main"), ("o/r", "../main"), ("o/r", "a//b"), ("o/r", "a b"), ("o/r", "x?y") })
             await Throws<InvalidDataException>(() => Task.FromResult(SharperSource.GitHub(repository, reference)), $"Refuse {repository} at {reference}.");
-        await Throws<InvalidDataException>(() => Task.Run(() => (SharperSource.Default with { Ref = "main" }).Validate()),
+        await Throws<InvalidDataException>(() => Task.Run(() => SharperSource.Main.At(Installed with { Commit = "main" })),
             "A checked source names a commit, not a branch.");
 
         // The tree ID of the archive git archive makes (modes as it writes them) is git's: 43b203b6 came from git write-tree.
@@ -172,7 +180,7 @@ internal static class HostingChecks
         }
         File.Delete(fixtureZip);
 
-        var branch = SharperSource.GitHub("rrfarmer/EveSharper", null);
+        var branch = SharperSource.GitHub("rrfarmer/EveSharper", "develop");
         byte[] good = Zip(Tree.Select(f => "EveSharper-main/" + f).ToArray());
         byte[] reply = good;
         var handler = new Archives(uri => uri.AbsolutePath.Contains("/missing/")
@@ -183,8 +191,8 @@ internal static class HostingChecks
         Check(fetched == Path.Combine(root, SharperSource.FetchedFolder) && File.Exists(Path.Combine(fetched, "compose.yaml")), "Fetch unpacks the tree.");
         Check(branch.Current(root) == fetched && branch.Fetched(root) == fetched, "A fetched tree is the current source.");
         Check(handler.Requested.Single().Host == "codeload.github.com", "Fetch downloads from codeload.");
-        Check(SharperSource.Default.Current(root) == fetched && SharperSource.Default.Fetched(root) == null,
-            "A tree fetched from a branch is never what the reviewed source builds from.");
+        Check(installed.Current(root) == fetched && installed.Fetched(root) == null,
+            "A tree fetched from a branch is never what a commit of main builds from.");
 
         reply = Zip(Tree.Select(f => "EveSharper-main/" + f).Concat(["EveSharper-main/NEW"]).ToArray());
         await branch.Fetch(root, http, progress, default);
@@ -198,19 +206,19 @@ internal static class HostingChecks
                 "A refused archive keeps the previous tree.");
         }
 
-        // The reviewed source builds only from an archive whose files make its pinned tree.
+        // A commit of main builds only from an archive whose files make that commit's tree.
         reply = good;
-        await Throws<InvalidDataException>(() => SharperSource.Default.Fetch(root, http, progress, default),
-            "The reviewed source refuses an archive that is not its commit's tree.", "not Sharper's commit");
-        Check(File.Exists(Path.Combine(fetched, "NEW")) && Directory.GetDirectories(root).Length == 1 && SharperSource.Default.Fetched(root) == null,
-            "A refused archive of the reviewed source keeps the previous tree and builds nothing from it.");
+        await Throws<InvalidDataException>(() => installed.Fetch(root, http, progress, default),
+            "A commit of main refuses an archive that is not its tree.", "not Sharper's commit");
+        Check(File.Exists(Path.Combine(fetched, "NEW")) && Directory.GetDirectories(root).Length == 1 && installed.Fetched(root) == null,
+            "A refused archive of a commit of main keeps the previous tree and builds nothing from it.");
         File.WriteAllBytes(fixtureZip, good);
-        var pinned = SharperSource.Default with { Tree = SharperSource.TreeOf(fixtureZip) };
+        var pinned = SharperSource.Main.At(Installed with { Tree = SharperSource.TreeOf(fixtureZip) });
         File.Delete(fixtureZip);
         Check(await pinned.Fetch(root, http, progress, default) == fetched && !File.Exists(Path.Combine(fetched, "NEW")) &&
             pinned.Fetched(root) == fetched && branch.Fetched(root) == null && SharperSource.BuiltFrom(fetched) == pinned.Identity,
             "An archive with the pinned tree is unpacked and names the commit and tree it came from.");
-        Check(handler.Requested.Last().AbsolutePath.EndsWith("/zip/" + SharperSource.ReviewedCommit, StringComparison.Ordinal),
+        Check(handler.Requested.Last().AbsolutePath.EndsWith("/zip/" + Installed.Commit, StringComparison.Ordinal),
             "The pinned source downloads its commit by ID.");
 
         await Throws<IOException>(() => SharperSource.GitHub("rrfarmer/missing", null).Fetch(root, http, progress, default),
@@ -225,10 +233,10 @@ internal static class HostingChecks
             "A local folder is used in place without a download.");
         string world = Path.Combine(root, "settings-root");
         chosen.Save(world);
-        Check(SharperSource.Load(world) == chosen && SharperSource.Load(Path.Combine(root, "none")) == SharperSource.Default, "The source choice is saved per install folder.");
-        SharperSource.Default.Save(world);
-        Check(SharperSource.Load(world) == SharperSource.Default && !File.Exists(Path.Combine(world, SharperSource.SettingsFile)),
-            "Going back to the reviewed source keeps no saved choice, so a later launcher's reviewed commit applies.");
+        Check(SharperSource.Load(world) == chosen && SharperSource.Load(Path.Combine(root, "none")) == SharperSource.Main, "The source choice is saved per install folder.");
+        SharperSource.Main.Save(world);
+        Check(SharperSource.Load(world) == SharperSource.Main && !File.Exists(Path.Combine(world, SharperSource.SettingsFile)),
+            "Going back to Sharper's main keeps no saved choice.");
     }
 
     // ----- Compose -----
@@ -532,7 +540,8 @@ internal static class HostingChecks
             Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, file))!);
             File.WriteAllText(Path.Combine(root, file), "");
         }
-        File.WriteAllText(Path.Combine(root, NativeTools.Folder, SharperSource.IdentityFile), SharperSource.Default.Identity);
+        File.WriteAllText(Path.Combine(root, NativeTools.Folder, SharperSource.IdentityFile), SharperSource.Main.At(Installed).Identity);
+        Installed.Save(root);
         return client;
     }
 
@@ -1139,6 +1148,7 @@ internal static class HostingChecks
             "Removing the world's data removes its volume and its folder.");
         if (OperatingSystem.IsWindows()) await RemovalRevokes(Path.Combine(root, "revoke"), source);
         if (OperatingSystem.IsWindows()) await ToolsFollowSource(Path.Combine(root, "follow"), source);
+        if (OperatingSystem.IsWindows()) await FollowsMain(Path.Combine(root, "main"));
         if (OperatingSystem.IsWindows()) Private(Directory.CreateDirectory(Path.Combine(root, "private")).FullName);
     }
 
@@ -1190,6 +1200,115 @@ internal static class HostingChecks
         File.WriteAllText(Path.Combine(install, NativeTools.Folder, SharperSource.IdentityFile), "another source");
         await Throws<InvalidDataException>(() => world.ConfigureClient(false, default), "A changed SDK archive is refused before any build.", "pinned download");
         Check(seen.Count == 2, "No build runs with an SDK whose archive changed.");
+    }
+
+    // Sharper's main, against a fake GitHub: a new install takes main's newest commit only when its archive makes that
+    // commit's tree; a moved main is offered and nothing changes until the player accepts; an accepted update that fails
+    // keeps the installed commit, its source, its tools and its image.
+    [SupportedOSPlatform("windows")]
+    static async Task FollowsMain(string root)
+    {
+        var archives = new Dictionary<string, byte[]>();
+        string scratch = Directory.CreateDirectory(Path.Combine(root, "archives")).FullName;
+        // Publishes a commit of main whose tree holds the Compose files and one file naming its version.
+        SharperCommit Commit(char id, string version, int day)
+        {
+            string commit = new(id, 40), zip = Path.Combine(scratch, "tree.zip");
+            archives[commit] = Zip(Tree.Concat([version]).Select(f => $"EveSharper-{commit[..7]}/{f}").ToArray());
+            File.WriteAllBytes(zip, archives[commit]);
+            string tree = SharperSource.TreeOf(zip);
+            File.Delete(zip);
+            return new(commit, tree, new DateTimeOffset(2026, 12, day, 9, 0, 0, TimeSpan.Zero));
+        }
+        SharperCommit main = Commit('1', "VERSION-1", 17);
+        var github = new Archives(uri =>
+        {
+            if (uri.Host == "api.github.com" && uri.AbsolutePath == "/repos/rrfarmer/EveSharper/commits/main")
+                return new(HttpStatusCode.OK) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new {
+                    sha = main.Commit, commit = new { tree = new { sha = main.Tree }, committer = new { date = main.Date } } })) };
+            if (uri.Host == "codeload.github.com" && uri.AbsolutePath.StartsWith("/rrfarmer/EveSharper/zip/", StringComparison.Ordinal) &&
+                archives.TryGetValue(uri.Segments[^1], out var zip))
+                return new(HttpStatusCode.OK) { Content = new ByteArrayContent(zip) };
+            return new(HttpStatusCode.NotFound);
+        });
+        bool publishFails = false, imageFails = false;
+        // The tools a build writes name the version file of the tree they were built from.
+        var runner = new FakeRunner(command =>
+        {
+            if (command.Arguments.FirstOrDefault() == "publish")
+            {
+                if (publishFails) return Failed;
+                string tree = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(command.Arguments[1])!, "..", ".."));
+                string to = command.Arguments[command.Arguments.ToList().IndexOf("-o") + 1];
+                Directory.CreateDirectory(to);
+                File.WriteAllText(Path.Combine(to, "EveSharper.Tools.dll"), Path.GetFileName(Directory.GetFiles(tree, "VERSION-*").Single()));
+                return Ok;
+            }
+            if (Is(command, "compose") && command.Arguments.Contains("build")) return imageFails ? Failed : Ok;
+            if (Is(command, "compose") && command.Arguments.Contains("ps")) return new(0, "");
+            return DockerReplies()(command);
+        });
+        string install = Path.Combine(root, "install"), tools = Path.Combine(install, NativeTools.Folder), fetched = Path.Combine(install, SharperSource.FetchedFolder);
+        FakeInstall(install);
+        Directory.Delete(tools, true);
+        File.Delete(Path.Combine(install, SharperCommit.File));
+        var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner)) { SdkArchive = FakeSdk(install), Http = new HttpClient(github) };
+        int Publishes() => runner.Ran.Count(c => c.Arguments.FirstOrDefault() == "publish");
+        bool Downloaded(SharperCommit commit) => github.Requested.Any(uri => uri.AbsolutePath.EndsWith("/zip/" + commit.Commit, StringComparison.Ordinal));
+        // The folder runs the commit: it is recorded, its tree is the fetched source, and the tools were built from it.
+        bool Runs(SharperCommit commit, string version) => world.InstalledSharper == commit && File.Exists(Path.Combine(fetched, version)) &&
+            SharperSource.BuiltFrom(tools) == SharperSource.Main.At(commit).Identity && File.ReadAllText(Path.Combine(tools, "EveSharper.Tools.dll")) == version &&
+            !Directory.Exists(Path.Combine(install, PlayerWorld.UpdateFolder)) && !Directory.GetDirectories(install).Any(d => d.Contains(".old-", StringComparison.Ordinal));
+
+        // A new install takes main's newest commit, and only when the archive makes the tree GitHub names for it.
+        var real = main;
+        main = real with { Tree = Commit('9', "VERSION-9", 17).Tree };
+        await Throws<InvalidDataException>(() => world.BuildTools(default), "An archive whose files do not make the resolved commit's tree is refused.", "not Sharper's commit");
+        Check(world.InstalledSharper == null && !Directory.Exists(fetched) && !Directory.Exists(tools) && Publishes() == 0 && Downloaded(real),
+            "A refused archive of main's newest commit installs nothing and builds nothing.");
+        main = real;
+        await world.BuildTools(default);
+        Check(Runs(real, "VERSION-1") && world.InstalledSharper!.Describe == real.Commit[..12] + " from 2026-12-17",
+            "A new install builds main's newest commit and records it with its date.");
+
+        // An update is offered only once main has moved past the installed commit.
+        Check(await world.CheckSharperUpdate(default) == null, "No update is offered while main is at the installed commit.");
+        var moved = Commit('2', "VERSION-2", 18);
+        main = moved;
+        Check(await world.CheckSharperUpdate(default) == new SharperUpdate(real, moved), "An update is offered once main has moved, naming both commits.");
+
+        // Declining is using the folder without accepting: every build stays at the installed commit.
+        int publishes = Publishes();
+        await world.InstallPlayerTools(default);
+        Check(Publishes() == publishes, "Tools of the installed commit are used as they are while an update is offered.");
+        await world.FetchSource(default);
+        await world.BuildTools(default);
+        Check(Runs(real, "VERSION-1") && !Downloaded(moved), "A declined update keeps the installed commit: the source and tools are fetched and built again at it.");
+
+        // A failed update keeps the working version: a tools build that fails, and for a hosted world an image build that
+        // fails after the new tools were built.
+        publishFails = true;
+        await Throws<IOException>(() => world.UpdateSharper(moved, default), "An update whose tools build fails is reported.", "Building Sharper's tools");
+        Check(Runs(real, "VERSION-1"), "An update whose tools build fails keeps the installed commit, its source and its tools.");
+        publishFails = false;
+        WriteEnv(Path.Combine(install, "world"), "local", ComposeStack.ProjectFor(Path.Combine(install, "world")));
+        imageFails = true;
+        await Throws<IOException>(() => world.UpdateSharper(moved, default), "An update whose image build fails is reported.", "Building Sharper's image");
+        Check(Runs(real, "VERSION-1"), "A hosted world's update whose image build fails keeps the installed commit, its source and its tools.");
+        var tampered = Commit('3', "VERSION-3", 19);
+        await Throws<InvalidDataException>(() => world.UpdateSharper(tampered with { Tree = moved.Tree }, default),
+            "An update whose archive does not make the resolved commit's tree is refused.", "not Sharper's commit");
+        Check(Runs(real, "VERSION-1"), "A refused update archive keeps the installed version.");
+
+        // An accepted update that passes replaces the source and tools together, after the image was built from the new tree.
+        imageFails = false;
+        runner.Ran.Clear();
+        await world.UpdateSharper(moved, default);
+        int image = runner.Ran.FindIndex(c => Is(c, "compose") && c.Arguments.Contains("build"));
+        Check(Runs(moved, "VERSION-2") && image > runner.Ran.FindIndex(c => c.Arguments.FirstOrDefault() == "publish") &&
+            runner.Ran[image].Arguments[2].StartsWith(Path.Combine(install, PlayerWorld.UpdateFolder), StringComparison.OrdinalIgnoreCase),
+            "An accepted update rebuilds the tools and the world's image at main's newest commit and records it.");
+        Check(await world.CheckSharperUpdate(default) == null, "No update is offered once the folder runs main's newest commit.");
     }
 
     // A small SDK archive in the install's downloads, pinned like the real one.

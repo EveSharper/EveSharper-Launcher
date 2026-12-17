@@ -18,7 +18,7 @@ internal static class SetupRemoval
         File.ReadAllText(Path.Combine(root, MarkerFile)) == Marker;
     internal static bool Removed(string root, bool server) => File.Exists(RemovedMarker(root, server)) || File.Exists(Pending(root));
     internal static bool PendingRemoval(string root) => File.Exists(Pending(root));
-    // The server is Sharper's fetched source, its native tools, the SDK that built them and the setup record; the database is the world folder
+    // The server is Sharper's fetched source, its native tools and the commit they came from, the SDK that built them and the setup record; the database is the world folder
     // and its Docker volume.
     internal static bool HasServer(string root) => Directory.Exists(root) && (File.Exists(Path.Combine(root, "server-installed")) ||
         File.Exists(Path.Combine(root, ReadyFile)) || Directory.Exists(Path.Combine(root, NativeTools.Folder)) || Directory.Exists(Path.Combine(root, NativeTools.SdkFolder)) ||
@@ -167,7 +167,7 @@ internal static class SetupRemoval
         var plan = existing ?? new Removal(Guid.NewGuid(), server, database, Path.GetRelativePath(root, PlayerAssets.ClientIn(root)), client);
 
         var names = new List<string>();
-        if (server) names.AddRange([SharperSource.FetchedFolder, NativeTools.Folder, NativeTools.SdkFolder, ReadyFile, "server-installed"]);
+        if (server) names.AddRange([SharperSource.FetchedFolder, NativeTools.Folder, SharperCommit.File, NativeTools.SdkFolder, ReadyFile, "server-installed"]);
         if (database) names.AddRange(["world", "local-accounts.json", "account-passwords", "owner.dat"]);
         if (client)
         {

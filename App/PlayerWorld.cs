@@ -94,7 +94,9 @@ internal sealed class PlayerWorld
     internal const string PlatformNotice = "Local Play requires the Windows x64 client and verified Windows isolation on this build.";
     internal const string SuppliedCertificate = "player-certificate.pem", SuppliedKey = "player-key.pem";
     const string OwnerEmail = "pilot@localhost.invalid";
-    internal static readonly HttpClient Http = new(new HttpClientHandler { UseCookies = false, UseDefaultCredentials = false }) { Timeout = TimeSpan.FromMinutes(10) };
+    static readonly HttpClient SharedHttp = new(new HttpClientHandler { UseCookies = false, UseDefaultCredentials = false }) { Timeout = TimeSpan.FromMinutes(10) };
+    // GitHub's API and Sharper's archives; checks answer with their own.
+    internal HttpClient Http { get; init; } = SharedHttp;
 
     readonly string root;
     readonly IProgress<string> progress;
@@ -160,18 +162,120 @@ internal sealed class PlayerWorld
         source.Save(root);
     }
 
+    // Downloads the source again: the Sharper commit this folder runs, or main's newest for a folder that runs none yet.
     internal async Task<string> FetchSource(CancellationToken token)
     {
         Claim(root);
         using var operation = Lock();
-        return await Source.Fetch(root, Http, progress, token);
+        return (await BuildSourceHeld(token, again: true)).Folder;
     }
+
+    // The commit of Sharper's main this folder runs: the recorded one, else the one its tools or its fetched tree name (an
+    // install from before the launcher recorded it); null before the first install.
+    internal SharperCommit? InstalledSharper => SharperCommit.Load(root) ??
+        SharperSource.MainCommitIn(SharperSource.BuiltFrom(Path.Combine(root, NativeTools.Folder))) ??
+        SharperSource.MainCommitIn(SharperSource.BuiltFrom(Path.Combine(root, SharperSource.FetchedFolder)));
+
+    // The source this folder builds from: the player's own choice, or Sharper's main at the commit installed here.
+    // Null when it runs main and nothing is installed yet.
+    SharperSource? Building => Source is { IsMain: true } main ? InstalledSharper is { } installed ? main.At(installed) : null : Source;
 
     string SourceFolder => Source.Current(root) ?? throw new InvalidOperationException("Fetch Sharper's source first (EveSharper.Launcher source fetch).");
 
-    // The tree to build from: the chosen source's, fetched again when the folder holds another source's (an earlier
-    // launcher's branch, or a source the player has since changed). Callers hold the folder's lock.
-    async Task<string> BuildSourceHeld(CancellationToken token) => Source.Fetched(root) ?? await Source.Fetch(root, Http, progress, token);
+    // The tree to build from: the source this folder builds, fetched again when the folder holds another source's tree (a
+    // source the player has since changed). A folder that runs main and has nothing installed yet takes main's newest
+    // commit and records it; one that has keeps its commit until the player accepts an update. Callers hold the lock.
+    async Task<(SharperSource Source, string Folder)> BuildSourceHeld(CancellationToken token, bool again = false)
+    {
+        SharperCommit? newest = null;
+        var source = Building ?? SharperSource.Main.At(newest = await SharperSource.Main.Newest(Http, token));
+        string folder = (again ? null : source.Fetched(root)) ?? await source.Fetch(root, Http, progress, token);
+        if (newest != null)
+        {
+            newest.Save(root);
+            progress.Report("Installed Sharper's main at " + newest.Describe + ".");
+        }
+        return (source, folder);
+    }
+
+    // Main's newest commit when it is not the one this folder runs; null when the folder runs another source, has no
+    // Sharper installed yet, or main has not moved.
+    internal async Task<SharperUpdate?> CheckSharperUpdate(CancellationToken token)
+    {
+        if (!Source.IsMain || InstalledSharper is not { } installed) return null;
+        var newest = await SharperSource.Main.Newest(Http, token);
+        return newest.Commit == installed.Commit ? null : new(installed, newest);
+    }
+
+    // Updates the folder to a newer commit of Sharper's main the player accepted: the source, the tools and, for a world
+    // set up here, its image are all built beside the installed ones first, and replace them only once every build has
+    // passed, so a failed update keeps the working version.
+    internal async Task UpdateSharper(SharperCommit newest, CancellationToken token)
+    {
+        if (!Source.IsMain) throw new InvalidOperationException("This folder builds " + Source.Describe + "; choose Sharper's main to update it (source set --main).");
+        var next = SharperSource.Main.At(newest);
+        Claim(root);
+        using var operation = Lock();
+        if (InstalledSharper?.Commit == newest.Commit) return;
+        bool hosted = Env != null;
+        if (hosted)
+        {
+            await docker.Ensure(false, token);
+            if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before updating Sharper.");
+        }
+        string staging = Path.Combine(root, UpdateFolder);
+        if (Directory.Exists(staging)) Directory.Delete(staging, true);
+        try
+        {
+            progress.Report("Updating Sharper to main at " + newest.Describe + "…");
+            string source = await next.Fetch(staging, Http, progress, token);
+            await EnsureSupport(token);
+            await EnsureSdk(token);
+            string tools = Path.Combine(staging, NativeTools.Folder);
+            await NativeTools.Build(commands, SdkDotnet, source, next.Identity, tools, progress, token);
+            if (hosted)
+            {
+                progress.Report("Building Sharper's image from source…");
+                await commands.Checked(new ComposeStack(docker.Cli, source, WorldFolder).SetupBuild(Project), "Building Sharper's image", token, Progress);
+            }
+            ReplaceFolders((source, Path.Combine(root, SharperSource.FetchedFolder)), (tools, Path.Combine(root, NativeTools.Folder)));
+            newest.Save(root);
+            progress.Report("Sharper updated to main at " + newest.Describe + ".");
+        }
+        finally { if (Directory.Exists(staging)) Directory.Delete(staging, true); }
+    }
+
+    // Where an update builds before it replaces the installed source and tools.
+    internal const string UpdateFolder = "sharper-update";
+
+    // Puts each prepared folder in place of its target: the targets move aside first, and when one move fails every
+    // folder goes back where it was.
+    static void ReplaceFolders(params (string Next, string Target)[] moves)
+    {
+        var undo = new Stack<Action>();
+        var old = new List<string>();
+        try
+        {
+            foreach (var (next, target) in moves)
+            {
+                if (Directory.Exists(target))
+                {
+                    string aside = target + ".old-" + Guid.NewGuid().ToString("N");
+                    Directory.Move(target, aside);
+                    old.Add(aside);
+                    undo.Push(() => Directory.Move(aside, target));
+                }
+                Directory.Move(next, target);
+                undo.Push(() => Directory.Move(target, next));
+            }
+        }
+        catch
+        {
+            while (undo.Count != 0) undo.Pop()();
+            throw;
+        }
+        foreach (var aside in old) Directory.Delete(aside, true);
+    }
     ComposeStack Stack => new(docker.Cli, SourceFolder, WorldFolder);
     string Project => Env?.Project ?? ComposeStack.ProjectFor(WorldFolder);
 
@@ -215,7 +319,7 @@ internal sealed class PlayerWorld
         await docker.Ensure(false, token);
         string source;
         Claim(root);
-        using (Lock()) source = await BuildSourceHeld(token);
+        using (Lock()) source = (await BuildSourceHeld(token)).Folder;
         progress.Report("Building Sharper's image from source…");
         await commands.Checked(new ComposeStack(docker.Cli, source, WorldFolder).SetupBuild(Project), "Building Sharper's image", token, Progress);
     }
@@ -232,10 +336,9 @@ internal sealed class PlayerWorld
     async Task BuildToolsHeld(CancellationToken token)
     {
         await EnsureSupport(token);
-        var chosen = Source;
-        string source = await BuildSourceHeld(token);
+        var (source, folder) = await BuildSourceHeld(token);
         await EnsureSdk(token);
-        await NativeTools.Build(commands, SdkDotnet, source, chosen.Identity, Path.Combine(root, NativeTools.Folder), progress, token);
+        await NativeTools.Build(commands, SdkDotnet, folder, source.Identity, Path.Combine(root, NativeTools.Folder), progress, token);
     }
 
     // The pinned SDK archive; checks use a small one.
@@ -306,8 +409,8 @@ internal sealed class PlayerWorld
     async Task EnsureNativeTools(CancellationToken token)
     {
         await EnsureSupport(token);
-        // Tools built from another source than the chosen one (an earlier launcher's branch) are built again.
-        if (!Tools.Present || SharperSource.BuiltFrom(Path.Combine(root, NativeTools.Folder)) != Source.Identity) await BuildToolsHeld(token);
+        // Tools built from another source than the one this folder builds (a source the player has since changed) are built again.
+        if (!Tools.Present || Building is not { } source || SharperSource.BuiltFrom(Path.Combine(root, NativeTools.Folder)) != source.Identity) await BuildToolsHeld(token);
     }
 
     // Everything a player who only connects needs besides the client: the runtime, Sharper's source and its tools.
@@ -445,7 +548,7 @@ internal sealed class PlayerWorld
             File.Copy(mode.CertificateFile, Path.Combine(WorldFolder, SuppliedCertificate), true);
             File.Copy(mode.KeyFile!, Path.Combine(WorldFolder, SuppliedKey), true);
         }
-        var stack = new ComposeStack(docker.Cli, await BuildSourceHeld(token), WorldFolder);
+        var stack = new ComposeStack(docker.Cli, (await BuildSourceHeld(token)).Folder, WorldFolder);
         string project = Project;
         progress.Report("Building Sharper's image from source…");
         await commands.Checked(stack.SetupBuild(project), "Building Sharper's image", token, Progress);

@@ -14,10 +14,12 @@ internal static class Cli
           prepare [world options] [--install-docker] [--static-cache <file>] [--sde <zip>]
                                     the whole first-time setup the Install button runs
           docker status | start | install
-          source show | fetch | set --reviewed
-                                    Sharper's reviewed commit, checked after download (the default)
+          source show | fetch | set --main
+                                    Sharper's main (the default): the commit this folder runs, checked after download
+          source update [--apply]           show whether Sharper's main has moved past this folder's commit; --apply
+                                    rebuilds the tools (and a hosted world's image) at main's newest commit
           source set --github <owner/repo[@ref]> --unreviewed | set --folder <path> --unreviewed
-                                    build your own choice of Sharper instead, not checked against a review
+                                    build your own choice of Sharper instead, not Sharper's main
           image build
           tools build                        build Sharper's tools from source with the pinned .NET SDK
           cache build [--sde <zip>] [--client <folder>] | import <file>
@@ -197,24 +199,25 @@ internal static class Cli
                     default: options.End(); await world.InstallDocker(token); Console.WriteLine("Docker Desktop is installed."); return 0;
                 }
             case "source":
-                switch (Sub("show", "set", "fetch"))
+                switch (Sub("show", "set", "fetch", "update"))
                 {
                     case "show":
                         options.End();
                         var source = world.Source;
                         Console.WriteLine("Source: " + source.Describe);
+                        if (source.IsMain) Console.WriteLine("Installed: " + (world.InstalledSharper is { } installed ? "Sharper's main at " + installed.Describe : "not yet"));
                         Console.WriteLine("Fetched: " + (source.Fetched(world.Root) ?? (source.Current(world.Root) != null ? "another source's tree; the next build fetches this one" : "not yet")));
                         return 0;
                     case "set":
                     {
                         string? github = options.Value("--github"), local = options.Value("--folder");
-                        bool reviewed = options.Flag("--reviewed"), unreviewed = options.Flag("--unreviewed");
+                        bool main = options.Flag("--main"), unreviewed = options.Flag("--unreviewed");
                         options.End();
-                        if ((github != null ? 1 : 0) + (local != null ? 1 : 0) + (reviewed ? 1 : 0) != 1 || unreviewed == reviewed)
-                            throw new UsageException("Use source set --reviewed, or source set --github <owner/repo[@ref]> --unreviewed or --folder <path> --unreviewed " +
-                                "to build a Sharper that is not the reviewed commit.");
+                        if ((github != null ? 1 : 0) + (local != null ? 1 : 0) + (main ? 1 : 0) != 1 || unreviewed == main)
+                            throw new UsageException("Use source set --main, or source set --github <owner/repo[@ref]> --unreviewed or --folder <path> --unreviewed " +
+                                "to build a Sharper that is not Sharper's main.");
                         SharperSource chosen;
-                        if (reviewed) chosen = SharperSource.Default;
+                        if (main) chosen = SharperSource.Main;
                         else if (local != null) chosen = SharperSource.Local(local);
                         else
                         {
@@ -223,6 +226,27 @@ internal static class Cli
                         }
                         world.SetSource(chosen);
                         Console.WriteLine("Source saved: " + chosen.Describe);
+                        return 0;
+                    }
+                    case "update":
+                    {
+                        bool apply = options.Flag("--apply");
+                        options.End();
+                        if (!world.Source.IsMain) throw new InvalidOperationException("This folder builds " + world.Source.Describe + "; source set --main follows Sharper's main.");
+                        var installed = world.InstalledSharper ?? throw new InvalidOperationException("Sharper is not installed in this folder yet; installing takes main's newest commit.");
+                        if (await world.CheckSharperUpdate(token) is not { } update)
+                        {
+                            Console.WriteLine("Sharper is up to date: main at " + installed.Describe + ".");
+                            return 0;
+                        }
+                        if (!apply)
+                        {
+                            Console.WriteLine($"Sharper update: this folder runs main at {update.Installed.Describe}; main is now at {update.Newest.Describe}.");
+                            Console.WriteLine("Apply it with: source update --apply");
+                            return 0;
+                        }
+                        await world.UpdateSharper(update.Newest, token);
+                        Console.WriteLine("Sharper updated to main at " + update.Newest.Describe + ".");
                         return 0;
                     }
                     default: options.End(); Console.WriteLine(await world.FetchSource(token)); return 0;
@@ -330,6 +354,7 @@ internal static class Cli
                 var status = await world.RefreshStatus(token);
                 Console.WriteLine($"{(status.Running ? "running" : "stopped")}{(status.Running && !status.Healthy ? " (not healthy yet)" : "")}: {status.Summary}");
                 if (world.Env is { } env) Console.WriteLine(env.Mode == "remote" ? "Players connect with " + env.Connection : "Published on " + env.Bind);
+                Console.WriteLine("Sharper: " + (world.Source.IsMain ? world.InstalledSharper is { } installed ? "main at " + installed.Describe : "not installed" : world.Source.Describe));
                 return 0;
             }
             case "logs":

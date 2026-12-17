@@ -7,7 +7,7 @@ The EveSharper desktop launcher uses C# and Avalonia. On Windows x64 it sets up 
 A hosted world runs with **Docker Compose from Sharper's source**, the same stack `./sharper` drives on Linux. There are no server packages. **Install** does the whole setup in the folder selected under **Host a world**:
 
 1. Checks Docker. If Docker Desktop is missing, the launcher asks before installing it with `winget` (administrator rights; Docker Desktop needs WSL 2 and may ask for a restart). A stopped Docker Desktop is started.
-2. Fetches Sharper's source: by default one reviewed commit of `rrfarmer/EveSharper`, pinned in this launcher build. The archive is downloaded by that commit's ID and nothing is built from it unless its files make exactly that commit's git tree; the tools and the image are built again whenever the fetched source is not the chosen one. You can choose another repository at a branch, tag or commit, or a local folder, with `source set ... --unreviewed`; the launcher then always names it as your choice, not the reviewed commit, and `source set --reviewed` goes back. Until that repository is public, choose a local folder (`source set --folder <path> --unreviewed`).
+2. Fetches Sharper's source: by default Sharper's main (`rrfarmer/EveSharper`), its production release. A new install asks GitHub for main's newest commit, downloads that commit by its ID and builds nothing from it unless its files make exactly that commit's git tree; the install records the commit (`sharper-commit.json`) and keeps building from it. When main moves on, the window shows a Sharper update (title bar and Settings, with the installed commit's short ID and date) and the command line shows it with `source update`; only when the player accepts (Update Sharper, or `source update --apply`) does the launcher download and check the new commit and build the tools, and a hosted world's image, beside the installed ones, replacing them only when every build has passed, so a failed update keeps the working version. Host and players can compare the commit they run in Settings, `source show` or `world status`. You can choose another repository at a branch, tag or commit, or a local folder, with `source set ... --unreviewed`; the launcher then always names it as your choice, not Sharper's main, and `source set --main` goes back. Until that repository is public, choose a local folder (`source set --folder <path> --unreviewed`).
 3. Installs the EVE client (33.2 GB download, 52.5 GB to extract; matching files and ZIPs in the folder or its `downloads` subfolder are reused).
 4. Builds Sharper's image for the world, and builds Sharper's tools on this PC from the same source with a pinned .NET SDK (10.0.405). The SDK archive stays in `downloads`; before every build it is checked against its SHA-256 and the unpacked SDK against the archive, and an SDK that differs is unpacked again. The tools run with the .NET runtime the launcher carries. The world folder (database password, TLS key), saved passwords, the SDK and a moved world's database dump are open to your Windows user alone, also when the install folder is shared with other users.
 5. Builds the static cache natively from the client and the static data export, or uses a `static.evescache` you copy in (`cache import`).
@@ -44,7 +44,8 @@ EveSharper.Launcher [--folder <install folder>] [--support-zip <player-support.z
 
   prepare [world options] [--install-docker] [--static-cache <file>] [--sde <zip>]
   docker status | start | install
-  source show | fetch | set --reviewed
+  source show | fetch | set --main
+  source update [--apply]
   source set --github <owner/repo[@ref]> --unreviewed | set --folder <path> --unreviewed
   image build
   tools build

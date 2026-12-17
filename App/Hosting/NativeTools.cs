@@ -49,7 +49,7 @@ internal sealed record ClientRoute(string? World, string? Server, int ServerPort
 internal sealed record ClientPlan(string Program, string Folder, string Container, IReadOnlyDictionary<int, string> Forwards,
     string? Profile = null, IReadOnlyList<string>? Writes = null)
 {
-    const string Outdated = "This Sharper's start-client does not run the client in its own AppContainer. Fetch a newer Sharper source (source fetch), then build its tools again (tools build).";
+    const string Outdated = "This Sharper's start-client does not run the client in its own AppContainer. Update Sharper to main's newest commit (Update Sharper in Settings, or source update --apply).";
 
     internal static ClientPlan Parse(string output)
     {
@@ -231,7 +231,7 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
         if (result.ExitCode != 0 && slot > 1 && result.Output.Contains("start-client <client-dir>", StringComparison.Ordinal) &&
             !result.Output.Contains("--profile", StringComparison.Ordinal))
             throw new InvalidDataException("This Sharper's start-client gives every client the same settings, so another client would change the " +
-                "first one's. Fetch a newer Sharper source (source fetch), then build its tools again (tools build).");
+                "first one's. Update Sharper to main's newest commit (Update Sharper in Settings, or source update --apply).");
         if (result.ExitCode != 0) throw new IOException($"Planning the EVE client start failed (exit {result.ExitCode}). {result.Tail}".Trim());
         var plan = ClientPlan.Parse(result.Output);
         plan.CheckFor(client, route, slot);

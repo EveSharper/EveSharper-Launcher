@@ -9,19 +9,42 @@ using System.Text.RegularExpressions;
 
 namespace EveSharper.Launcher;
 
-// Where the launcher gets Sharper's source. By default it is one reviewed commit of rrfarmer/EveSharper: the launcher
-// downloads that commit's archive from codeload.github.com (anonymously) and builds only when the archive's files make
-// exactly that commit's git tree (Tree), so a moved branch or a changed download never changes what this launcher builds
-// and runs. A player may choose another GitHub repository at a branch, tag or commit, or a folder on this PC; that is
-// their own code, not checked against a reviewed commit, and is always named so. The default repository is private
-// today; players can fetch it once it is public, and until then a local folder works.
+// One commit of Sharper's main: its ID, its git tree ID and when it was committed (null for an install from before the
+// launcher recorded it).
+internal sealed record SharperCommit(string Commit, string Tree, DateTimeOffset? Date)
+{
+    // The Sharper commit an install folder runs: its tools, and a hosted world's image, are built from it.
+    internal const string File = "sharper-commit.json";
+
+    internal string Short => Commit[..12];
+    internal string Describe => Short + (Date is { } date ? " from " + date.ToUniversalTime().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) : "");
+
+    internal static SharperCommit? Load(string root)
+    {
+        string path = Path.Combine(root, File);
+        if (!System.IO.File.Exists(path)) return null;
+        var saved = JsonSerializer.Deserialize<SharperCommit>(System.IO.File.ReadAllBytes(path));
+        if (saved?.Commit is null || saved.Tree is null) throw new InvalidDataException($"Unreadable {path}.");
+        SharperSource.Main.At(saved);
+        return saved;
+    }
+
+    internal void Save(string root) => PlayerAssets.ReplaceClientFile(Path.Combine(root, File), JsonSerializer.SerializeToUtf8Bytes(this));
+}
+
+// A newer commit of Sharper's main than the one an install folder runs, offered to the player; nothing changes until they accept.
+internal sealed record SharperUpdate(SharperCommit Installed, SharperCommit Newest);
+
+// Where the launcher gets Sharper's source. By default it is Sharper's main (rrfarmer/EveSharper), the production release:
+// the launcher resolves main's newest commit with GitHub's API, downloads that commit's archive from codeload.github.com
+// (anonymously) and builds only when the archive's files make exactly that commit's git tree, so a changed download never
+// changes what it builds and runs. An install keeps the commit it was built from (SharperCommit) until the player accepts
+// an update to main's newest one. A player may choose another GitHub repository at a branch, tag or commit, or a folder
+// on this PC; that is their own code, not checked against a commit, and is always named so. The default repository is
+// private today; players can fetch it once it is public, and until then a local folder works.
 internal sealed record SharperSource(string? Folder, string Owner, string Repository, string Ref, string? Tree = null)
 {
-    // The reviewed Sharper commit (main on 2026-12-16, with start-client, configure-client, check-dev-client,
-    // restore-client and joined clients) and its git tree ID.
-    internal const string ReviewedCommit = "74de6e48c2c0e6f807167c5231a0bd4f3c5289f4";
-    internal const string ReviewedTree = "1105db5e65b51c4c2f277683ab3a2cae9201c3c6";
-    internal static readonly SharperSource Default = new(null, "rrfarmer", "EveSharper", ReviewedCommit, ReviewedTree);
+    internal static readonly SharperSource Main = new(null, "rrfarmer", "EveSharper", "main");
     internal const string SettingsFile = "sharper-source.json";
     internal const string FetchedFolder = "sharper-source";
     // Written into a fetched tree and into the tools built from it: the source they came from (Identity).
@@ -33,14 +56,61 @@ internal sealed record SharperSource(string? Folder, string Owner, string Reposi
     static readonly string[] Required = ["compose.yaml", "compose.local.yaml", "compose.remote.yaml", "Dockerfile",
         Path.Combine("src", "EveSharper.Tools", "EveSharper.Tools.csproj")];
 
-    internal bool Reviewed => this == Default;
+    internal bool IsMain => this == Main;
+    // One commit of Sharper's main, checked against its tree after download.
+    bool MainCommit => Tree != null && Folder == null && Owner == Main.Owner && Repository == Main.Repository;
 
-    internal string Describe => Reviewed ? $"Sharper's reviewed commit {Ref[..12]} (github.com/{Owner}/{Repository})"
-        : (Folder ?? $"github.com/{Owner}/{Repository} at {Ref}") + " (your choice, not Sharper's reviewed commit)";
+    internal string Describe => IsMain ? $"Sharper's main (github.com/{Owner}/{Repository}), each commit checked after download"
+        : MainCommit ? $"Sharper's main at commit {Ref[..12]} (github.com/{Owner}/{Repository})"
+        : (Folder ?? $"github.com/{Owner}/{Repository} at {Ref}") + " (your choice, not Sharper's main)";
 
     // What a fetched tree and the tools built from it must name to count as this source's.
     internal string Identity => Folder != null ? "folder " + Folder
         : Tree != null ? $"github.com/{Owner}/{Repository} commit {Ref} tree {Tree}" : $"github.com/{Owner}/{Repository} at {Ref}";
+
+    // Main's commit as a source that builds only from an archive of exactly that commit's tree.
+    internal SharperSource At(SharperCommit commit)
+    {
+        if (!IsMain) throw new InvalidOperationException("Only Sharper's main is installed by commit.");
+        var source = this with { Ref = commit.Commit, Tree = commit.Tree };
+        source.Validate();
+        return source;
+    }
+
+    static readonly Regex MainIdentity = new($@"^github\.com/{Main.Owner}/{Main.Repository} commit ([0-9a-f]{{40}}) tree ([0-9a-f]{{40}})\z");
+
+    // The commit of Sharper's main a fetched tree or built tools name (an install from before the launcher recorded its
+    // commit names it only there), or null when they name another source.
+    internal static SharperCommit? MainCommitIn(string? identity) =>
+        identity != null && MainIdentity.Match(identity) is { Success: true } match ? new(match.Groups[1].Value, match.Groups[2].Value, null) : null;
+
+    // Main's newest commit, its tree and its date, from GitHub's API (anonymously).
+    internal async Task<SharperCommit> Newest(HttpClient http, CancellationToken token)
+    {
+        if (!IsMain) throw new InvalidOperationException("Only Sharper's main is followed to its newest commit.");
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{Owner}/{Repository}/commits/{Ref}");
+        request.Headers.UserAgent.ParseAdd("EveSharper-Launcher/0.1");
+        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+        using var response = await http.SendAsync(request, token);
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.UnprocessableEntity)
+            throw new IOException($"GitHub has no public {Owner}/{Repository} main. Sharper's repository may still be private: " +
+                "choose a local source folder until it is public (EveSharper.Launcher source set --folder <path> --unreviewed).");
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token));
+        try
+        {
+            var root = json.RootElement;
+            var commit = root.GetProperty("commit");
+            var newest = new SharperCommit(root.GetProperty("sha").GetString()!, commit.GetProperty("tree").GetProperty("sha").GetString()!,
+                commit.GetProperty("committer").GetProperty("date").GetDateTimeOffset());
+            At(newest);
+            return newest;
+        }
+        catch (Exception error) when (error is KeyNotFoundException or InvalidOperationException or FormatException or InvalidDataException or NullReferenceException)
+        {
+            throw new InvalidDataException($"GitHub's answer for {Owner}/{Repository} main names no commit and tree.");
+        }
+    }
 
     internal static SharperSource GitHub(string repository, string? reference)
     {
@@ -50,7 +120,7 @@ internal sealed record SharperSource(string? Folder, string Owner, string Reposi
         return source;
     }
 
-    internal static SharperSource Local(string folder) => new(Path.GetFullPath(folder), Default.Owner, Default.Repository, Default.Ref);
+    internal static SharperSource Local(string folder) => new(Path.GetFullPath(folder), Main.Owner, Main.Repository, Main.Ref);
 
     internal void Validate()
     {
@@ -76,7 +146,7 @@ internal sealed record SharperSource(string? Folder, string Owner, string Reposi
     internal static SharperSource Load(string root)
     {
         string path = Path.Combine(root, SettingsFile);
-        if (!File.Exists(path)) return Default;
+        if (!File.Exists(path)) return Main;
         var saved = JsonSerializer.Deserialize<SharperSource>(File.ReadAllBytes(path)) ?? throw new InvalidDataException($"Unreadable {path}.");
         saved.Validate();
         return saved;
@@ -87,7 +157,7 @@ internal sealed record SharperSource(string? Folder, string Owner, string Reposi
         Validate();
         Directory.CreateDirectory(root);
         string path = Path.Combine(root, SettingsFile);
-        if (Reviewed) File.Delete(path);
+        if (IsMain) File.Delete(path);
         else PlayerAssets.ReplaceClientFile(path, JsonSerializer.SerializeToUtf8Bytes(this));
     }
 
@@ -125,6 +195,8 @@ internal sealed record SharperSource(string? Folder, string Owner, string Reposi
             progress.Report($"Using Sharper's source in {Describe}.");
             return Folder;
         }
+        // Main moves, so it is fetched only as one of its commits, checked against that commit's tree.
+        if (IsMain) throw new InvalidOperationException("Sharper's main is fetched by commit, never as a moving branch.");
         string target = Path.Combine(root, FetchedFolder);
         string temp = target + "." + Guid.NewGuid().ToString("N");
         progress.Report($"Downloading {Describe}…");

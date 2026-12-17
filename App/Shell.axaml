@@ -119,7 +119,7 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         <Border Background="#11161B" BorderThickness="0,0,0,1" BorderBrush="#343A40">
-            <Grid ColumnDefinitions="*,Auto,Auto,Auto">
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto">
                 <Border x:Name="TitleGrip" Background="Transparent" PointerPressed="TitlePressed">
                     <TextBlock Margin="24,0" VerticalAlignment="Center" FontFamily="Segoe UI, sans-serif" FontSize="16" LetterSpacing="2.1" IsHitTestVisible="False"><Run Text="EVE" FontWeight="Bold" Foreground="#E9B878"/><Run Text="SHARPER" FontWeight="SemiBold" Foreground="#EBECEA"/></TextBlock>
                 </Border>
@@ -127,11 +127,15 @@
                     <Path Classes="spinner" RenderTransform="rotate(0deg)" Data="M 6,1 A 5,5 0 1 1 1,6" Width="12" Height="12" Stroke="#D5B589" StrokeThickness="1.5" RenderTransformOrigin="50%,50%"/>
                     <TextBlock Text="Updating…" Foreground="#B4BABD" FontSize="11" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
                 </StackPanel>
-                <Button x:Name="ProjectLink" Grid.Column="2" Content="GitHub" Click="PageClick"
+                <Button x:Name="SharperNotice" Grid.Column="2" IsVisible="False" Content="Sharper update" Click="SharperNoticeClick"
+                    AutomationProperties.Name="A Sharper update is available" ToolTip.Tip="Sharper's main has a newer commit than an installation here"
+                    VerticalAlignment="Center" Padding="9,4" Margin="9,0,0,0" MinHeight="26" FontSize="12"
+                    Foreground="#E8C697" Background="Transparent" BorderThickness="0"/>
+                <Button x:Name="ProjectLink" Grid.Column="3" Content="GitHub" Click="PageClick"
                     AutomationProperties.Name="EveSharper launcher source on GitHub" ToolTip.Tip="View the launcher source on GitHub"
                     VerticalAlignment="Center" Padding="9,4" Margin="9,0,12,0" MinHeight="26" FontSize="12"
                     Foreground="#B1B6BA" Background="Transparent" BorderThickness="0"/>
-                <StackPanel x:Name="WindowButtons" Grid.Column="3" IsVisible="False" Orientation="Horizontal">
+                <StackPanel x:Name="WindowButtons" Grid.Column="4" IsVisible="False" Orientation="Horizontal">
                     <Button Classes="caption" Click="MinimizeClick" AutomationProperties.Name="Minimize"><Path Data="M 1,6 L 11,6"/></Button>
                     <Button Classes="caption" x:Name="MaximizeButton" Click="MaximizeClick" AutomationProperties.Name="Maximize"><Path x:Name="MaximizeGlyph" Data="M 1.5,1.5 H 10.5 V 10.5 H 1.5 Z"/></Button>
                     <Button Classes="caption close" Click="WindowCloseClick" AutomationProperties.Name="Close window"><Path Data="M 1.5,1.5 L 10.5,10.5 M 10.5,1.5 L 1.5,10.5"/></Button>
@@ -258,6 +262,12 @@
                                 </StackPanel></Border>
                             </TabItem>
                         </TabControl>
+                        <Border Classes="settingGroup" Margin="14,4,0,0"><StackPanel Spacing="4">
+                            <TextBlock Classes="settingTitle" Text="Sharper"/>
+                            <TextBlock x:Name="SharperInstalled" Classes="hint" AutomationProperties.LiveSetting="Polite"/>
+                            <TextBlock x:Name="SharperOffer" Classes="hint" IsVisible="False" Foreground="#E8C697" AutomationProperties.LiveSetting="Polite"/>
+                            <Button x:Name="UpdateSharper" Content="Update Sharper…" Click="UpdateSharperClick" IsVisible="False" Padding="14,7" HorizontalAlignment="Left"/>
+                        </StackPanel></Border>
                         <Button x:Name="RemoveSetup" Content="Remove installation…" Click="RemoveClick" Margin="14,16,0,4"
                                 Padding="14,7" HorizontalAlignment="Left" Background="Transparent" BorderBrush="#5E4F4F" Foreground="#E3C0B9"/>
                     </StackPanel>
