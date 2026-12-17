@@ -539,6 +539,15 @@ internal static class HostingChecks
             "A saved sharing choice without its TLS choice is refused.");
         await Throws<InvalidDataException>(() => { new WorldMode("local", "127.0.0.1").Validate(); return Task.CompletedTask; },
             "A local world never listens on 127.0.0.1, which start-client's relay holds.");
+        foreach (var listen in new[] { "0.0.0.0", "127.0.0.1", "::" })
+            await Throws<InvalidDataException>(() => { new WorldMode("remote-tls", listen, "play.example", 26000).Validate(); return Task.CompletedTask; },
+                $"A shared world never listens on {listen} at a port the host's own client relay needs.", "could not play the world");
+        new WorldMode("remote-tls", "192.168.1.5", "play.example", 26000).Validate();
+        new WorldMode("remote-plaintext", "0.0.0.0", "play.example", 27000).Validate();
+        var network = new[] { IPAddress.Parse("192.168.1.5"), IPAddress.Parse("10.0.0.7") };
+        Check(WorldMode.DefaultListen("10.0.0.7", network) == "10.0.0.7" && WorldMode.DefaultListen("play.example", network) == null &&
+            WorldMode.DefaultListen("play.example", network[..1]) == "192.168.1.5" && WorldMode.DefaultListen(null, []) == null,
+            "A shared world listens by default on the address players enter when it is this PC's, else on this PC's only network address.");
     }
 
     static async Task Plans(string client)

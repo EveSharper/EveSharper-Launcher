@@ -30,6 +30,12 @@ internal sealed record WorldMode(string Mode, string Listen, string? Address = n
     internal static WorldMode Local(string? bind = null) => new("local", bind ?? LocalAddress);
     internal bool Remote => Mode != "local";
 
+    // The address a shared world listens on when none is named, as the window does: the address players enter when it is
+    // one of this PC's network addresses, else this PC's only network address; null when that cannot be told.
+    internal static string? DefaultListen(string? address, IReadOnlyCollection<IPAddress> network) =>
+        IPAddress.TryParse(address, out var named) && network.Contains(named) ? named.ToString()
+            : network.Count == 1 ? network.First().ToString() : null;
+
     internal void Validate()
     {
         if (Mode is not ("local" or "remote-tls" or "remote-plaintext")) throw new InvalidDataException("Choose local, remote-tls or remote-plaintext.");
@@ -40,6 +46,12 @@ internal sealed record WorldMode(string Mode, string Listen, string? Address = n
             throw new InvalidDataException("Local play cannot publish Sharper on 127.0.0.1: the EVE client's relay listens there. Use 127.0.0.2.");
         if (Remote && string.IsNullOrWhiteSpace(Address)) throw new InvalidDataException("Name the address players enter.");
         if (Port is < 1 or > 65535) throw new InvalidDataException("Choose a player port between 1 and 65535.");
+        // Playing on this PC, start-client's relay listens on 127.0.0.1 at the world's ports; a player listener on every
+        // address or on 127.0.0.1 at one of them would leave the host unable to play its own world.
+        if (Remote && ClientRoute.WorldPorts.Contains(Port) &&
+            (listen.Equals(IPAddress.Any) || listen.Equals(IPAddress.IPv6Any) || listen.Equals(IPAddress.Loopback) || listen.Equals(IPAddress.IPv6Loopback)))
+            throw new InvalidDataException($"A player listener on {Listen} port {Port} takes the port the EVE client's relay needs on 127.0.0.1, so this PC " +
+                "could not play the world. Listen on this PC's network address (--listen), or choose a port outside 5222 and 26000-26003.");
         if ((CertificateFile == null) != (KeyFile == null)) throw new InvalidDataException("Select both the certificate and its private key.");
         if (CertificateFile != null && Mode != "remote-tls") throw new InvalidDataException("A certificate is used only with remote-tls.");
     }

@@ -33,6 +33,8 @@ internal static class Cli
 
         world options: [--mode local|remote-tls|remote-plaintext] [--listen <ip>] [--address <host>] [--port <n>]
                        [--cert-file <pem> --key-file <pem>]   (default: local on 127.0.0.2)
+                       a shared world listens on this PC's network address (--listen, default: --address when it is
+                       one, else this PC's only one), never on 0.0.0.0 or 127.0.0.1 at the ports this PC's client needs
         The install folder defaults to the one the window uses.
         """;
 
@@ -140,8 +142,15 @@ internal static class Cli
             string? listen = Value("--listen"), address = Value("--address"), port = Value("--port");
             string? cert = Value("--cert-file"), key = Value("--key-file");
             if (port != null && !int.TryParse(port, out _)) throw new UsageException("--port needs a number.");
+            if (mode != "local" && listen == null)
+            {
+                var network = WorldSharing.LanAddresses();
+                listen = WorldMode.DefaultListen(address, network) ?? throw new UsageException(
+                    "Name the network address of this PC that players reach with --listen (" +
+                    (network.Length == 0 ? "this PC has none" : string.Join(", ", network.Select(a => a.ToString()))) + ").");
+            }
             var result = mode == "local" ? WorldMode.Local(listen) with { CertificateFile = cert, KeyFile = key }
-                : new WorldMode(mode, listen ?? "0.0.0.0", address, port == null ? 26000 : int.Parse(port),
+                : new WorldMode(mode, listen!, address, port == null ? 26000 : int.Parse(port),
                     cert == null ? null : Path.GetFullPath(cert), key == null ? null : Path.GetFullPath(key));
             try { result.Validate(); }
             catch (InvalidDataException error) { throw new UsageException(error.Message); }
