@@ -25,7 +25,25 @@ internal sealed record CommandResult(int ExitCode, string Output)
 {
     // The program's standard output alone; Output also holds its error output.
     public string StandardOutput { get; init; } = "";
-    internal string Tail => Output.Length <= 900 ? Output : Output[^900..];
+    // The install folder's log that holds everything the program printed (LoggedCommands), or null.
+    public string? Log { get; init; }
+    // The program's last lines that are not blank, at most 900 characters, whole lines but for a last line longer than that:
+    // where a program says why it stopped.
+    internal string Tail
+    {
+        get
+        {
+            var lines = Output.Split('\n').Select(line => line.TrimEnd()).Where(line => line.Length > 0).ToArray();
+            if (lines.Length == 0) return "";
+            if (lines[^1].Length >= 900) return lines[^1][^900..];
+            int first = lines.Length - 1, length = lines[^1].Length;
+            while (first > 0 && length + lines[first - 1].Length + 1 <= 900) length += lines[--first].Length + 1;
+            return string.Join('\n', lines[first..]);
+        }
+    }
+    internal string LogNote => Log == null ? "" : $" Everything it printed is in {Log}.";
+    // The failure message of a step: the program's last lines and, when it was logged, where the rest is.
+    internal string Failure(string what) => ($"{what} failed (exit {ExitCode}). {Tail}".Trim() + LogNote).Trim();
 }
 
 internal sealed class CommandNotFoundException(string file) : IOException($"{file} was not found on this PC.")
@@ -132,7 +150,7 @@ internal static class CommandRunnerExtensions
         Action<string>? line = null)
     {
         var result = await runner.Run(command, token, line);
-        if (result.ExitCode != 0) throw new IOException($"{what} failed (exit {result.ExitCode}). {result.Tail}".Trim());
+        if (result.ExitCode != 0) throw new IOException(result.Failure(what));
         return result;
     }
 }

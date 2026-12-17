@@ -176,14 +176,10 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
     // The tools name the source they were built from (SharperSource.Identity), so tools from another source are built again.
     internal static async Task Build(ICommandRunner commands, string sdkDotnet, string source, string identity, string destination, IProgress<string> progress, CancellationToken token)
     {
-        progress.Report("Building Sharper's tools from source…");
         string temp = destination + "." + Guid.NewGuid().ToString("N");
         try
         {
-            await commands.Checked(Publish(sdkDotnet, source, temp), "Building Sharper's tools", token, line =>
-            {
-                if (!string.IsNullOrWhiteSpace(line)) progress.Report(line.Length > 160 ? line[..160] : line);
-            });
+            await ToolLog.Step(progress, "Building Sharper's tools…", () => commands.Checked(Publish(sdkDotnet, source, temp), "Building Sharper's tools", token));
             if (!File.Exists(Path.Combine(temp, "EveSharper.Tools.dll"))) throw new InvalidDataException("Sharper's build wrote no EveSharper.Tools.dll.");
             File.WriteAllText(Path.Combine(temp, SharperSource.IdentityFile), identity);
             string? old = Directory.Exists(destination) ? destination + ".old-" + Guid.NewGuid().ToString("N") : null;
@@ -194,8 +190,9 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
         finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
     }
 
+    // What build-static-cache prints, the EVE client's own Python among it, goes to the install's log, not the status line.
     internal Task<string> BuildStaticCache(string sde, string client, string cache, IProgress<string> progress, CancellationToken token) =>
-        commands.Checked(Command("build-static-cache", sde, client, cache), "Building the static cache", token, progress.Report);
+        ToolLog.Step(progress, "Building game data…", () => commands.Checked(Command("build-static-cache", sde, client, cache), "Building game data", token));
 
     // configure-client points the client at 127.0.0.1, where start-client's relay listens; --remote also leaves out the
     // crash-report proxy, which a player listener does not carry.
@@ -211,7 +208,7 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
 
     // restore-client puts back every listed file an earlier launcher or Sharper's legacy setup-client changed.
     internal Task<string> RestoreClient(string client, IProgress<string> progress, CancellationToken token) =>
-        commands.Checked(Command("restore-client", client), "Restoring the EVE client's own files", token, progress.Report);
+        ToolLog.Step(progress, "Restoring the EVE client's own files…", () => commands.Checked(Command("restore-client", client), "Restoring the EVE client's own files", token));
 
     // The settings profile of the client in slot N among the clients open from one folder (the client keeps its window
     // layout, overview and keys in tq/settings_<profile>): the first uses start-client's default, EveSharper, and a later
@@ -232,7 +229,7 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
             !result.Output.Contains("--profile", StringComparison.Ordinal))
             throw new InvalidDataException("This Sharper's start-client gives every client the same settings, so another client would change the " +
                 "first one's. Update Sharper to main's newest commit (Update Sharper in Settings, or source update --apply).");
-        if (result.ExitCode != 0) throw new IOException($"Planning the EVE client start failed (exit {result.ExitCode}). {result.Tail}".Trim());
+        if (result.ExitCode != 0) throw new IOException(result.Failure("Planning the EVE client start"));
         var plan = ClientPlan.Parse(result.Output);
         plan.CheckFor(client, route, slot);
         return plan;

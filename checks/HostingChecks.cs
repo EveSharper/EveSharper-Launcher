@@ -1168,6 +1168,7 @@ internal static partial class HostingChecks
         if (OperatingSystem.IsWindows()) await FollowsMain(Path.Combine(root, "main"));
         if (OperatingSystem.IsWindows()) await SourceZip(Path.Combine(root, "zip"));
         if (OperatingSystem.IsWindows()) await ExistingClient(Path.Combine(root, "existing-client"));
+        if (OperatingSystem.IsWindows()) await StatusAndDisk(Path.Combine(root, "status-and-disk"));
         if (OperatingSystem.IsWindows()) await ChosenClient(Path.Combine(root, "chosen-client"));
         if (OperatingSystem.IsWindows()) Private(Directory.CreateDirectory(Path.Combine(root, "private")).FullName);
     }

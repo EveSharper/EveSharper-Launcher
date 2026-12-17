@@ -94,7 +94,37 @@ internal static class PlayerAssets
         IReadOnlyList<Uri> pinned = archive.Sources.Count > 0 ? archive.Sources : [new Uri(archive.Url ?? ArchiveBase + Uri.EscapeDataString(archive.Name))];
         await new ArchiveDownload(Http) { Chunks = archive.Chunks }.Fetch(playerSource == null ? pinned : [playerSource, .. pinned], cached,
             archive.Bytes, archive.Sha256, done => progress.Report(done.Describe(archive.Name)), progress.Report, token);
+        File.WriteAllText(DownloadedMark(cached), archive.Sha256);
         return cached;
+    }
+
+    // Beside an archive the launcher downloaded itself: an archive without it (one the player put in the folder, also in
+    // downloads, or one an earlier launcher downloaded) is never deleted by the launcher.
+    static string DownloadedMark(string archive) => archive + ".downloaded";
+
+    // Deletes an archive the launcher downloaded itself once nothing needs it; any other file stays.
+    internal static void DiscardDownload(string archive)
+    {
+        string mark = DownloadedMark(archive);
+        if (!File.Exists(mark)) return;
+        File.Delete(archive);
+        File.Delete(mark);
+    }
+
+    // Every file of a verified client archive is in the client folder at its size: what the check after unpacking
+    // asks before the archive may go.
+    internal static bool Unpacked(string zip, string folder, CancellationToken token)
+    {
+        const string top = "EVE Online - 3724492/";
+        using var archive = ZipFile.OpenRead(zip);
+        foreach (var entry in archive.Entries)
+        {
+            token.ThrowIfCancellationRequested();
+            if (entry.Name.Length == 0 || !entry.FullName.StartsWith(top, StringComparison.Ordinal)) continue;
+            var file = new FileInfo(Path.Combine(folder, entry.FullName[top.Length..]));
+            if (!file.Exists || file.Length != entry.Length) return false;
+        }
+        return true;
     }
 
     // A file holds the archive: its exact size and pinned SHA-256, whatever its name.
@@ -151,19 +181,27 @@ internal static class PlayerAssets
         client ??= Client;
         if (HasClient(ClientIn(world))) return;
         bool found = ClientFinder.Scan(world, client).Paths.Any();
-        long bytes = found || MatchesBuild(ClientIn(world)) || CanRepairMissingBuild(world, ClientIn(world)) ? 0 : 52_452_111_953; // Expanded size of the pinned client archive.
+        long unpacked = found || MatchesBuild(ClientIn(world)) || CanRepairMissingBuild(world, ClientIn(world)) ? 0 : ClientUnpackedBytes;
+        long download = 0;
         foreach (var archive in clientOnly ? new[] { client } : new[] { client, Sde })
             if (!(found && archive == client) && !File.Exists(Path.Combine(world, "downloads", archive.Name)) &&
                 (sources == null || !File.Exists(Path.Combine(sources, archive.Name))))
-                bytes += archive.Bytes - ArchiveDownload.OnDisk(Path.Combine(world, "downloads", archive.Name));
-        RequireSpace(world, bytes);
+                download += archive.Bytes - ArchiveDownload.OnDisk(Path.Combine(world, "downloads", archive.Name));
+        // Both are on the disk while the client unpacks; the download goes once the unpacked client passes its check.
+        RequireSpace(world, unpacked + download, unpacked == 0 || download == 0 ? null :
+            $"{Gigabytes(download)} for the download and {Gigabytes(unpacked)} for the unpacked client. The download is deleted once the client is " +
+            $"unpacked and checked, so the install keeps {Gigabytes(unpacked)}.");
     }
 
-    static void RequireSpace(string folder, long bytes)
+    // The unpacked size of the pinned client archive.
+    internal const long ClientUnpackedBytes = 52_452_111_953;
+    static string Gigabytes(long bytes) => $"{bytes / 1e9:F1} GB";
+
+    static void RequireSpace(string folder, long bytes, string? why = null)
     {
         var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!);
         if (drive.AvailableFreeSpace < bytes + (512L << 20))
-            throw new IOException($"{drive.Name} needs at least {(bytes + (512L << 20)) / 1e9:F1} GB free for this step.");
+            throw new IOException($"{drive.Name} needs at least {Gigabytes(bytes + (512L << 20))} free for this step{(why == null ? "." : ": " + why)}");
     }
 
     // Called with a hash-verified archive. Extract only into a new launcher-owned directory.

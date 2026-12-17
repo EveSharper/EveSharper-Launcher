@@ -115,9 +115,13 @@ internal sealed class PlayerWorld
         root = Path.GetFullPath(folder);
         this.progress = progress;
         this.supportZip = supportZip;
-        this.commands = commands ?? SystemCommands.Instance;
-        this.docker = docker ?? DockerEngine.ForThisPC(progress);
+        // What the programs print goes to the install's log; the status line shows the launcher's own step text.
+        Log = new ToolLog(root);
+        this.commands = new LoggedCommands(commands ?? SystemCommands.Instance, Log);
+        this.docker = docker ?? DockerEngine.ForThisPC(progress, Log);
     }
+
+    internal ToolLog Log { get; }
 
     internal string Root => root;
     internal string WorldFolder => Path.Combine(root, "world");
@@ -368,16 +372,15 @@ internal sealed class PlayerWorld
     // dropping a lookup or a connection for a moment) is tried once more; any other failure is reported as it is.
     async Task BuildImageFrom(ComposeStack stack, CancellationToken token)
     {
-        progress.Report("Building Sharper's image from source…");
         var build = stack.SetupBuild(Project);
-        var result = await commands.Run(build, token, Progress);
+        var result = await ToolLog.Step(progress, "Building Sharper's image…", () => commands.Run(build, token));
         if (result.ExitCode != 0 && UnreachedNetwork(result.Output))
         {
             progress.Report("The image build could not reach the network; trying once more…");
             await Task.Delay(RegistryRetry, token);
-            result = await commands.Run(build, token, Progress);
+            result = await ToolLog.Step(progress, "Building Sharper's image…", () => commands.Run(build, token));
         }
-        if (result.ExitCode != 0) throw new IOException($"Building Sharper's image failed (exit {result.ExitCode}). {result.Tail}".Trim());
+        if (result.ExitCode != 0) throw new IOException(result.Failure("Building Sharper's image"));
     }
 
     static bool UnreachedNetwork(string output) =>
@@ -432,11 +435,6 @@ internal sealed class PlayerWorld
         finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
     }
 
-    void Progress(string line)
-    {
-        if (!string.IsNullOrWhiteSpace(line)) progress.Report(line.Length > 160 ? line[..160] : line);
-    }
-
     // ----- Game data and client -----
 
     internal async Task BuildStaticCache(string? sde, string? client, CancellationToken token)
@@ -449,8 +447,9 @@ internal sealed class PlayerWorld
         client ??= Client;
         if (!PlayerAssets.HasClient(client)) throw new InvalidOperationException("Install the EVE client first; the static cache is built from it.");
         PrivateAccess.Folder(WorldFolder);
-        progress.Report("Building the static cache from the client and the static data export…");
         await Tools.BuildStaticCache(Path.GetFullPath(sde), Path.GetFullPath(client), Cache, progress, token);
+        // Nothing reads the static data export once the cache is built; a later rebuild downloads it again.
+        if (File.Exists(Cache)) PlayerAssets.DiscardDownload(sde);
     }
 
     // Uses a static.evescache built elsewhere, for example on another Windows PC.
@@ -597,6 +596,10 @@ internal sealed class PlayerWorld
         {
             await Task.Run(() => PlayerAssets.ExtractClient(zip, Client, progress, token, PlayerAssets.CanRepairMissingBuild(root, Client)), token);
             if (!PlayerAssets.HasClient(Client)) throw new InvalidDataException("The selected installation is missing files for EVE build 3724492.");
+            // The launcher's own download of the archive (33 GB) goes once every file of it is in the client folder at its
+            // size: nothing reads it again, and a repair downloads it again, checked part by part. An archive the player
+            // put anywhere in the folder, downloads included, stays.
+            if (await Task.Run(() => PlayerAssets.Unpacked(zip, Client, token), token)) PlayerAssets.DiscardDownload(zip);
         }
     }
 
@@ -622,7 +625,6 @@ internal sealed class PlayerWorld
             if (await Tools.CheckClient(client, token) is null) return;
         }
         catch (IOException) { }
-        progress.Report("Restoring the EVE client's own files…");
         await Tools.RestoreClient(client, progress, token);
         await Tools.ConfigureClient(client, remote, token);
         if (await Tools.CheckClient(client, token) is { } reasons)
@@ -717,10 +719,8 @@ internal sealed class PlayerWorld
         var stack = new ComposeStack(docker.Cli, (await BuildSourceHeld(token)).Folder, WorldFolder);
         string project = Project;
         await BuildImageFrom(stack, token);
-        progress.Report("Configuring the world…");
-        await commands.Checked(stack.WorldSetup(project, mode.Options()), "Sharper's world-setup", token, Progress);
+        await ToolLog.Step(progress, "Configuring the world…", () => commands.Checked(stack.WorldSetup(project, mode.Options()), "Sharper's world-setup", token));
         var env = Env ?? throw new InvalidDataException("world-setup did not write sharper.env.");
-        progress.Report("Preparing the world database…");
         // A world the earlier launcher kept in this folder moves into this one before Sharper first opens it. The move
         // is committed only once the world is ready; a setup that fails after it takes the moved copy back.
         var kept = OldInstall.PendingMove(root);
@@ -733,7 +733,7 @@ internal sealed class PlayerWorld
                 await move.Run(OldWorldMove.Locate(root, kept!, OldWorldMove.Programs), token);
                 moved = true;
             }
-            await commands.Checked(stack.PrepareStore(env), "Sharper's prepare-store", token, Progress);
+            await ToolLog.Step(progress, "Preparing the world database…", () => commands.Checked(stack.PrepareStore(env), "Sharper's prepare-store", token));
             await PrepareOwner(stack, env, token);
             // The world is ready here: a converted folder becomes this launcher's alone before the move is final, so
             // the released launcher never hosts the old copy beside the moved one.
@@ -762,7 +762,7 @@ internal sealed class PlayerWorld
         var result = await commands.Run(stack.Tool(env, new Dictionary<string, string> { ["EVESHARPER_IDENTITY_PASSWORD"] = password },
             "create-identity", ComposeStack.StoreInContainer, OwnerEmail), token);
         if (result.ExitCode != 0 && !result.Output.Contains("already taken", StringComparison.OrdinalIgnoreCase))
-            throw new IOException($"Sharper's create-identity failed (exit {result.ExitCode}). {result.Tail}");
+            throw new IOException(result.Failure("Sharper's create-identity"));
         if (!saved) PrivateAccess.ReplaceFile(path, Protect(password));
     }
 
@@ -826,8 +826,7 @@ internal sealed class PlayerWorld
                 .Select(ep => ep.Port).Distinct().Order().ToArray();
             if (busy.Length != 0) throw new IOException($"Another program uses ports {string.Join(", ", busy)} on {bind}. Close it before starting the world.");
         }
-        progress.Report("Starting the world…");
-        await commands.Checked(Stack.Up(env), "Starting the world", token, Progress);
+        await ToolLog.Step(progress, "Starting the world…", () => commands.Checked(Stack.Up(env), "Starting the world", token));
         Running = true;
         progress.Report(env.Mode == "remote" ? "World online. Players connect with " + env.Connection : $"World online on {env.Bind}.");
     }
@@ -957,8 +956,7 @@ internal sealed class PlayerWorld
         await CloseClient();
         if (Env is { } env && Source.Current(root) != null)
         {
-            progress.Report("Stopping the world…");
-            await commands.Checked(Stack.Down(env), "Stopping the world", CancellationToken.None, Progress);
+            await ToolLog.Step(progress, "Stopping the world…", () => commands.Checked(Stack.Down(env), "Stopping the world", CancellationToken.None));
         }
         Running = false;
     }

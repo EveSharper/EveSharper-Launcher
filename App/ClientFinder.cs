@@ -15,7 +15,7 @@ internal static class ClientFinder
     // The launcher's own folders at the top of an install folder: its client, runtime, Sharper and world, and what
     // removal set aside. None of them holds a client the player put there.
     static readonly string[] Own = ["client", PlayerWorld.RuntimeFolder, NativeTools.Folder, NativeTools.SdkFolder,
-        SharperSource.FetchedFolder, "world", OldInstall.SupportFolder, SetupRemoval.RemovedFolder];
+        SharperSource.FetchedFolder, "world", OldInstall.SupportFolder, SetupRemoval.RemovedFolder, ToolLog.Folder];
     // A client the launcher is still unpacking ("client.<guid>").
     static readonly Regex Staged = new(@"^client\.[0-9a-f]{32}\z", RegexOptions.IgnoreCase);
 

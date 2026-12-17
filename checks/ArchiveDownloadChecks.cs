@@ -307,7 +307,7 @@ internal static class ArchiveDownloadChecks
 
     // A minimal HTTP/1.1 server: /download/file.zip redirects to /node/file.zip, which serves the bytes, honouring
     // "Range: bytes=a-b" unless told not to. Fail answers 503 and Drop cuts the connection halfway for parts starting there.
-    sealed class RangeServer : IDisposable
+    internal sealed class RangeServer : IDisposable
     {
         internal const string Archive = "/download/file.zip", Node = "/node/file.zip";
         readonly TcpListener listener = new(IPAddress.Loopback, 0);

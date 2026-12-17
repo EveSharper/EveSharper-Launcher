@@ -14,7 +14,14 @@ internal sealed class DockerEngine(ICommandRunner commands, Func<string, bool> f
     internal static readonly TimeSpan StartLimit = TimeSpan.FromMinutes(4);
     static readonly TimeSpan Poll = TimeSpan.FromSeconds(3);
 
-    internal static DockerEngine ForThisPC(IProgress<string> progress) => new(SystemCommands.Instance, File.Exists, Task.Delay, progress);
+    // With an install folder's log, winget's install writes into it; Docker's frequent state checks are not logged.
+    internal static DockerEngine ForThisPC(IProgress<string> progress, ToolLog? log = null) => new(SystemCommands.Instance, File.Exists, Task.Delay, progress)
+    {
+        Installer = log == null ? null : new LoggedCommands(SystemCommands.Instance, log)
+    };
+
+    // Runs winget's install; null runs it with the engine's own commands.
+    internal ICommandRunner? Installer { get; init; }
 
     static string ProgramFiles => Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
     internal static string DesktopPath => Path.Combine(ProgramFiles, "Docker", "Docker", "Docker Desktop.exe");
@@ -75,13 +82,14 @@ internal sealed class DockerEngine(ICommandRunner commands, Func<string, bool> f
     {
         progress.Report(InstallNotice);
         CommandResult result;
-        try { result = await commands.Run(WingetInstall, token, progress.Report); }
+        // What winget prints (its progress bars among it) goes to the install's log when there is one, not the status line.
+        try { result = await (Installer ?? commands).Run(WingetInstall, token); }
         catch (CommandNotFoundException)
         {
             throw new InvalidOperationException("Windows Package Manager (winget) is missing. Install Docker Desktop from docker.com, then try again.");
         }
         if (result.ExitCode != 0)
-            throw new IOException($"winget could not install Docker Desktop (exit {result.ExitCode}). {result.Tail}".Trim());
+            throw new IOException(($"winget could not install Docker Desktop (exit {result.ExitCode}). {result.Tail}".Trim() + result.LogNote).Trim());
         progress.Report("Docker Desktop is installed. If Windows asks for a restart, restart and press the button again.");
     }
 
