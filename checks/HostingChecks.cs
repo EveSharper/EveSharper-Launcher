@@ -1058,6 +1058,7 @@ internal static class HostingChecks
             "Removing the world's data removes its volume and its folder.");
         if (OperatingSystem.IsWindows()) await RemovalRevokes(Path.Combine(root, "revoke"), source);
         if (OperatingSystem.IsWindows()) await ToolsFollowSource(Path.Combine(root, "follow"), source);
+        if (OperatingSystem.IsWindows()) Private(Directory.CreateDirectory(Path.Combine(root, "private")).FullName);
     }
 
     // Tools built from another source than the chosen one (an earlier launcher's moving branch) are never run: the
@@ -1065,20 +1066,23 @@ internal static class HostingChecks
     [SupportedOSPlatform("windows")]
     static async Task ToolsFollowSource(string root, string source)
     {
-        string install = Path.Combine(root, "install");
+        string install = Path.Combine(root, "install"), sdk = Path.Combine(install, NativeTools.SdkFolder);
         FakeInstall(install);
-        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(install, NativeTools.SdkFolder)).FullName, "dotnet.exe"), "");
+        // What the SDK folder held whenever a build ran it.
+        var seen = new List<string>();
         var runner = new FakeRunner(command =>
         {
             if (command.Arguments.FirstOrDefault() == "publish")
             {
+                seen.Add(string.Join("|", Directory.GetFiles(sdk, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)
+                    .Select(file => Path.GetRelativePath(sdk, file) + "=" + File.ReadAllText(file))));
                 string to = command.Arguments[command.Arguments.ToList().IndexOf("-o") + 1];
                 Directory.CreateDirectory(to);
                 File.WriteAllText(Path.Combine(to, "EveSharper.Tools.dll"), "rebuilt");
             }
             return Ok;
         });
-        var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner));
+        var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner)) { SdkArchive = FakeSdk(install) };
         int Publishes() => runner.Ran.Count(c => c.Arguments.FirstOrDefault() == "publish");
         await world.ConfigureClient(false, default);
         Check(Publishes() == 0, "Tools built from the chosen source are used as they are.");
@@ -1092,6 +1096,55 @@ internal static class HostingChecks
         runner.Ran.Clear();
         await world.ConfigureClient(false, default);
         Check(Publishes() == 0, "Tools built from the chosen source are not built again.");
+
+        // The SDK is checked against its pinned archive before every build: a changed file or an added one is never run.
+        const string pristine = "dotnet.exe=host|sdk\\Sdk.dll=sdk";
+        Check(seen.SequenceEqual([pristine]) && PrivateAccess.IsPrivate(sdk, own: true), "The SDK is unpacked from its archive into a folder only this user can open.");
+        File.AppendAllText(Path.Combine(sdk, "sdk", "Sdk.dll"), " changed");
+        File.WriteAllText(Path.Combine(sdk, "sdk", "Planted.dll"), "planted");
+        File.WriteAllText(Path.Combine(install, NativeTools.Folder, SharperSource.IdentityFile), "another source");
+        await world.ConfigureClient(false, default);
+        Check(seen.Count == 2 && seen[1] == pristine, "An SDK changed in the install folder is unpacked again from its archive before it builds anything.");
+        File.WriteAllText(Path.Combine(install, "downloads", "fake-sdk.zip"), "not the archive");
+        File.WriteAllText(Path.Combine(install, NativeTools.Folder, SharperSource.IdentityFile), "another source");
+        await Throws<InvalidDataException>(() => world.ConfigureClient(false, default), "A changed SDK archive is refused before any build.", "pinned download");
+        Check(seen.Count == 2, "No build runs with an SDK whose archive changed.");
+    }
+
+    // A small SDK archive in the install's downloads, pinned like the real one.
+    static PlayerAssets.Archive FakeSdk(string install)
+    {
+        string downloads = Directory.CreateDirectory(Path.Combine(install, "downloads")).FullName, zip = Path.Combine(downloads, "fake-sdk.zip");
+        File.WriteAllBytes(zip, ModeZip(("dotnet.exe", "host", 0), ("sdk/", "", 0), ("sdk/Sdk.dll", "sdk", 0)));
+        return new("fake-sdk.zip", new FileInfo(zip).Length, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(zip))));
+    }
+
+    // Files only this user can open: a new folder, an existing one with what inherits in it, and a file written whole.
+    [SupportedOSPlatform("windows")]
+    static void Private(string root)
+    {
+        string fresh = Path.Combine(root, "fresh", "inner");
+        PrivateAccess.Folder(fresh);
+        File.WriteAllText(Path.Combine(fresh, "inside"), "x");
+        Check(PrivateAccess.IsPrivate(fresh, own: true) && PrivateAccess.IsPrivate(Path.Combine(fresh, "inside"), own: false),
+            "A new private folder and what is made in it are this user's alone.");
+        string existing = Directory.CreateDirectory(Path.Combine(root, "existing")).FullName, before = Path.Combine(existing, "sharper.env");
+        File.WriteAllText(before, "SHARPER_DB_PASSWORD=x");
+        var everyone = new System.Security.AccessControl.FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+            System.Security.AccessControl.FileSystemRights.Read, System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+            System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow);
+        var shared = new DirectoryInfo(existing).GetAccessControl();
+        shared.AddAccessRule(everyone);
+        new DirectoryInfo(existing).SetAccessControl(shared);
+        Check(!PrivateAccess.IsPrivate(before, own: false), "Fixture: a file in a shared folder is open to everyone.");
+        PrivateAccess.Folder(existing);
+        Check(PrivateAccess.IsPrivate(existing, own: true) && PrivateAccess.IsPrivate(before, own: false),
+            "Making a shared folder private takes everyone else off the files already in it.");
+        string file = Path.Combine(root, "owner.dat");
+        File.WriteAllText(file, "earlier");
+        PrivateAccess.ReplaceFile(file, [1, 2]);
+        Check(PrivateAccess.IsPrivate(file, own: true) && File.ReadAllBytes(file).SequenceEqual(new byte[] { 1, 2 }) && Directory.GetFiles(root).Length == 1,
+            "A secret file is written whole, this user's alone, with no staging file left.");
     }
 
     // start-client's kept grant on the client folder is taken back with Sharper's tools: removing the tools takes it back
@@ -1117,7 +1170,7 @@ internal static class HostingChecks
                 }
                 return Ok;
             });
-            var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner));
+            var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner)) { SdkArchive = FakeSdk(install) };
             world.SetSource(SharperSource.Local(source));
             bool Revoked(Command command) => command.Arguments.Skip(1).SequenceEqual(["start-client", client, "--revoke"]);
 
@@ -1127,7 +1180,6 @@ internal static class HostingChecks
 
             // A later grant, with the tools gone: removing the client builds them again and takes the grant back.
             File.WriteAllText(record, "kept\t...");
-            File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(install, NativeTools.SdkFolder)).FullName, "dotnet.exe"), "");
             runner.Ran.Clear();
             await world.Remove(SetupRemoval.Parts.Client, default);
             int publish = runner.Ran.FindIndex(c => c.Arguments.FirstOrDefault() == "publish"), revoke = runner.Ran.FindIndex(Revoked);
@@ -1211,6 +1263,8 @@ internal static class HostingChecks
         await world.CreateAccount("pilot", "Pilot-1!", default);
         Check(savedFirst.SequenceEqual([true]) && world.RevealPassword("pilot") == "Pilot-1!" && accounts.SequenceEqual(["pilot"]),
             "A fresh install's first account is created with its password already saved, and the password reveals.");
+        Check(PrivateAccess.IsPrivate(passwords, own: true) && PrivateAccess.IsPrivate(PlayerWorld.PasswordFile(install, "pilot"), own: true),
+            "Saved passwords and their folder are this user's alone.");
 
         fail = "before";
         await Throws<IOException>(() => world.CreateAccount("miner", "Miner-1!", default), "A failed creation is reported.", "Creating the account failed");

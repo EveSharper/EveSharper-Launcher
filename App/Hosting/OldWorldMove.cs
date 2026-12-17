@@ -160,7 +160,8 @@ internal sealed class OldWorldMove(ICommandRunner commands, string docker, strin
                     throw new NotMoved("What an earlier try of the move made could not all be removed, so nothing was copied this time. " + Leftovers);
             }
             Record(new(staging));
-            Directory.CreateDirectory(staging);
+            // The dump holds the whole world, passwords included: only this user can open the folder it is written to.
+            PrivateAccess.Folder(staging);
             oldContainer = old.Container;
             await Copy(old, token);
             // The dump is not needed once restored.

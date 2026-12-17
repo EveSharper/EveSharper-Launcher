@@ -191,8 +191,14 @@ internal static class OldInstall
                     foreach (var (path, bytes) in Plan(root))
                     {
                         string folder = Path.GetDirectoryName(path)!;
-                        if (!Directory.Exists(folder)) { Directory.CreateDirectory(folder); folders.Add(folder); }
-                        PlayerAssets.ReplaceClientFile(path, bytes);
+                        // Saved passwords (owner.dat, account-passwords) are this user's alone.
+                        bool secret = Path.GetFileName(path) == "owner.dat" || Path.GetFileName(folder) == "account-passwords";
+                        if (!Directory.Exists(folder))
+                        {
+                            if (secret) PrivateAccess.Folder(folder); else Directory.CreateDirectory(folder);
+                            folders.Add(folder);
+                        }
+                        if (secret) PrivateAccess.ReplaceFile(path, bytes); else PlayerAssets.ReplaceClientFile(path, bytes);
                         written.Add(path);
                     }                }
                 catch (Exception error)

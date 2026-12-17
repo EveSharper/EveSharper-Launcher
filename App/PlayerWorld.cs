@@ -213,21 +213,35 @@ internal sealed class PlayerWorld
         await NativeTools.Build(commands, SdkDotnet, source, chosen.Identity, Path.Combine(root, NativeTools.Folder), progress, token);
     }
 
+    // The pinned SDK archive; checks use a small one.
+    internal PlayerAssets.Archive SdkArchive { get; init; } = NativeTools.Sdk;
+
+    // Before every build the SDK archive kept in downloads is checked against its pinned SHA-256 and the unpacked SDK
+    // against the archive, file by file with nothing added; an SDK that differs is unpacked again, into a folder only
+    // this user can open, so no SDK anyone changed in the install folder ever runs.
     async Task EnsureSdk(CancellationToken token)
     {
-        if (File.Exists(SdkDotnet)) return;
-        string zip = await PlayerAssets.Obtain(NativeTools.Sdk, Downloads, null, progress, token);
-        progress.Report("Unpacking the .NET SDK that builds Sharper's tools…");
+        string zip = await PlayerAssets.Obtain(SdkArchive, Downloads, null, progress, token);
         string folder = Path.Combine(root, NativeTools.SdkFolder);
+        if (Directory.Exists(folder))
+        {
+            progress.Report("Checking the .NET SDK against its archive…");
+            if (await Task.Run(() => NativeTools.Unpacked(zip, folder), token)) return;
+            progress.Report("The .NET SDK in this folder differs from its archive; unpacking it again…");
+            string old = folder + ".old-" + Guid.NewGuid().ToString("N");
+            Directory.Move(folder, old);
+            Directory.Delete(old, true);
+        }
+        else progress.Report("Unpacking the .NET SDK that builds Sharper's tools…");
         string temp = folder + "." + Guid.NewGuid().ToString("N");
         try
         {
+            PrivateAccess.Folder(temp);
             await Task.Run(() => ZipFile.ExtractToDirectory(zip, temp), token);
             if (!File.Exists(Path.Combine(temp, "dotnet.exe"))) throw new InvalidDataException("The .NET SDK archive has no dotnet.exe.");
             Directory.Move(temp, folder);
         }
         finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
-        File.Delete(zip);
     }
 
     void Progress(string line)
@@ -246,7 +260,7 @@ internal sealed class PlayerWorld
         sde ??= await PlayerAssets.Obtain(PlayerAssets.Sde, Downloads, root, progress, token);
         client ??= Client;
         if (!PlayerAssets.HasClient(client)) throw new InvalidOperationException("Install the EVE client first; the static cache is built from it.");
-        Directory.CreateDirectory(WorldFolder);
+        PrivateAccess.Folder(WorldFolder);
         progress.Report("Building the static cache from the client and the static data export…");
         await Tools.BuildStaticCache(Path.GetFullPath(sde), Path.GetFullPath(client), Cache, progress, token);
     }
@@ -257,7 +271,7 @@ internal sealed class PlayerWorld
         Claim(root);
         using var operation = Lock();
         if (!File.Exists(file)) throw new FileNotFoundException("No static cache at " + file);
-        Directory.CreateDirectory(WorldFolder);
+        PrivateAccess.Folder(WorldFolder);
         string temp = Cache + "." + Guid.NewGuid().ToString("N");
         try { File.Copy(file, temp); File.Move(temp, Cache, true); }
         finally { File.Delete(temp); }
@@ -398,6 +412,9 @@ internal sealed class PlayerWorld
             throw new InvalidOperationException("The world has no static.evescache yet. Build it (cache build) or copy one in (cache import <file>).");
         await docker.Ensure(false, token);
         if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before changing its setup.");
+        // world-setup writes the database password and TLS key here: the folder is this user's alone, also in an
+        // install that a shared folder holds, and a world set up before this launcher becomes so.
+        PrivateAccess.Folder(WorldFolder);
         if (mode.CertificateFile != null)
         {
             File.Copy(mode.CertificateFile, Path.Combine(WorldFolder, SuppliedCertificate), true);
@@ -453,7 +470,7 @@ internal sealed class PlayerWorld
             "create-identity", ComposeStack.StoreInContainer, OwnerEmail), token);
         if (result.ExitCode != 0 && !result.Output.Contains("already taken", StringComparison.OrdinalIgnoreCase))
             throw new IOException($"Sharper's create-identity failed (exit {result.ExitCode}). {result.Tail}");
-        if (!saved) PlayerAssets.ReplaceClientFile(path, Protect(password));
+        if (!saved) PrivateAccess.ReplaceFile(path, Protect(password));
     }
 
     // The whole first-time setup the Install button runs: Docker, source, client, image, tools, game data, world, client settings.
@@ -705,9 +722,9 @@ internal sealed class PlayerWorld
         try
         {
             byte[] secured = Protect(password);
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            PrivateAccess.Folder(Path.GetDirectoryName(path)!);
             earlier = File.Exists(path) ? File.ReadAllBytes(path) : null;
-            PlayerAssets.ReplaceClientFile(path, secured);
+            PrivateAccess.ReplaceFile(path, secured);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -726,7 +743,7 @@ internal sealed class PlayerWorld
             // creation that went through before failing keeps the password its account logs in with.
             if (!await MayHaveAccount(username))
             {
-                if (earlier != null) PlayerAssets.ReplaceClientFile(path, earlier);
+                if (earlier != null) PrivateAccess.ReplaceFile(path, earlier);
                 else File.Delete(path);
             }
             throw;

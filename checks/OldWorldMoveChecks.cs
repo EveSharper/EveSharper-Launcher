@@ -138,6 +138,8 @@ internal static class OldWorldMoveChecks
         Check(OldInstall.Is(install) && !SetupRemoval.Marked(install), "Fixture: the converted folder keeps the released launcher's marker.");
         Check(await Setup(world) is null, "World setup in a converted folder moves the old world.");
         Check(SetupRemoval.Marked(install) && !OldInstall.Is(install), "Once the moved world is ready the folder is this launcher's alone; the released launcher refuses it.");
+        Check(PrivateAccess.IsPrivate(Path.Combine(install, "world"), own: true) && PrivateAccess.IsPrivate(Path.Combine(install, "world", "sharper.env"), own: false),
+            "World setup makes the world folder, sharper.env with it, this user's alone.");
         var ran = runner.Ran;
         int At(Func<Command, bool> match, string what) => ran.FindIndex(c => match(c)) is int i and >= 0 ? i : throw new Exception("The move ran " + what + ".");
         int[] order =

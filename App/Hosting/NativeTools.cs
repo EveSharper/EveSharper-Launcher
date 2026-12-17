@@ -1,4 +1,5 @@
 using System.IO;
+using System.IO.Compression;
 
 namespace EveSharper.Launcher;
 
@@ -97,6 +98,40 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
     internal static readonly PlayerAssets.Archive Sdk = new("dotnet-sdk-10.0.405-win-x64.zip", 303609984,
         "D88229E853E254122027AF63A802D62BBC70E3E83779B1A7ADFEBB00DEF9C794",
         "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-win-x64.zip");
+    // Whether the unpacked SDK holds exactly the archive's files with the archive's bytes, and no link to elsewhere.
+    internal static bool Unpacked(string zipPath, string folder)
+    {
+        string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) return false;
+        var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in new DirectoryInfo(full).EnumerateFileSystemInfos("*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0 }))
+        {
+            if ((item.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+            if (item is FileInfo) present.Add(Path.GetRelativePath(full, item.FullName));
+        }
+        using var zip = ZipFile.OpenRead(zipPath);
+        int files = 0;
+        var mine = new byte[1 << 16];
+        var theirs = new byte[1 << 16];
+        foreach (var entry in zip.Entries)
+        {
+            if (entry.FullName.EndsWith('/')) continue;
+            files++;
+            string relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+            if (!present.Contains(relative)) return false;
+            using var expected = entry.Open();
+            using var actual = File.OpenRead(Path.Combine(full, relative));
+            if (actual.Length != entry.Length) return false;
+            while (true)
+            {
+                int read = expected.ReadAtLeast(theirs, theirs.Length, throwOnEndOfStream: false);
+                if (actual.ReadAtLeast(mine, read, throwOnEndOfStream: false) != read || !mine.AsSpan(0, read).SequenceEqual(theirs.AsSpan(0, read))) return false;
+                if (read < theirs.Length) break;
+            }
+        }
+        return files == present.Count;
+    }
+
     internal static readonly string ToolsProject = Path.Combine("src", "EveSharper.Tools", "EveSharper.Tools.csproj");
     internal string Dll => Path.Combine(folder, "EveSharper.Tools.dll");
     internal bool Present => File.Exists(Dll);
