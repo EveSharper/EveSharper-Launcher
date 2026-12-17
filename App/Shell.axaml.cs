@@ -191,6 +191,50 @@ public partial class Shell : Window
         SharperNotice.IsVisible = sharperUpdates.Count != 0;
     }
 
+    // The EVE client the folder of the selected settings tab uses: one the launcher installed or found in the folder, or one
+    // the player chose anywhere on this PC.
+    void UpdateClientPanel()
+    {
+        bool hosted = SettingsTabs.SelectedIndex == 0;
+        string folder = hosted ? worldPath : connectionFolder;
+        try
+        {
+            var target = string.IsNullOrEmpty(folder) || !Directory.Exists(folder) ? null : hosted ? world : new PlayerWorld(folder, progress);
+            ClientFolderText.Text = target is not { ClientInstalled: true }
+                ? "No EVE client here yet. Install downloads one, or use an EVE client (build 3724492) you already have, where it is."
+                : $"This installation uses the EVE client in {target.Client}.";
+        }
+        catch (Exception ex) { ClientFolderText.Text = ex.Message; }
+        ChooseClientFolder.IsEnabled = !busy && PlayerWorld.SupportsLocalPlay && joined == null && !(hosted && world.Running) &&
+            !string.IsNullOrEmpty(folder);
+    }
+
+    async void ClientFolderClick(object? sender, RoutedEventArgs e)
+    {
+        bool hosted = SettingsTabs.SelectedIndex == 0;
+        string? path = null;
+        await Run(async () =>
+        {
+            var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = "Choose your EVE client folder (the one with tq in it)" });
+            using var folder = folders.FirstOrDefault();
+            if (folder == null) return;
+            path = folder.TryGetLocalPath() ?? throw new IOException("Choose a folder stored on this device.");
+        });
+        if (path != null) await UseClientFolder(hosted ? worldPath : connectionFolder, path);
+    }
+
+    // Checks the chosen client with Sharper and records it for the installation; a refusal is shown and changes nothing.
+    async Task UseClientFolder(string installation, string client)
+    {
+        await Run(async () =>
+        {
+            var target = installation == worldPath ? world : new PlayerWorld(installation, new Progress<string>(message => SettingsStatus.Text = message));
+            await target.UseClient(client, lifetime.Token);
+            SettingsStatus.Text = $"Using the EVE client in {target.Client}.";
+        });
+        UpdateClientPanel();
+    }
+
     void SharperNoticeClick(object? sender, RoutedEventArgs e)
     {
         SettingsTabs.SelectedIndex = sharperUpdates.ContainsKey(worldPath) ? 0 : 1;
@@ -340,7 +384,7 @@ public partial class Shell : Window
         if (Navigation.SelectedIndex != 2) ConcealPasswords();
         UpdateFooter();
         if (Navigation.SelectedIndex == 2 && !busy) BeginRosterRead();
-        if (Navigation.SelectedIndex == 3) { UpdateSharperPanel(); _ = CheckSharperUpdates(); }
+        if (Navigation.SelectedIndex == 3) { UpdateSharperPanel(); UpdateClientPanel(); _ = CheckSharperUpdates(); }
     }
 
     void UpdateFooter()
@@ -616,6 +660,7 @@ public partial class Shell : Window
         SharingOptions.IsEnabled = idle;
         UpdateRemovalAction(idle);
         UpdateSharperPanel();
+        UpdateClientPanel();
     }
 
     void SettingsTabChanged(object? sender, SelectionChangedEventArgs e)
@@ -624,6 +669,7 @@ public partial class Shell : Window
         {
             UpdateRemovalAction(!busy && !world.Running && joined == null && PlayerWorld.SupportsLocalPlay);
             UpdateSharperPanel();
+            UpdateClientPanel();
         }
     }
 

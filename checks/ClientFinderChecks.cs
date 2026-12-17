@@ -109,4 +109,82 @@ internal static partial class HostingChecks
             !said.Any(line => line.StartsWith("Downloading", StringComparison.Ordinal)),
             "No download starts and no client is recorded for a damaged one.");
     }
+
+    // A client folder the player already has outside the install folder (their own EVE install) is used where it is once
+    // check-dev-client passes it, recorded by its full path, and only forgotten on removal; a link, a folder holding the
+    // install folder and a client Sharper refuses are not used, and a chosen client that is gone is never downloaded over.
+    [SupportedOSPlatform("windows")]
+    static async Task ChosenClient(string root)
+    {
+        var docker = Engine(new FakeRunner(DockerReplies()));
+        var archive = Pinned(ClientZip());
+        string install = Path.Combine(root, "install"), own = Path.Combine(root, "My Games", "EVE Online - 3724492");
+        PutClient(own);
+        InstallWithoutClient(install);
+        var runner = new FakeRunner(_ => Ok);
+        var said = new List<string>();
+        var world = new PlayerWorld(install, new SyncProgress(said), null, runner, docker) { ClientArchive = archive };
+        await world.UseClient(own + Path.DirectorySeparatorChar, default);
+        Check(world.ClientInstalled && world.Client == own && File.ReadAllText(Path.Combine(install, ClientFinder.RecordFile)) == own &&
+            !Directory.Exists(Path.Combine(install, "client")) && PlayerAssets.HasClient(own),
+            "A client folder outside the install folder is used where it is and recorded by its full path.");
+        Check(runner.Ran.Any(c => c.Arguments.Count > 2 && c.Arguments[1] == "check-dev-client" && c.Arguments[2] == own) && said.Contains($"Using the EVE client in {own}."),
+            "Sharper's check-dev-client passes the chosen folder before it is used.");
+        Check(new PlayerWorld(install, new Progress<string>(), null, runner, docker).Client == own, "The chosen client is read back for the install folder.");
+
+        // Links are refused as start-client refuses them: the chosen folder itself, and a link inside it on the way to tq.
+        string link = Path.Combine(root, "linked EVE"), inner = Path.Combine(root, "inner link");
+        Junction(link, own);
+        PutClient(inner);
+        Directory.Delete(Path.Combine(inner, "tq"), true);
+        Junction(Path.Combine(inner, "tq"), Path.Combine(own, "tq"));
+        try
+        {
+            await Throws<InvalidDataException>(() => world.UseClient(link, default), "A chosen folder that is a junction is refused.", "is a link");
+            await Throws<InvalidDataException>(() => world.UseClient(inner, default), "A chosen folder with a junction inside it is refused.", "linked path");
+            await Throws<InvalidDataException>(() => world.UseClient(root, default), "A folder holding the install folder is refused.", "holds this install folder");
+            var refusing = new FakeRunner(command => command.Arguments[1] == "check-dev-client" ? new(1, @"tq\code.ccp differs from build 3724492's manifest.") : Ok);
+            string other = Path.Combine(root, "Other EVE");
+            PutClient(other);
+            await Throws<InvalidDataException>(() => new PlayerWorld(install, new Progress<string>(), null, refusing, docker) { ClientArchive = archive }.UseClient(other, default),
+                "A client Sharper's check-dev-client refuses is not used.", "still refuses this EVE client after restore-client");
+            Check(File.ReadAllText(Path.Combine(install, ClientFinder.RecordFile)) == own, "Refused choices leave the recorded client as it was.");
+
+            // A chosen client that is gone: nothing is downloaded or unpacked in its place.
+            Directory.Move(own, own + " moved");
+            said.Clear();
+            world = new PlayerWorld(install, new SyncProgress(said), null, runner, docker) { ClientArchive = archive };
+            await Throws<InvalidDataException>(() => world.InstallClient(default), "A chosen client that is gone is named.", "The EVE client you chose");
+            Check(!Directory.Exists(own) && !Directory.Exists(Path.Combine(install, "client")) && !Directory.Exists(Path.Combine(install, "downloads")),
+                "Nothing is downloaded or unpacked in place of a chosen client that is gone.");
+            Directory.Move(own + " moved", own);
+
+            // Removing the client forgets the chosen folder and keeps every one of its files.
+            var before = Directory.GetFiles(own, "*", SearchOption.AllDirectories).Order().ToArray();
+            string result = await world.Remove(SetupRemoval.Parts.Client, default);
+            Check(Directory.GetFiles(own, "*", SearchOption.AllDirectories).Order().SequenceEqual(before) && !File.Exists(Path.Combine(install, ClientFinder.RecordFile)) &&
+                !world.ClientInstalled && result.Contains($"Your EVE client in {own} was kept", StringComparison.Ordinal),
+                "Removing a chosen client only forgets it: " + result);
+        }
+        finally
+        {
+            // The junctions go first and on their own: a recursive delete of the check's folder does not remove them.
+            Unlink(link);
+            Unlink(Path.Combine(inner, "tq"));
+        }
+    }
+
+    static void Unlink(string link)
+    {
+        if (new DirectoryInfo(link).LinkTarget != null) Directory.Delete(link);
+    }
+
+    static void Junction(string link, string target)
+    {
+        using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/d", "/c", "mklink", "/J", link, target])
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+        mklink.StandardOutput.ReadToEnd();
+        mklink.WaitForExit();
+        Check(mklink.ExitCode == 0 && Directory.Exists(link), "Fixture: a junction is made.");
+    }
 }

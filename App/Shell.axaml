@@ -266,6 +266,12 @@
                             <TextBlock x:Name="SharperOffer" Classes="hint" IsVisible="False" Foreground="#E8C697" AutomationProperties.LiveSetting="Polite"/>
                             <Button x:Name="UpdateSharper" Content="Update Sharper…" Click="UpdateSharperClick" IsVisible="False" Padding="14,7" HorizontalAlignment="Left"/>
                         </StackPanel></Border>
+                        <Border Classes="settingGroup" Margin="14,4,0,0"><StackPanel Spacing="4">
+                            <TextBlock Classes="settingTitle" Text="EVE client"/>
+                            <TextBlock x:Name="ClientFolderText" Classes="hint" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                            <Button x:Name="ChooseClientFolder" Content="Use a client folder…" Click="ClientFolderClick" Padding="14,7" HorizontalAlignment="Left"
+                                    ToolTip.Tip="Use an EVE client (build 3724492) you already have, where it is"/>
+                        </StackPanel></Border>
                     </StackPanel>
                 </ScrollViewer>
                 <!-- Outside the scrolling area, so the button is never cut to a sliver at its bottom edge. -->

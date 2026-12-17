@@ -25,9 +25,11 @@ internal static class Cli
           image build
           tools build                        build Sharper's tools from source with the pinned .NET SDK
           cache build [--sde <zip>] [--client <folder>] | import <file>
-          client install [--source <url|file>] | configure [--remote] | restore | revoke
+          client install [--source <url|file>] | use <folder> | configure [--remote] | restore | revoke
                                     --source: the EVE client archive from a URL (tried before the pinned sources) or
                                     a file; either is used only when its SHA-256 matches the pinned archive
+                                    use: an EVE client folder you already have anywhere (build 3724492), used where
+                                    it is once Sharper checks it; removing the client later only forgets it
           world setup [world options] | start | stop | status | logs [--lines <n>]
           world remove [--data] --confirm REMOVE
           account list | create <login> | import <login> <snapshot.json>
@@ -278,8 +280,14 @@ internal static class Cli
                 }
                 return 0;
             case "client":
-                switch (Sub("install", "configure", "restore", "revoke"))
+                switch (Sub("install", "use", "configure", "restore", "revoke"))
                 {
+                    case "use":
+                        string chosen = Path.GetFullPath(options.Positional("the EVE client folder"));
+                        options.End();
+                        await world.UseClient(chosen, token);
+                        Console.WriteLine("Using the EVE client in " + chosen + ".");
+                        break;
                     case "install":
                         string? source = options.Value("--source");
                         options.End();

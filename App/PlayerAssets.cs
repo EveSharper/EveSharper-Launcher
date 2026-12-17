@@ -105,10 +105,12 @@ internal static class PlayerAssets
     }
 
     // The client folder of an install folder: a client the player already had there and the launcher uses in place (recorded
-    // by ClientFinder), else the launcher's own client folder or one an earlier launcher used.
+    // by ClientFinder), else the launcher's own client folder or one an earlier launcher used. A client the player chose
+    // outside the install folder stays its client while the record names it, even when it is gone: nothing is installed
+    // in its place until the player chooses again or removes it.
     internal static string ClientIn(string root)
     {
-        if (ClientFinder.Recorded(root) is { } found && MatchesBuild(found)) return found;
+        if (ClientFinder.Recorded(root) is { } found && (MatchesBuild(found) || ClientFinder.Chosen(root))) return found;
         foreach (var name in new[] { "client", "EVE Online - 3724492", "." })
         {
             string path = Path.GetFullPath(Path.Combine(root, name));

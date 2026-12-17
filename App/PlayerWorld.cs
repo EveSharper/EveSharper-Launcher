@@ -473,6 +473,32 @@ internal sealed class PlayerWorld
         SetupRemoval.Installed(root, false);
     }
 
+    // An EVE client folder the player already has anywhere on this PC, such as their own EVE install, used in place (no copy,
+    // no move) once Sharper's check-dev-client passes it, and recorded for this install folder. Its files are the player's:
+    // removal only forgets it. A folder that is a link, or holds the install folder, is refused.
+    public async Task UseClient(string folder, CancellationToken token)
+    {
+        if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
+        folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        if (!Directory.Exists(folder)) throw new DirectoryNotFoundException($"{folder} does not exist.");
+        if (ClientFinder.Holds(folder, root))
+            throw new InvalidDataException($"{folder} holds this install folder. Choose the EVE client's own folder (the one with tq in it).");
+        ClientFinder.CheckChosen(folder);
+        if (!PlayerAssets.MatchesBuild(folder))
+            throw new InvalidDataException($"{folder} is not EVE build 3724492 (its tq\\start.ini names build {PlayerAssets.BuildOf(folder) ?? "none"}).");
+        if (PlayerAssets.MissingFiles(folder) is { Count: > 0 } missing)
+            throw new InvalidDataException($"{folder} is missing {string.Join(", ", missing)}.");
+        Claim(root);
+        using var operation = Lock();
+        if (ClientsOpen || SetupRemoval.OpenClients(root) != null) throw new InvalidOperationException("Close EVE before choosing another client.");
+        await EnsureNativeTools(token);
+        progress.Report($"Checking the EVE client in {folder}…");
+        await PrepareClient(folder, false, token);
+        ClientFinder.Record(root, folder);
+        SetupRemoval.Installed(root, false);
+        progress.Report($"Using the EVE client in {folder}.");
+    }
+
     // The pinned client archive; checks use a small one.
     internal PlayerAssets.Archive ClientArchive { get; init; } = PlayerAssets.Client;
 
@@ -484,6 +510,10 @@ internal sealed class PlayerWorld
     async Task EnsureClient(CancellationToken token, string? source = null)
     {
         if (PlayerAssets.HasClient(Client)) return;
+        // A client the player chose outside the folder is theirs: nothing is unpacked into it or downloaded in its place.
+        if (ClientFinder.Chosen(root))
+            throw new InvalidDataException($"The EVE client you chose, {Client}, is not there or is not a complete EVE build 3724492, so nothing was installed. " +
+                "Choose it again (client use <folder>, or Use a client folder in Settings), or remove the client to install one in this folder.");
         var sourceUrl = source == null ? null : PlayerAssets.DownloadUrl(source);
         if (source != null && sourceUrl == null)
         {
@@ -1256,6 +1286,8 @@ internal sealed class PlayerWorld
             await ReleaseOldContainer(revoked, token);
         }
         else if (parts.HasFlag(SetupRemoval.Parts.Server) && recorded && CanRevoke) progress.Report(await Tools.Revoke(Client, token));
-        return removal.Finish();
+        string? kept = client && ClientFinder.Chosen(root) ? Client : null;
+        string result = removal.Finish();
+        return kept == null ? result : result + $" Your EVE client in {kept} was kept where it is; this installation no longer uses it.";
     }
 }

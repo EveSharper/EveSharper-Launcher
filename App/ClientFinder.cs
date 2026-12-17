@@ -72,19 +72,55 @@ internal static class ClientFinder
 
     internal static string Relative(string root, string path) => Path.GetRelativePath(root, path);
 
-    // The client folder found in place and recorded for this install folder, or null.
+    // The client folder recorded for this install folder, or null: one found in place inside it (recorded relative to it),
+    // or one the player chose outside it, such as their own EVE install (client use; recorded as its full path).
     internal static string? Recorded(string root)
     {
         string record = Path.Combine(root, RecordFile);
         if (!File.Exists(record)) return null;
-        string relative = File.ReadAllText(record).Trim();
-        string path = Path.GetFullPath(Path.Combine(root, relative));
-        if (relative.Length == 0 || Path.IsPathRooted(relative) || Path.TrimEndingDirectorySeparator(path).Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), StringComparison.OrdinalIgnoreCase))
+        string text = File.ReadAllText(record).Trim();
+        if (Path.IsPathFullyQualified(text))
+        {
+            string chosen = Path.TrimEndingDirectorySeparator(Path.GetFullPath(text));
+            if (Inside(root, chosen) || Holds(chosen, root))
+                throw new InvalidDataException($"{record} names a folder that is not outside the install folder.");
+            CheckChosen(chosen);
+            return chosen;
+        }
+        string path = Path.GetFullPath(Path.Combine(root, text));
+        if (text.Length == 0 || Path.IsPathRooted(text) || Same(path, root))
             throw new InvalidDataException($"{record} does not name a folder inside the install folder.");
         PlayerAssets.CheckClientPath(root, path);
         return path;
     }
 
+    // Whether the record names a client folder the player chose outside the install folder: theirs, so the launcher never
+    // moves, unpacks into or deletes it.
+    internal static bool Chosen(string root) =>
+        File.Exists(Path.Combine(root, RecordFile)) && Path.IsPathFullyQualified(File.ReadAllText(Path.Combine(root, RecordFile)).Trim());
+
+    static bool Same(string a, string b) =>
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)).Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)), StringComparison.OrdinalIgnoreCase);
+
+    // A folder strictly inside the install folder.
+    internal static bool Inside(string root, string folder) =>
+        Path.GetRelativePath(Path.GetFullPath(root), Path.GetFullPath(folder)) is var relative && relative != "." && !Path.IsPathRooted(relative) &&
+        relative.Split(Path.DirectorySeparatorChar)[0] != "..";
+
+    // A folder that is the other one or holds it.
+    internal static bool Holds(string folder, string other) => Same(folder, other) || Inside(folder, other);
+
+    // A client folder the player chose outside the install folder: start-client refuses a client reached through a link, so
+    // the folder may not be one, nor may the path to its tq\start.ini go through one (as for a client inside the folder).
+    internal static void CheckChosen(string folder)
+    {
+        if (Directory.Exists(folder) && (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException($"{folder} is a link to another folder. Choose the client folder it links to instead.");
+        PlayerAssets.CheckClientPath(folder, Path.Combine(folder, "tq", "start.ini"));
+    }
+
+    // A client inside the install folder is recorded relative to it; one the player chose elsewhere, by its full path.
     internal static void Record(string root, string folder) =>
-        PlayerAssets.ReplaceClientFile(Path.Combine(root, RecordFile), System.Text.Encoding.UTF8.GetBytes(Relative(root, folder)));
+        PlayerAssets.ReplaceClientFile(Path.Combine(root, RecordFile), System.Text.Encoding.UTF8.GetBytes(
+            Inside(root, folder) ? Relative(root, folder) : Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder))));
 }

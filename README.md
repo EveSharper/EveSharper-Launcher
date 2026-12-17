@@ -10,7 +10,7 @@ The EveSharper desktop launcher uses C# and Avalonia. On Windows x64 it sets up 
 
 The launcher finds the zip, checks it is Sharper's source (its Compose files, its Dockerfile and its tools project are there), unpacks it inside the install only (a zip with a path that leaves its folder, or with a link, is refused) and builds everything from it, with no download from GitHub. GitHub writes the commit a zip was made from as the zip's comment; the launcher records it and shows it, with the commit's date, in Settings, `source show` and `world status`. The zip is your own chosen source. A folder holding anything else than the launcher and one Sharper zip, two zips, or a zip that is not Sharper's source, gets a message naming the files and the reason before anything is set up.
 
-Already have the EVE client (build 3724492)? Put it in the same folder, at any depth, and it is not downloaded again: an unpacked client folder (the one holding `tq\start.ini`) is used where it is, with no copy or move, once Sharper's `check-dev-client` passes all its files; the client archive under any name is recognised by its size and SHA-256 and unpacked. A client of another build, one with missing or changed files, or an archive with other contents is named in one message, and nothing is downloaded until you replace or remove it.
+Already have the EVE client (build 3724492)? Put it in the same folder, at any depth, and it is not downloaded again: an unpacked client folder (the one holding `tq\start.ini`) is used where it is, with no copy or move, once Sharper's `check-dev-client` passes all its files; the client archive under any name is recognised by its size and SHA-256 and unpacked. A client of another build, one with missing or changed files, or an archive with other contents is named in one message, and nothing is downloaded until you replace or remove it. An EVE client elsewhere on this PC (your own EVE install, for example) is used where it is with `client use <folder>` or **Settings → Use a client folder…**, once `check-dev-client` passes it: the install folder records its full path, nothing is copied, a link or a folder holding the install folder is refused, removing the client only forgets it and keeps every file, and a chosen client that is gone is named instead of downloaded again.
 
 To update, put the newer Sharper zip in the same folder (the older one may stay). The window offers it in Settings and the command line with `source update`; nothing changes until you accept it (**Update Sharper**, or `source update --apply`), and a failed update keeps the working version.
 
@@ -62,7 +62,7 @@ EveSharper.Launcher [--folder <install folder>] [--support-zip <player-support.z
   image build
   tools build
   cache build [--sde <zip>] [--client <folder>] | import <file>
-  client install [--source <url|file>] | configure [--remote] | restore | revoke
+  client install [--source <url|file>] | use <folder> | configure [--remote] | restore | revoke
   world setup [world options] | start | stop | status | logs [--lines <n>]
   world remove [--data] --confirm REMOVE
   account list | create <login> | import <login> <snapshot.json>

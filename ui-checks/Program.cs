@@ -174,6 +174,21 @@ internal static class Program
                 Must(typeof(Shell).GetField("joined",Hidden)!.GetValue(win)==null && !Directory.Exists(activeClient),"Connect without a client opened a session or created the client folder.");
                 win.Close();win=new Shell();
                 Must(On("JoinTls") && C<TextBox>("ServerPort").Text==port,"Failed connection discarded the selected protection.");
+                // "Use a client folder…" with a folder that holds no EVE client: the choice is refused in the settings
+                // status, nothing is recorded and the panel still says no client is here. Sharper's tools are never built.
+                string notClient=Directory.CreateDirectory(Path.Combine(profile,"not a client")).FullName;
+                bool oldExisted=Directory.Exists(old);
+                Call("UpdateClientPanel");
+                Pump(()=>C<Button>("ChooseClientFolder").IsEnabled);
+                Call("UseClientFolder",old,notClient);
+                Pump(()=>!(bool)typeof(Shell).GetField("busy",Hidden)!.GetValue(win)!);
+                Must(C<TextBlock>("SettingsStatus").Text?.Contains(notClient+" is not EVE build 3724492")==true,
+                    "A folder without an EVE client was not refused in Settings: "+C<TextBlock>("SettingsStatus").Text);
+                Must(C<TextBlock>("ClientFolderText").Text?.StartsWith("No EVE client here yet.")==true,
+                    "A refused client folder shows as used: "+C<TextBlock>("ClientFolderText").Text);
+                Must(Directory.Exists(old)==oldExisted && !File.Exists(Path.Combine(old,"client-folder.txt")),
+                    "A refused client folder changed the installation.");
+                win.Close();win=new Shell();
             }
             Must(File.ReadAllText(Path.Combine(profile,"world-path.txt"))==old && File.ReadAllText(Path.Combine(profile,"connection.json")).Contains("old-client"),"A draft changed the active installation.");
             // A world the command line set up as shared (TLS, on the second address, port 26001) shows that sharing, while

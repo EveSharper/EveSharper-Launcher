@@ -26,7 +26,7 @@ internal static class SetupRemoval
         File.Exists(Path.Combine(root, ReadyFile)) || Directory.Exists(Path.Combine(root, NativeTools.Folder)) || Directory.Exists(Path.Combine(root, NativeTools.SdkFolder)) ||
         Directory.Exists(Path.Combine(root, SharperSource.FetchedFolder)));
     internal static bool HasDatabase(string root) => File.Exists(Path.Combine(root, "world", "sharper.env")) || File.Exists(Path.Combine(root, "world", "static.evescache"));
-    internal static bool CanRemoveClient(string root) => (!Removed(root, false) && Directory.Exists(PlayerAssets.ClientIn(root))) ||
+    internal static bool CanRemoveClient(string root) => (!Removed(root, false) && (Directory.Exists(PlayerAssets.ClientIn(root)) || ClientFinder.Chosen(root))) ||
         File.Exists(Pending(root)) || Directory.Exists(Path.Combine(root, "client-profile"));
     internal static bool DatabaseRemoved(string root) => File.Exists(Path.Combine(root, ".database-removed"));
 
@@ -167,7 +167,10 @@ internal static class SetupRemoval
         bool resume = existing != null;
         bool server = selection.HasFlag(Parts.Server), database = selection.HasFlag(Parts.Database), client = selection.HasFlag(Parts.Client);
         string pending = Local(".removal-pending.json");
-        var plan = existing ?? new Removal(Guid.NewGuid(), server, database, Path.GetRelativePath(root, PlayerAssets.ClientIn(root)), client);
+        // A client the player chose outside this folder is theirs: removal forgets it (its record goes) and moves none of its
+        // files, so the plan names only the launcher's own client folder.
+        var plan = existing ?? new Removal(Guid.NewGuid(), server, database,
+            ClientFinder.Chosen(root) ? "client" : Path.GetRelativePath(root, PlayerAssets.ClientIn(root)), client);
 
         var names = new List<string>();
         if (server) names.AddRange([SharperSource.FetchedFolder, NativeTools.Folder, SharperCommit.File, NativeTools.SdkFolder, ReadyFile, "server-installed"]);
