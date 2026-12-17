@@ -32,17 +32,27 @@ internal sealed record SharperCommit(string Commit, string Tree, DateTimeOffset?
     internal void Save(string root) => PlayerAssets.ReplaceClientFile(Path.Combine(root, File), JsonSerializer.SerializeToUtf8Bytes(this));
 }
 
-// A newer commit of Sharper's main than the one an install folder runs, offered to the player; nothing changes until they accept.
-internal sealed record SharperUpdate(SharperCommit Installed, SharperCommit Newest);
+// Another Sharper than the one an install folder runs, offered to the player; nothing changes until they accept: a newer
+// commit of Sharper's main (Newest) for a folder that runs main, or another source zip the player put in a folder built
+// from one (Zip). Installed says what the folder runs.
+internal sealed record SharperUpdate(string Installed, SharperCommit? Newest, SharperZip? Zip)
+{
+    internal static SharperUpdate OfMain(SharperCommit installed, SharperCommit newest) => new("Sharper's main at commit " + installed.Describe, newest, null);
+
+    internal string Offered => Newest is { } newest ? "Sharper's main at commit " + newest.Describe : SharperSource.FromZip(Zip!).Describe;
+}
 
 // Where the launcher gets Sharper's source. By default it is Sharper's main (rrfarmer/EveSharper), the production release:
 // the launcher resolves main's newest commit with GitHub's API, downloads that commit's archive from codeload.github.com
 // (anonymously) and builds only when the archive's files make exactly that commit's git tree, so a changed download never
 // changes what it builds and runs. An install keeps the commit it was built from (SharperCommit) until the player accepts
 // an update to main's newest one. A player may choose another GitHub repository at a branch, tag or commit, or a folder
-// on this PC; that is their own code, not checked against a commit, and is always named so. The default repository is
-// private today; players can fetch it once it is public, and until then a local folder works.
-internal sealed record SharperSource(string? Folder, string Owner, string Repository, string Ref, string? Tree = null)
+// on this PC; that is their own code, not checked against a commit, and is always named so. A Sharper source zip in the
+// install folder (SharperZip) is the player's own copy, built from exactly the zip installed (its SHA-256), with the commit
+// GitHub wrote in it as Ref when it names one. The default repository is private today; players can fetch it once it is
+// public, and until then a source zip or a local folder works.
+internal sealed record SharperSource(string? Folder, string Owner, string Repository, string Ref, string? Tree = null,
+    string? Zip = null, string? ZipSha256 = null, DateTimeOffset? ZipMade = null)
 {
     internal static readonly SharperSource Main = new(null, "rrfarmer", "EveSharper", "main");
     internal const string SettingsFile = "sharper-source.json";
@@ -53,19 +63,28 @@ internal sealed record SharperSource(string? Folder, string Owner, string Reposi
     static readonly Regex Name = new(@"^[A-Za-z0-9_.-]{1,100}\z");
     static readonly Regex RefName = new(@"^[A-Za-z0-9_.\-/]{1,200}\z");
     static readonly Regex ObjectId = new(@"^[0-9a-f]{40}\z");
-    static readonly string[] Required = ["compose.yaml", "compose.local.yaml", "compose.remote.yaml", "Dockerfile",
-        Path.Combine("src", "EveSharper.Tools", "EveSharper.Tools.csproj")];
+    // What a tree must hold to be Sharper's source, as paths in a zip.
+    internal static readonly string[] RequiredFiles = ["compose.yaml", "compose.local.yaml", "compose.remote.yaml", "Dockerfile",
+        "src/EveSharper.Tools/EveSharper.Tools.csproj"];
+    static readonly string[] Required = RequiredFiles.Select(file => file.Replace('/', Path.DirectorySeparatorChar)).ToArray();
+    static readonly Regex Sha256 = new(@"^[0-9a-f]{64}\z");
 
     internal bool IsMain => this == Main;
     // One commit of Sharper's main, checked against its tree after download.
-    bool MainCommit => Tree != null && Folder == null && Owner == Main.Owner && Repository == Main.Repository;
+    bool MainCommit => Tree != null && Folder == null && Zip == null && Owner == Main.Owner && Repository == Main.Repository;
+
+    // The commit a source zip was made from, when GitHub wrote it in the zip.
+    internal string? ZipCommit => Zip != null && ObjectId.IsMatch(Ref) ? Ref : null;
 
     internal string Describe => IsMain ? $"Sharper's main (github.com/{Owner}/{Repository}), each commit checked after download"
+        : Zip != null ? $"Sharper from your source zip {Path.GetFileName(Zip)} (" + (ZipCommit is { } commit ? $"commit {commit[..12]} from " : "made ") +
+            ZipMade.GetValueOrDefault().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) + ")"
         : MainCommit ? $"Sharper's main at commit {Ref[..12]} (github.com/{Owner}/{Repository})"
         : (Folder ?? $"github.com/{Owner}/{Repository} at {Ref}") + " (your choice, not Sharper's main)";
 
     // What a fetched tree and the tools built from it must name to count as this source's.
     internal string Identity => Folder != null ? "folder " + Folder
+        : Zip != null ? $"zip sha256 {ZipSha256}" + (ZipCommit is { } commit ? " commit " + commit : "")
         : Tree != null ? $"github.com/{Owner}/{Repository} commit {Ref} tree {Tree}" : $"github.com/{Owner}/{Repository} at {Ref}";
 
     // Main's commit as a source that builds only from an archive of exactly that commit's tree.
@@ -122,9 +141,18 @@ internal sealed record SharperSource(string? Folder, string Owner, string Reposi
 
     internal static SharperSource Local(string folder) => new(Path.GetFullPath(folder), Main.Owner, Main.Repository, Main.Ref);
 
+    // The player's source zip, at the commit GitHub wrote in it when it names one.
+    internal static SharperSource FromZip(SharperZip zip) => new(null, Main.Owner, Main.Repository, zip.Commit ?? "", null, zip.File, zip.Sha256, zip.Made);
+
     internal void Validate()
     {
         if (Folder != null) return;
+        if (Zip != null)
+        {
+            if (!Path.IsPathFullyQualified(Zip) || ZipSha256 is null || !Sha256.IsMatch(ZipSha256) || ZipMade is null || Tree != null || (Ref.Length != 0 && !ObjectId.IsMatch(Ref)))
+                throw new InvalidDataException("A source zip is named by its full path, its SHA-256 and, when it names one, its commit.");
+            return;
+        }
         if (!Name.IsMatch(Owner) || !Name.IsMatch(Repository) || Owner is "." or ".." || Repository is "." or "..")
             throw new InvalidDataException("Name the GitHub repository as owner/name.");
         if (!RefName.IsMatch(Ref) || Ref.Split('/').Any(s => s is "" or "." or ".."))
@@ -199,10 +227,15 @@ internal sealed record SharperSource(string? Folder, string Owner, string Reposi
         if (IsMain) throw new InvalidOperationException("Sharper's main is fetched by commit, never as a moving branch.");
         string target = Path.Combine(root, FetchedFolder);
         string temp = target + "." + Guid.NewGuid().ToString("N");
-        progress.Report($"Downloading {Describe}…");
+        progress.Report(Zip != null ? $"Unpacking {Describe}…" : $"Downloading {Describe}…");
         try
         {
             Directory.CreateDirectory(temp);
+            if (Zip != null)
+            {
+                var installed = await Task.Run(InstalledZip, token);
+                return await Unpack(installed.File, temp, target, progress, token);
+            }
             string zip = Path.Combine(temp, "source.zip");
             using (var request = new HttpRequestMessage(HttpMethod.Get, Archive))
             {
@@ -231,21 +264,37 @@ internal sealed record SharperSource(string? Folder, string Owner, string Reposi
                 if (tree != Tree)
                     throw new InvalidDataException($"The downloaded archive is not Sharper's commit {Ref}: its files make git tree {tree}, not {Tree}. Nothing was built from it.");
             }
-            string extracted = Path.Combine(temp, "x");
-            await Task.Run(() => ZipFile.ExtractToDirectory(zip, extracted), token);
-            // GitHub wraps the tree in one folder named after the repository and ref.
-            var top = Directory.GetDirectories(extracted);
-            if (top.Length != 1 || Directory.GetFiles(extracted).Length != 0) throw new InvalidDataException("Unexpected layout in Sharper's source archive.");
-            CheckTree(top[0]);
-            File.WriteAllText(Path.Combine(top[0], IdentityFile), Identity);
-            string? old = Directory.Exists(target) ? target + ".old-" + Guid.NewGuid().ToString("N") : null;
-            if (old != null) Directory.Move(target, old);
-            Directory.Move(top[0], target);
-            if (old != null) Directory.Delete(old, true);
-            progress.Report($"Fetched {Describe}.");
-            return target;
+            await Task.Run(() => SharperZip.Check(zip, "Sharper's downloaded source archive"), token);
+            return await Unpack(zip, temp, target, progress, token);
         }
         finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+    }
+
+    // The installed source zip, checked to be the same file it was when it was installed.
+    SharperZip InstalledZip()
+    {
+        if (!File.Exists(Zip))
+            throw new FileNotFoundException($"The source zip this installation was built from is gone ({Zip}). Put it back, or put the Sharper zip you want in the folder and accept it as an update.");
+        var zip = SharperZip.Read(Zip);
+        if (zip.Sha256 != ZipSha256)
+            throw new InvalidDataException($"{zip.Name} has changed since this installation was built from it. Accept it as an update (Update Sharper in Settings, or source update --apply) to build from it.");
+        return zip;
+    }
+
+    // Unpacks a checked source zip's top folder (GitHub wraps the tree in one folder named after the repository and ref)
+    // into temp, then puts it in place of target, naming this source.
+    async Task<string> Unpack(string zip, string temp, string target, IProgress<string> progress, CancellationToken token)
+    {
+        string extracted = Path.Combine(temp, "x");
+        await Task.Run(() => SharperZip.Extract(zip, extracted, Zip != null ? null : "Sharper's downloaded source archive"), token);
+        CheckTree(extracted);
+        File.WriteAllText(Path.Combine(extracted, IdentityFile), Identity);
+        string? old = Directory.Exists(target) ? target + ".old-" + Guid.NewGuid().ToString("N") : null;
+        if (old != null) Directory.Move(target, old);
+        Directory.Move(extracted, target);
+        if (old != null) Directory.Delete(old, true);
+        progress.Report(Zip != null ? $"Unpacked {Describe}." : $"Fetched {Describe}.");
+        return target;
     }
 
     // Git's tree ID of an archive git archive (and so GitHub) made of one commit, from the archive's files under its one

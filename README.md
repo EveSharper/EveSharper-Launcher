@@ -2,12 +2,22 @@
 
 The EveSharper desktop launcher uses C# and Avalonia. On Windows x64 it sets up a world for EVE client **3724492** and static data export **3720952**, and connects to worlds other people host. The launcher UI also targets macOS and Linux; Local Play, world setup and EveConsole retail sign-in need the Windows x64 build for now.
 
+## The simplest setup: a folder with the Sharper zip
+
+1. Make an empty folder, for example `C:\EveSharper`.
+2. Put Sharper's source zip in it: on Sharper's GitHub page choose **Code → Download ZIP** (for a branch, a tag or a commit), which gives a file such as `EveSharper-main.zip`. Leave it zipped.
+3. Put `EveSharper.Launcher.exe` in the same folder and start it (or start it from anywhere and choose that folder under **Host a world**), then press **Install**.
+
+The launcher finds the zip, checks it is Sharper's source (its Compose files, its Dockerfile and its tools project are there), unpacks it inside the install only (a zip with a path that leaves its folder, or with a link, is refused) and builds everything from it, with no download from GitHub. GitHub writes the commit a zip was made from as the zip's comment; the launcher records it and shows it, with the commit's date, in Settings, `source show` and `world status`. The zip is your own chosen source. A folder holding anything else than the launcher and one Sharper zip, two zips, or a zip that is not Sharper's source, gets a message naming the files and the reason before anything is set up.
+
+To update, put the newer Sharper zip in the same folder (the older one may stay). The window offers it in Settings and the command line with `source update`; nothing changes until you accept it (**Update Sharper**, or `source update --apply`), and a failed update keeps the working version.
+
 ## How a world runs
 
 A hosted world runs with **Docker Compose from Sharper's source**, the same stack `./sharper` drives on Linux. There are no server packages. **Install** does the whole setup in the folder selected under **Host a world**:
 
 1. Checks Docker. If Docker Desktop is missing, the launcher asks before installing it with `winget` (administrator rights; Docker Desktop needs WSL 2 and may ask for a restart). A stopped Docker Desktop is started.
-2. Fetches Sharper's source: by default Sharper's main (`rrfarmer/EveSharper`), its production release. A new install asks GitHub for main's newest commit, downloads that commit by its ID and builds nothing from it unless its files make exactly that commit's git tree; the install records the commit (`sharper-commit.json`) and keeps building from it. When main moves on, the window shows a Sharper update (title bar and Settings, with the installed commit's short ID and date) and the command line shows it with `source update`; only when the player accepts (Update Sharper, or `source update --apply`) does the launcher download and check the new commit and build the tools, and a hosted world's image, beside the installed ones, replacing them only when every build has passed, so a failed update keeps the working version. Host and players can compare the commit they run in Settings, `source show` or `world status`. You can choose another repository at a branch, tag or commit, or a local folder, with `source set ... --unreviewed`; the launcher then always names it as your choice, not Sharper's main, and `source set --main` goes back. Until that repository is public, choose a local folder (`source set --folder <path> --unreviewed`).
+2. Fetches Sharper's source: the Sharper zip in the folder when it holds one (above), else by default Sharper's main (`rrfarmer/EveSharper`), its production release. A new install asks GitHub for main's newest commit, downloads that commit by its ID and builds nothing from it unless its files make exactly that commit's git tree; the install records the commit (`sharper-commit.json`) and keeps building from it. When main moves on, the window shows a Sharper update (title bar and Settings, with the installed commit's short ID and date) and the command line shows it with `source update`; only when the player accepts (Update Sharper, or `source update --apply`) does the launcher download and check the new commit and build the tools, and a hosted world's image, beside the installed ones, replacing them only when every build has passed, so a failed update keeps the working version. Host and players can compare the commit they run in Settings, `source show` or `world status`. You can choose another repository at a branch, tag or commit, or a local folder, with `source set ... --unreviewed`; the launcher then always names it as your choice, not Sharper's main, and `source set --main` goes back. Until that repository is public, choose a local folder (`source set --folder <path> --unreviewed`).
 3. Installs the EVE client (33.2 GB download, 52.5 GB to extract; matching files and ZIPs in the folder or its `downloads` subfolder are reused).
 4. Builds Sharper's image for the world, and builds Sharper's tools on this PC from the same source with a pinned .NET SDK (10.0.405). The SDK archive stays in `downloads`; before every build it is checked against its SHA-256 and the unpacked SDK against the archive, and an SDK that differs is unpacked again. The tools run with the .NET runtime the launcher carries. The world folder (database password, TLS key), saved passwords, the SDK and a moved world's database dump are open to your Windows user alone, also when the install folder is shared with other users.
 5. Builds the static cache natively from the client and the static data export, or uses a `static.evescache` you copy in (`cache import`).
@@ -65,7 +75,7 @@ world options: [--mode local|remote-tls|remote-plaintext] [--listen <ip>] [--add
                one, else this PC's only one), never on 0.0.0.0 or 127.0.0.1 at the ports this PC's client needs
 ```
 
-`account create` reads the password from `EVESHARPER_EVE_PASSWORD`. The install folder defaults to the one the window uses. `play` and `connect` wait until the game closes.
+`account create` reads the password from `EVESHARPER_EVE_PASSWORD`. The install folder defaults to the launcher's own folder when it holds a Sharper zip, else to the one the window uses. `play` and `connect` wait until the game closes.
 
 ## Installs from the earlier launcher
 

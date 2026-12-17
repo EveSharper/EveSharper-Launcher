@@ -16,8 +16,10 @@ internal static class Cli
           docker status | start | install
           source show | fetch | set --main
                                     Sharper's main (the default): the commit this folder runs, checked after download
-          source update [--apply]           show whether Sharper's main has moved past this folder's commit; --apply
-                                    rebuilds the tools (and a hosted world's image) at main's newest commit
+                                    a Sharper source zip (GitHub's Download ZIP) in a new install folder is built instead
+          source update [--apply]           show whether Sharper's main has moved past this folder's commit, or whether a
+                                    folder built from a source zip now holds another one; --apply rebuilds the tools
+                                    (and a hosted world's image) from it
           source set --github <owner/repo[@ref]> --unreviewed | set --folder <path> --unreviewed
                                     build your own choice of Sharper instead, not Sharper's main
           image build
@@ -37,7 +39,7 @@ internal static class Cli
                        [--cert-file <pem> --key-file <pem>]   (default: local on 127.0.0.2)
                        a shared world listens on this PC's network address (--listen, default: --address when it is
                        one, else this PC's only one), never on 0.0.0.0 or 127.0.0.1 at the ports this PC's client needs
-        The install folder defaults to the one the window uses.
+        The install folder defaults to the launcher's own folder when it holds a Sharper source zip, else to the one the window uses.
         """;
 
     static readonly string[] Commands =
@@ -80,11 +82,12 @@ internal static class Cli
 
     static string ProfileDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EveSharper");
 
-    // The folder the window last used, so the command line and the window act on the same world.
+    // The launcher's own folder when it sits beside a Sharper source zip, else the folder the window last used, so the
+    // command line and the window act on the same world.
     internal static string DefaultFolder(string profileDirectory)
     {
         string file = Path.Combine(profileDirectory, "world-path.txt");
-        return Path.GetFullPath(File.Exists(file) ? File.ReadAllText(file).Trim() : Path.Combine(profileDirectory, "World"));
+        return Path.GetFullPath(PlayerWorld.ZipFolder() ?? (File.Exists(file) ? File.ReadAllText(file).Trim() : Path.Combine(profileDirectory, "World")));
     }
 
     internal static int Run(string[] args)
@@ -232,21 +235,24 @@ internal static class Cli
                     {
                         bool apply = options.Flag("--apply");
                         options.End();
-                        if (!world.Source.IsMain) throw new InvalidOperationException("This folder builds " + world.Source.Describe + "; source set --main follows Sharper's main.");
-                        var installed = world.InstalledSharper ?? throw new InvalidOperationException("Sharper is not installed in this folder yet; installing takes main's newest commit.");
+                        var current = world.Source;
+                        if (!current.IsMain && current.Zip == null)
+                            throw new InvalidOperationException("This folder builds " + current.Describe + "; source set --main follows Sharper's main.");
+                        string running = current.Zip != null ? current.Describe
+                            : "main at " + (world.InstalledSharper ?? throw new InvalidOperationException("Sharper is not installed in this folder yet; installing takes main's newest commit.")).Describe;
                         if (await world.CheckSharperUpdate(token) is not { } update)
                         {
-                            Console.WriteLine("Sharper is up to date: main at " + installed.Describe + ".");
+                            Console.WriteLine("Sharper is up to date: " + running + ".");
                             return 0;
                         }
                         if (!apply)
                         {
-                            Console.WriteLine($"Sharper update: this folder runs main at {update.Installed.Describe}; main is now at {update.Newest.Describe}.");
+                            Console.WriteLine($"Sharper update: this folder runs {update.Installed}; on offer is {update.Offered}.");
                             Console.WriteLine("Apply it with: source update --apply");
                             return 0;
                         }
-                        await world.UpdateSharper(update.Newest, token);
-                        Console.WriteLine("Sharper updated to main at " + update.Newest.Describe + ".");
+                        await world.UpdateSharper(update, token);
+                        Console.WriteLine("Sharper updated to " + update.Offered + ".");
                         return 0;
                     }
                     default: options.End(); Console.WriteLine(await world.FetchSource(token)); return 0;

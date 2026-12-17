@@ -9,7 +9,7 @@ using EveSharper.Launcher;
 
 // Docker, Sharper's source, the Compose command lines, the tools build and start-client, all against fakes: nothing here runs
 // Docker, the .NET SDK or an EVE client.
-internal static class HostingChecks
+internal static partial class HostingChecks
 {
     internal sealed class FakeRunner(Func<Command, CommandResult> reply) : ICommandRunner
     {
@@ -46,7 +46,7 @@ internal static class HostingChecks
         Compose(Directory.CreateDirectory(Path.Combine(root, "compose-checks")).FullName);
         await Launch(Directory.CreateDirectory(Path.Combine(root, "launch-checks")).FullName);
         await World(Directory.CreateDirectory(Path.Combine(root, "world-checks")).FullName);
-        Console.WriteLine("Passed Docker, source, Sharper main update, Compose, tools, start-client, client set and world command checks.");
+        Console.WriteLine("Passed Docker, source, Sharper main update, source zip, Compose, tools, start-client, client set and world command checks.");
     }
 
     // ----- Docker -----
@@ -1149,6 +1149,7 @@ internal static class HostingChecks
         if (OperatingSystem.IsWindows()) await RemovalRevokes(Path.Combine(root, "revoke"), source);
         if (OperatingSystem.IsWindows()) await ToolsFollowSource(Path.Combine(root, "follow"), source);
         if (OperatingSystem.IsWindows()) await FollowsMain(Path.Combine(root, "main"));
+        if (OperatingSystem.IsWindows()) await SourceZip(Path.Combine(root, "zip"));
         if (OperatingSystem.IsWindows()) Private(Directory.CreateDirectory(Path.Combine(root, "private")).FullName);
     }
 
@@ -1275,7 +1276,7 @@ internal static class HostingChecks
         Check(await world.CheckSharperUpdate(default) == null, "No update is offered while main is at the installed commit.");
         var moved = Commit('2', "VERSION-2", 18);
         main = moved;
-        Check(await world.CheckSharperUpdate(default) == new SharperUpdate(real, moved), "An update is offered once main has moved, naming both commits.");
+        Check(await world.CheckSharperUpdate(default) == SharperUpdate.OfMain(real, moved), "An update is offered once main has moved, naming both commits.");
 
         // Declining is using the folder without accepting: every build stays at the installed commit.
         int publishes = Publishes();

@@ -65,7 +65,9 @@ public partial class Shell : Window
         string profileDirectory = Argument("--server-root") is { } path ? Path.GetFullPath(path) : Path.GetDirectoryName(SettingsFile)!;
         preferences = new LauncherPreferences(profileDirectory);
         worldFile = Path.Combine(profileDirectory, "world-path.txt");
-        worldPath = Argument("--world") ?? (File.Exists(worldFile) ? File.ReadAllText(worldFile) : Path.Combine(profileDirectory, "World"));
+        // A launcher kept beside a Sharper source zip installs in its own folder.
+        string? zipFolder = Argument("--world") == null ? PlayerWorld.ZipFolder() : null;
+        worldPath = Argument("--world") ?? zipFolder ?? (File.Exists(worldFile) ? File.ReadAllText(worldFile) : Path.Combine(profileDirectory, "World"));
         worldPath = Path.GetFullPath(worldPath);
         connectionFile = Path.Combine(profileDirectory, "connection.json");
         var interfaces = WorldSharing.LanAddresses().Select(a => a.ToString()).ToArray();
@@ -79,7 +81,7 @@ public partial class Shell : Window
         }
         catch (Exception ex) when (ex is IOException or JsonException) { JoinStatus.Text = "Choose your connection settings again."; }
         connectionFolder = saved.Folder;
-        HostDestination.Text = Argument("--world") != null ? worldPath : preferences.Get("host.folder") ?? worldPath;
+        HostDestination.Text = Argument("--world") != null || zipFolder != null ? worldPath : preferences.Get("host.folder") ?? worldPath;
         JoinDestination.Text = preferences.Get("join.folder") ?? connectionFolder;
         ServerAddress.Text = preferences.Get("join.address") ?? saved.Address;
         ServerPort.Text = preferences.Get("join.port") ?? (saved.Port is > 0 and <= 65535 ? saved.Port : 26000).ToString();
@@ -181,8 +183,9 @@ public partial class Shell : Window
         catch (Exception ex) { SharperInstalled.Text = ex.Message; }
         sharperUpdates.TryGetValue(folder, out var update);
         SharperOffer.IsVisible = update != null || sharperCheckFailures.ContainsKey(folder);
-        SharperOffer.Text = update != null ? $"Sharper's main has moved on to commit {update.Newest.Describe}."
-            : sharperCheckFailures.TryGetValue(folder, out var failure) ? "Could not check Sharper's main for updates: " + failure : "";
+        SharperOffer.Text = update?.Newest is { } newest ? $"Sharper's main has moved on to commit {newest.Describe}."
+            : update != null ? $"This folder now also holds {update.Offered}."
+            : sharperCheckFailures.TryGetValue(folder, out var failure) ? "Could not check for a Sharper update: " + failure : "";
         UpdateSharper.IsVisible = update != null;
         UpdateSharper.IsEnabled = !busy && PlayerWorld.SupportsLocalPlay && joined == null && !(hosted && world.Running);
         SharperNotice.IsVisible = sharperUpdates.Count != 0;
@@ -206,13 +209,16 @@ public partial class Shell : Window
         {
             var target = hosted ? world : new PlayerWorld(folder, progress);
             string rebuilt = target.Env != null ? "Sharper's tools and your world's server image" : "Sharper's tools";
-            if (!await Dialogs.Confirm(this, "Update Sharper?",
-                $"This installation runs Sharper's main at commit {update.Installed.Describe}. Main is now at commit {update.Newest.Describe}.\n\n" +
-                $"Updating downloads that commit, checks it, and builds {rebuilt} again from it. If anything fails, the installed version stays as it is. " +
-                "Players and the host should run the same commit.", "Update")) return;
-            await target.UpdateSharper(update.Newest, lifetime.Token);
+            string offer = update.Newest is { } newest
+                ? $"This installation runs {update.Installed}. Main is now at commit {newest.Describe}.\n\n" +
+                  $"Updating downloads that commit, checks it, and builds {rebuilt} again from it."
+                : $"This installation runs {update.Installed}. The folder now also holds {update.Offered}.\n\n" +
+                  $"Updating unpacks that zip, checks it is Sharper's source, and builds {rebuilt} again from it.";
+            if (!await Dialogs.Confirm(this, "Update Sharper?", offer + " If anything fails, the installed version stays as it is. " +
+                "Players and the host should run the same Sharper.", "Update")) return;
+            await target.UpdateSharper(update, lifetime.Token);
             sharperUpdates.Remove(folder);
-            SettingsStatus.Text = "Sharper updated to main at commit " + update.Newest.Describe + ".";
+            SettingsStatus.Text = "Sharper updated to " + update.Offered + ".";
         });
     }
 

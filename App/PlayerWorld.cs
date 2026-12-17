@@ -187,6 +187,13 @@ internal sealed class PlayerWorld
     // commit and records it; one that has keeps its commit until the player accepts an update. Callers hold the lock.
     async Task<(SharperSource Source, string Folder)> BuildSourceHeld(CancellationToken token, bool again = false)
     {
+        // A new install builds the Sharper source zip the player put in its folder, as the player's own source.
+        if (Source.IsMain && InstalledSharper == null && await Task.Run(() => SharperZip.Find(root), token) is { } zip)
+        {
+            var chosen = SharperSource.FromZip(zip);
+            chosen.Save(root);
+            progress.Report("Installing " + chosen.Describe + " from this folder.");
+        }
         SharperCommit? newest = null;
         var source = Building ?? SharperSource.Main.At(newest = await SharperSource.Main.Newest(Http, token));
         string folder = (again ? null : source.Fetched(root)) ?? await source.Fetch(root, Http, progress, token);
@@ -200,23 +207,55 @@ internal sealed class PlayerWorld
 
     // Main's newest commit when it is not the one this folder runs; null when the folder runs another source, has no
     // Sharper installed yet, or main has not moved.
+    // For a folder built from a source zip: the newer Sharper source zip the player has since put in the folder (an older
+    // one, such as the zip it was built from, is not offered), else null.
     internal async Task<SharperUpdate?> CheckSharperUpdate(CancellationToken token)
     {
-        if (!Source.IsMain || InstalledSharper is not { } installed) return null;
+        var source = Source;
+        if (source.Zip != null) return await Task.Run(() => ZipUpdate(source), token);
+        if (!source.IsMain || InstalledSharper is not { } installed) return null;
         var newest = await SharperSource.Main.Newest(Http, token);
-        return newest.Commit == installed.Commit ? null : new(installed, newest);
+        return newest.Commit == installed.Commit ? null : SharperUpdate.OfMain(installed, newest);
     }
 
-    // Updates the folder to a newer commit of Sharper's main the player accepted: the source, the tools and, for a world
-    // set up here, its image are all built beside the installed ones first, and replace them only once every build has
-    // passed, so a failed update keeps the working version.
-    internal async Task UpdateSharper(SharperCommit newest, CancellationToken token)
+    SharperUpdate? ZipUpdate(SharperSource installed)
+    {
+        var newer = SharperZip.In(root).Where(zip => SharperZip.Sha256Of(zip) != installed.ZipSha256).Select(SharperZip.Read)
+            .Where(zip => zip.Made > installed.ZipMade).ToArray();
+        return newer switch
+        {
+            [] => null,
+            [var zip] => new SharperUpdate(installed.Describe, null, zip),
+            _ => throw new InvalidDataException(SharperZip.TwoZips(newer.Select(zip => zip.File))),
+        };
+    }
+
+    internal Task UpdateSharper(SharperUpdate update, CancellationToken token) =>
+        update.Newest is { } newest ? UpdateSharper(newest, token) : UpdateSharper(update.Zip!, token);
+
+    // Updates the folder to a newer commit of Sharper's main the player accepted.
+    internal Task UpdateSharper(SharperCommit newest, CancellationToken token)
     {
         if (!Source.IsMain) throw new InvalidOperationException("This folder builds " + Source.Describe + "; choose Sharper's main to update it (source set --main).");
-        var next = SharperSource.Main.At(newest);
+        return Update(SharperSource.Main.At(newest), () => InstalledSharper?.Commit == newest.Commit, () => newest.Save(root),
+            "main at " + newest.Describe, token);
+    }
+
+    // Updates a folder built from a source zip to the other Sharper source zip the player put in it and accepted.
+    internal Task UpdateSharper(SharperZip zip, CancellationToken token)
+    {
+        if (Source.Zip == null) throw new InvalidOperationException("This folder builds " + Source.Describe + "; only an installation built from a source zip takes another zip as an update.");
+        var next = SharperSource.FromZip(zip);
+        return Update(next, () => Source.ZipSha256 == zip.Sha256, () => next.Save(root), next.Describe, token);
+    }
+
+    // The source, the tools and, for a world set up here, its image are all built beside the installed ones first, and
+    // replace them only once every build has passed, so a failed update keeps the working version; then record names it.
+    async Task Update(SharperSource next, Func<bool> installed, Action record, string describe, CancellationToken token)
+    {
         Claim(root);
         using var operation = Lock();
-        if (InstalledSharper?.Commit == newest.Commit) return;
+        if (installed()) return;
         bool hosted = Env != null;
         if (hosted)
         {
@@ -227,7 +266,7 @@ internal sealed class PlayerWorld
         if (Directory.Exists(staging)) Directory.Delete(staging, true);
         try
         {
-            progress.Report("Updating Sharper to main at " + newest.Describe + "…");
+            progress.Report("Updating Sharper to " + describe + "…");
             string source = await next.Fetch(staging, Http, progress, token);
             await EnsureSupport(token);
             await EnsureSdk(token);
@@ -239,8 +278,8 @@ internal sealed class PlayerWorld
                 await commands.Checked(new ComposeStack(docker.Cli, source, WorldFolder).SetupBuild(Project), "Building Sharper's image", token, Progress);
             }
             ReplaceFolders((source, Path.Combine(root, SharperSource.FetchedFolder)), (tools, Path.Combine(root, NativeTools.Folder)));
-            newest.Save(root);
-            progress.Report("Sharper updated to main at " + newest.Describe + ".");
+            record();
+            progress.Report("Sharper updated to " + describe + ".");
         }
         finally { if (Directory.Exists(staging)) Directory.Delete(staging, true); }
     }
@@ -965,15 +1004,59 @@ internal sealed class PlayerWorld
         }
         if (Directory.Exists(Path.Combine(root, "client")) && !PlayerAssets.MatchesBuild(Path.Combine(root, "client")))
             throw new IOException("The existing client is incomplete or from a different build. Its files have been kept.");
+        var others = OtherFiles(root);
+        if (others.Length != 0)
+            throw new IOException($"This folder holds files the launcher does not use: {string.Join(", ", others.Take(5))}{(others.Length > 5 ? $" and {others.Length - 5} more" : "")}. " +
+                "Choose an empty folder, a folder holding only the launcher and one Sharper source zip, or an existing EveSharper installation.");
+        // A new install builds the one Sharper source zip the player put here; a second zip, or one that is not Sharper's
+        // source, is named before anything is set up.
+        var zips = SharperZip.In(root);
+        if (zips.Length > 1) throw new IOException(SharperZip.TwoZips(zips));
+        if (zips.Length == 1) SharperZip.Check(zips[0]);
+    }
+
+    // What a folder that is not an installation yet holds besides what a new install may start from: the launcher's own
+    // program file, Sharper source zips, and the EVE client and static data downloads with their folders. A link is refused.
+    static string[] OtherFiles(string root)
+    {
+        var others = new List<string>();
         foreach (var entry in new DirectoryInfo(root).EnumerateFileSystemInfos())
         {
-            if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("This folder contains a link. Choose an empty folder or an existing EveSharper installation.");
+            if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException($"This folder contains a link ({entry.Name}). Choose an empty folder or an existing EveSharper installation.");
             if (entry is FileInfo && (entry.Name.Equals(PlayerAssets.Client.Name, StringComparison.OrdinalIgnoreCase) ||
-                entry.Name.Equals(PlayerAssets.Sde.Name, StringComparison.OrdinalIgnoreCase))) continue;
+                entry.Name.Equals(PlayerAssets.Sde.Name, StringComparison.OrdinalIgnoreCase) || IsLauncher(root, entry.Name) ||
+                entry.Extension.Equals(".zip", StringComparison.OrdinalIgnoreCase))) continue;
             if (entry is DirectoryInfo && (entry.Name.Equals("downloads", StringComparison.OrdinalIgnoreCase) ||
                 entry.Name.Equals("client", StringComparison.OrdinalIgnoreCase))) continue;
-            throw new IOException("This folder contains other files. Choose an empty folder or an existing EveSharper installation.");
+            others.Add(entry.Name);
         }
+        return others.Order(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    static readonly System.Text.RegularExpressions.Regex LauncherName = new(@"^EveSharper\.Launcher( ?\(\d+\))?\.exe\z",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    // The launcher's program file, as released or as a browser saves a second download of it, or this launcher's own.
+    static bool IsLauncher(string root, string name) => LauncherName.IsMatch(name) ||
+        (Environment.ProcessPath is { } self && Path.GetFileName(self).Equals(name, StringComparison.OrdinalIgnoreCase) &&
+         Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(Path.GetFullPath(self))!).Equals(Path.TrimEndingDirectorySeparator(root), StringComparison.OrdinalIgnoreCase));
+
+    // The folder the player keeps the launcher in (an updated launcher runs from its own copy and is told the original's).
+    static string? LauncherFolder => Environment.GetEnvironmentVariable("EVESHARPER_LAUNCHER_FOLDER") ?? AppContext.BaseDirectory;
+
+    // The launcher's folder when the player made it an install folder of its own: it holds a Sharper source zip and only
+    // what a new install may start from, or an installation built from a zip there. Null otherwise.
+    internal static string? ZipFolder()
+    {
+        try
+        {
+            if (LauncherFolder is not { } folder) return null;
+            folder = Path.GetFullPath(folder);
+            if (SharperZip.In(folder).Length == 0) return null;
+            if (SetupRemoval.Claimed(folder)) return SharperSource.Load(folder).Zip != null ? folder : null;
+            return OtherFiles(folder).Length == 0 ? folder : null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { return null; }
     }
 
     public static void Claim(string root)
