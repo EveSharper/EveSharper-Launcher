@@ -210,7 +210,7 @@ internal static class Cli
                 {
                     case "show":
                         options.End();
-                        var source = world.Source;
+                        var source = world.Shown;
                         Console.WriteLine("Source: " + source.Describe);
                         if (source.IsMain) Console.WriteLine("Installed: " + (world.InstalledSharper is { } installed ? "Sharper's main at " + installed.Describe : "not yet"));
                         Console.WriteLine("Fetched: " + (source.Fetched(world.Root) ?? (source.Current(world.Root) != null ? "another source's tree; the next build fetches this one" : "not yet")));
@@ -378,7 +378,8 @@ internal static class Cli
                 var status = await world.RefreshStatus(token);
                 Console.WriteLine($"{(status.Running ? "running" : "stopped")}{(status.Running && !status.Healthy ? " (not healthy yet)" : "")}: {status.Summary}");
                 if (world.Env is { } env) Console.WriteLine(env.Mode == "remote" ? "Players connect with " + env.Connection : "Published on " + env.Bind);
-                Console.WriteLine("Sharper: " + (world.Source.IsMain ? world.InstalledSharper is { } installed ? "main at " + installed.Describe : "not installed" : world.Source.Describe));
+                var shown = world.Shown;
+                Console.WriteLine("Sharper: " + (shown.IsMain ? world.InstalledSharper is { } installed ? "main at " + installed.Describe : "not installed" : shown.Describe));
                 return 0;
             }
             case "logs":

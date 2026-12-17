@@ -837,7 +837,7 @@ internal static partial class HostingChecks
         throw new Exception(purpose);
     }
 
-    sealed class SyncProgress(List<string> lines) : IProgress<string>
+    internal sealed class SyncProgress(List<string> lines) : IProgress<string>
     {
         public void Report(string value) { lock (lines) lines.Add(value); }
     }
@@ -1252,6 +1252,8 @@ internal static partial class HostingChecks
             return new(HttpStatusCode.NotFound);
         });
         bool publishFails = false, imageFails = false;
+        // Image builds still to fail the way Docker Desktop's dropped lookup of a registry failed one in the hosting e2e.
+        int unreached = 0;
         // The tools a build writes name the version file of the tree they were built from.
         var runner = new FakeRunner(command =>
         {
@@ -1264,15 +1266,23 @@ internal static partial class HostingChecks
                 File.WriteAllText(Path.Combine(to, "EveSharper.Tools.dll"), Path.GetFileName(Directory.GetFiles(tree, "VERSION-*").Single()));
                 return Ok;
             }
+            if (Is(command, "compose") && command.Arguments.Contains("build") && unreached > 0)
+            {
+                unreached--;
+                return new(1, "failed to solve: mcr.microsoft.com/dotnet/aspnet:10.0: failed to resolve source metadata for mcr.microsoft.com/dotnet/aspnet:10.0: " +
+                    "failed to do request: Head \"https://mcr.microsoft.com/v2/dotnet/aspnet/manifests/10.0\": dial tcp: lookup mcr.microsoft.com: no such host");
+            }
             if (Is(command, "compose") && command.Arguments.Contains("build")) return imageFails ? Failed : Ok;
             if (Is(command, "compose") && command.Arguments.Contains("ps")) return new(0, "");
             return DockerReplies()(command);
         });
+        int ImageBuilds() => runner.Ran.Count(c => Is(c, "compose") && c.Arguments.Contains("build"));
         string install = Path.Combine(root, "install"), tools = Path.Combine(install, NativeTools.Folder), fetched = Path.Combine(install, SharperSource.FetchedFolder);
         FakeInstall(install);
         Directory.Delete(tools, true);
         File.Delete(Path.Combine(install, SharperCommit.File));
-        var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner)) { SdkArchive = FakeSdk(install), Http = new HttpClient(github) };
+        var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner))
+            { SdkArchive = FakeSdk(install), Http = new HttpClient(github), RegistryRetry = TimeSpan.Zero };
         int Publishes() => runner.Ran.Count(c => c.Arguments.FirstOrDefault() == "publish");
         bool Downloaded(SharperCommit commit) => github.Requested.Any(uri => uri.AbsolutePath.EndsWith("/zip/" + commit.Commit, StringComparison.Ordinal));
         // The folder runs the commit: it is recorded, its tree is the fetched source, and the tools were built from it.
@@ -1313,17 +1323,28 @@ internal static partial class HostingChecks
         publishFails = false;
         WriteEnv(Path.Combine(install, "world"), "local", ComposeStack.ProjectFor(Path.Combine(install, "world")));
         imageFails = true;
+        int builds = ImageBuilds();
         await Throws<IOException>(() => world.UpdateSharper(moved, default), "An update whose image build fails is reported.", "Building Sharper's image");
         Check(Runs(real, "VERSION-1"), "A hosted world's update whose image build fails keeps the installed commit, its source and its tools.");
+        Check(ImageBuilds() == builds + 1, "An image build that fails for another reason than reaching the network is not tried again.");
+        // A registry that cannot be reached twice in a row fails the build, named as Docker said it.
+        imageFails = false;
+        unreached = 2;
+        builds = ImageBuilds();
+        await Throws<IOException>(() => world.UpdateSharper(moved, default), "An image build that cannot reach the registry on its second try either is reported.", "no such host");
+        Check(ImageBuilds() == builds + 2 && Runs(real, "VERSION-1"), "An image build is tried once more, not again and again, and a failed one keeps the installed version.");
         var tampered = Commit('3', "VERSION-3", 19);
         await Throws<InvalidDataException>(() => world.UpdateSharper(tampered with { Tree = moved.Tree }, default),
             "An update whose archive does not make the resolved commit's tree is refused.", "not Sharper's commit");
         Check(Runs(real, "VERSION-1"), "A refused update archive keeps the installed version.");
 
         // An accepted update that passes replaces the source and tools together, after the image was built from the new tree.
-        imageFails = false;
+        // Its first image build fails on a dropped lookup of the registry (the hosting e2e's mcr.microsoft.com "no such host"),
+        // and the one more try builds it.
+        unreached = 1;
         runner.Ran.Clear();
         await world.UpdateSharper(moved, default);
+        Check(ImageBuilds() == 2 && unreached == 0, "An image build that could not reach the registry is tried once more and passes.");
         int image = runner.Ran.FindIndex(c => Is(c, "compose") && c.Arguments.Contains("build"));
         Check(Runs(moved, "VERSION-2") && image > runner.Ran.FindIndex(c => c.Arguments.FirstOrDefault() == "publish") &&
             runner.Ran[image].Arguments[2].StartsWith(Path.Combine(install, PlayerWorld.UpdateFolder), StringComparison.OrdinalIgnoreCase),

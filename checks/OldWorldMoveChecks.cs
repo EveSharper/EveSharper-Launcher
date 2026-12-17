@@ -33,11 +33,13 @@ internal static class OldWorldMoveChecks
         !File.Exists(Path.Combine(install, OldWorldMove.JournalFile));
 
     sealed record Replies(string ServerVersion = "170012", bool FailRestore = false, bool SquashedHistory = false, bool OldRunning = false,
-        bool FailDrop = false, bool CancelStart = false, bool FailOwner = false);
+        bool FailDrop = false, bool CancelStart = false, bool FailOwner = false, bool StopFails = false, bool GoneBeforeStop = false);
 
+    // pg_ctl as the old world's PostgreSQL answers it: status follows start and stop; a stop can fail with the server still
+    // running, or find it already gone (pg_ctl's "PID file does not exist").
     static FakeRunner Runner(string install, Replies replies, Func<Command, CommandResult?>? first = null)
     {
-        bool rebased = false;
+        bool rebased = false, running = replies.OldRunning;
         return new(command =>
         {
             if (first?.Invoke(command) is { } answer) return answer;
@@ -49,8 +51,15 @@ internal static class OldWorldMoveChecks
             if (Is(command, "compose") && command.Arguments.Contains("prepare-store") && replies.SquashedHistory && !rebased)
                 return new(1, "The database has the migration history from before the migrations were squashed into one baseline. Move it onto the baseline with EveSharper.Tools rebase-migrations <store-file>.");
             if (Is(command, "compose") && command.Arguments.Contains("create-identity") && replies.FailOwner) return new(1, "The identity store could not be reached.");
-            if (PgCtl(command, "status")) return new(replies.OldRunning ? 0 : 3, "");
+            if (PgCtl(command, "status")) return new(running ? 0 : 3, "");
             if (PgCtl(command, "start") && replies.CancelStart) throw new OperationCanceledException();
+            if (PgCtl(command, "start")) { running = true; return new(0, "server started"); }
+            if (PgCtl(command, "stop"))
+            {
+                if (replies.StopFails) return new(1, "pg_ctl: server does not shut down");
+                running = false;
+                return replies.GoneBeforeStop ? new(1, "pg_ctl: PID file \"C:\\old\\pgdata\\postmaster.pid\" does not exist\nIs server running?") : new(0, "server stopped");
+            }
             string tool = Tool(command);
             if (tool == "pg_dump --version") return new(0, "pg_dump (PostgreSQL) 17.7 (Debian 17.7-3.pgdg13+1)");
             if (tool.EndsWith("SHOW server_version_num", StringComparison.Ordinal)) return new(0, replies.ServerVersion + "\n");
@@ -122,8 +131,30 @@ internal static class OldWorldMoveChecks
         await SquashedHistory(Path.Combine(testRoot, "move-squashed"));
         await DockerWorld(Path.Combine(testRoot, "move-docker"));
         await EarlierCache(Path.Combine(testRoot, "move-cache"));
+        await StopMessages(Path.Combine(testRoot, "move-stop"));
         Programs(Path.Combine(testRoot, "move-programs"));
         Console.WriteLine("Passed old-world move checks.");
+    }
+
+    // Stopping the old server it started: a server already gone is no news, one that did not stop is named.
+    static async Task StopMessages(string root)
+    {
+        async Task<List<string>> Said(string name, Replies replies)
+        {
+            var (install, source) = Fixture(Path.Combine(root, name));
+            var runner = Runner(install, replies);
+            var said = new List<string>();
+            var world = new PlayerWorld(install, new SyncProgress(said), null, runner, new DockerEngine(runner, _ => false, (_, _) => Task.CompletedTask, new Progress<string>()));
+            world.SetSource(SharperSource.Local(source));
+            Check(await Setup(world) is null && runner.Ran.Any(c => PgCtl(c, "stop")), $"Fixture: the move ({name}) runs and stops the old server.");
+            return said;
+        }
+        var gone = await Said("gone", new(GoneBeforeStop: true));
+        Check(!gone.Any(line => line.Contains("did not stop", StringComparison.Ordinal) || line.Contains("PID file", StringComparison.Ordinal)),
+            "An old server already gone when the move stops it says nothing about its PID file: " + string.Join(" | ", gone));
+        var stuck = await Said("stuck", new(StopFails: true));
+        Check(stuck.Contains("The old world's database did not stop: pg_ctl: server does not shut down"),
+            "An old server that did not stop is named: " + string.Join(" | ", stuck));
     }
 
     // A converted install whose world has no static cache yet: world setup copies in the newest one the earlier launcher

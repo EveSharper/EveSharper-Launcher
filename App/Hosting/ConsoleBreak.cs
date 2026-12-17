@@ -11,13 +11,14 @@ internal static class ConsoleBreak
 {
     internal const string Argument = "--ctrl-break";
 
-    // The helper's command line: the launcher itself (through dotnet when the launcher runs as a dll).
+    // The helper's command line: the launcher's own program file (the single-file exe), or through dotnet the launcher's dll
+    // beside it when the launcher runs as a dll. A single-file exe has no assembly file, so no Assembly.Location is read.
     internal static Command For(int processId)
     {
         string self = Environment.ProcessPath ?? throw new IOException("The launcher cannot find its own program file.");
         string id = processId.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return Path.GetFileNameWithoutExtension(self).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
-            ? new(self, [typeof(ConsoleBreak).Assembly.Location, Argument, id])
+            ? new(self, [Path.Combine(AppContext.BaseDirectory, typeof(ConsoleBreak).Assembly.GetName().Name + ".dll"), Argument, id])
             : new(self, [Argument, id]);
     }
 

@@ -131,6 +131,9 @@ internal sealed class PlayerWorld
     string ReadyMarker => Path.Combine(root, SetupRemoval.ReadyFile);
     string Dotnet => Path.Combine(Support, "dotnet", "dotnet.exe");
     internal SharperSource Source => SharperSource.Load(root);
+    // The source shown to the player (source show, world status, Settings): before anything is installed, the Sharper zip
+    // in the folder, which the install builds, else the folder's source.
+    internal SharperSource Shown => Source.IsMain && InstalledSharper == null && SharperZip.Find(root) is { } zip ? SharperSource.FromZip(zip) : Source;
     // The world's sharper.env, made this folder's own first: every Compose command reads it through here.
     internal SharperEnv? Env => OwnEnv();
     NativeTools Tools => new(commands, Dotnet, Path.Combine(root, NativeTools.Folder));
@@ -272,11 +275,7 @@ internal sealed class PlayerWorld
             await EnsureSdk(token);
             string tools = Path.Combine(staging, NativeTools.Folder);
             await NativeTools.Build(commands, SdkDotnet, source, next.Identity, tools, progress, token);
-            if (hosted)
-            {
-                progress.Report("Building Sharper's image from source…");
-                await commands.Checked(new ComposeStack(docker.Cli, source, WorldFolder).SetupBuild(Project), "Building Sharper's image", token, Progress);
-            }
+            if (hosted) await BuildImageFrom(new ComposeStack(docker.Cli, source, WorldFolder), token);
             ReplaceFolders((source, Path.Combine(root, SharperSource.FetchedFolder)), (tools, Path.Combine(root, NativeTools.Folder)));
             record();
             progress.Report("Sharper updated to " + describe + ".");
@@ -359,9 +358,31 @@ internal sealed class PlayerWorld
         string source;
         Claim(root);
         using (Lock()) source = (await BuildSourceHeld(token)).Folder;
-        progress.Report("Building Sharper's image from source…");
-        await commands.Checked(new ComposeStack(docker.Cli, source, WorldFolder).SetupBuild(Project), "Building Sharper's image", token, Progress);
+        await BuildImageFrom(new ComposeStack(docker.Cli, source, WorldFolder), token);
     }
+
+    // How long a build that could not reach an image registry waits before its one more try.
+    internal TimeSpan RegistryRetry { get; init; } = TimeSpan.FromSeconds(10);
+
+    // Builds Sharper's image. A build that failed on reaching a registry or a package feed (Docker Desktop's network
+    // dropping a lookup or a connection for a moment) is tried once more; any other failure is reported as it is.
+    async Task BuildImageFrom(ComposeStack stack, CancellationToken token)
+    {
+        progress.Report("Building Sharper's image from source…");
+        var build = stack.SetupBuild(Project);
+        var result = await commands.Run(build, token, Progress);
+        if (result.ExitCode != 0 && UnreachedNetwork(result.Output))
+        {
+            progress.Report("The image build could not reach the network; trying once more…");
+            await Task.Delay(RegistryRetry, token);
+            result = await commands.Run(build, token, Progress);
+        }
+        if (result.ExitCode != 0) throw new IOException($"Building Sharper's image failed (exit {result.ExitCode}). {result.Tail}".Trim());
+    }
+
+    static bool UnreachedNetwork(string output) =>
+        new[] { "no such host", "i/o timeout", "TLS handshake timeout", "connection reset by peer", "Temporary failure in name resolution" }
+            .Any(sign => output.Contains(sign, StringComparison.OrdinalIgnoreCase));
 
     // Builds Sharper's tools on this PC from the fetched source with the pinned .NET SDK; needs no Docker.
     internal async Task BuildTools(CancellationToken token)
@@ -695,8 +716,7 @@ internal sealed class PlayerWorld
         }
         var stack = new ComposeStack(docker.Cli, (await BuildSourceHeld(token)).Folder, WorldFolder);
         string project = Project;
-        progress.Report("Building Sharper's image from source…");
-        await commands.Checked(stack.SetupBuild(project), "Building Sharper's image", token, Progress);
+        await BuildImageFrom(stack, token);
         progress.Report("Configuring the world…");
         await commands.Checked(stack.WorldSetup(project, mode.Options()), "Sharper's world-setup", token, Progress);
         var env = Env ?? throw new InvalidDataException("world-setup did not write sharper.env.");

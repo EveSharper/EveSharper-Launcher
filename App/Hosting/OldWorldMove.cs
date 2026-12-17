@@ -201,8 +201,10 @@ internal sealed class OldWorldMove(ICommandRunner commands, string docker, strin
         {
             if (started)
             {
+                // A server already gone (pg_ctl status: not running) needs no stop, so pg_ctl's "PID file does not exist" is not news.
                 var stopped = await StopOld(old);
-                if (stopped.ExitCode != 0) progress.Report("The old world's database did not stop: " + stopped.Tail);
+                if (stopped.ExitCode != 0 && !(old.Container == null && (await commands.Run(PortableStatus(old), CancellationToken.None)).ExitCode == 3))
+                    progress.Report("The old world's database did not stop: " + stopped.Tail);
             }
         }
 

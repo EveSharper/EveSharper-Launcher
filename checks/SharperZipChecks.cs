@@ -48,6 +48,8 @@ internal static partial class HostingChecks
             SharperSource.BuiltFrom(fetched) == world.Source.Identity && SharperSource.BuiltFrom(tools) == world.Source.Identity &&
             File.ReadAllText(Path.Combine(tools, "EveSharper.Tools.dll")) == version &&
             !Directory.Exists(Path.Combine(install, PlayerWorld.UpdateFolder)) && !Directory.GetDirectories(install).Any(d => d.Contains(".old-", StringComparison.Ordinal));
+        Check(world.Source.IsMain && world.Shown.Describe == "Sharper from your source zip EveSharper-main.zip (commit c1451a4e71ae from 2026-12-17)",
+            "Before anything is installed, source show, world status and Settings name the Sharper zip in the folder, which the install builds.");
         await world.BuildTools(default);
         Check(Runs(zip, "VERSION-1") && nowhere.Requested.Count == 0 && File.Exists(zip),
             "A new install folder holding the launcher and a Sharper source zip builds the tools from that zip, with no download, and keeps the zip.");

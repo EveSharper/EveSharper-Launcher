@@ -176,7 +176,8 @@ public partial class Shell : Window
         try
         {
             var target = hosted ? world : new PlayerWorld(folder, progress);
-            SharperInstalled.Text = !target.Source.IsMain ? "This installation builds " + target.Source.Describe + "."
+            var shown = target.Shown;
+            SharperInstalled.Text = !shown.IsMain ? "This installation builds " + shown.Describe + "."
                 : target.InstalledSharper is { } installed ? $"This installation runs Sharper's main at commit {installed.Describe}. Players and the host should run the same commit."
                 : "Sharper is not installed here yet. Installing takes the newest commit of Sharper's main.";
         }
