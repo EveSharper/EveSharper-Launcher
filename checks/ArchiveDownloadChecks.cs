@@ -46,7 +46,7 @@ internal static class ArchiveDownloadChecks
 
     static string Folder(string root, string name) => Directory.CreateDirectory(Path.Combine(root, "download-" + name)).FullName;
 
-    static ArchiveDownload Downloader(int connections = 4, ChunkList? chunks = null) => new(new HttpClient { Timeout = Timeout.InfiniteTimeSpan })
+    static ArchiveDownload Downloader(int connections = 4, ChunkList? chunks = null, HttpClient? http = null) => new(http ?? new HttpClient { Timeout = Timeout.InfiniteTimeSpan })
     {
         Connections = connections, PartBytes = Part, ReportEvery = TimeSpan.FromMilliseconds(50),
         Stall = TimeSpan.FromSeconds(10), Backoff = _ => TimeSpan.FromMilliseconds(10), Chunks = chunks
@@ -151,17 +151,25 @@ internal static class ArchiveDownloadChecks
     static async Task<int[]> Stopped(RangeServer server, string target)
     {
         server.ChunkDelay = TimeSpan.FromMilliseconds(20);
+        var connections = new ClientConnections();
+        var http = connections.Client();
         using var cancel = new CancellationTokenSource();
         try
         {
-            await Fetch(Downloader(), server, target, cancel.Token, done => { if (done.Done >= Data.Length * 4L / 10) cancel.Cancel(); });
+            await Fetch(Downloader(http: http), server, target, cancel.Token, done => { if (done.Done >= Data.Length * 4L / 10) cancel.Cancel(); });
             throw new Exception("The download was not stopped.");
         }
         catch (OperationCanceledException) { }
         server.ChunkDelay = TimeSpan.Zero;
-        // The server's answers to the stopped connections end before the next run's bytes are counted.
-        for (var waited = Stopwatch.StartNew(); server.Active > 0; await Task.Delay(10))
-            if (waited.Elapsed > TimeSpan.FromSeconds(10)) throw new Exception("The server still sends to a stopped download.");
+        // A stopped download has closed every connection it asked for a part on by the time it returns; read from the
+        // connections themselves, so no clock decides it. (A connection the handler was still opening when the download
+        // stopped goes to its pool unasked; the server sends nothing on it.)
+        if (connections.Asked is { Count: > 0 } open)
+            throw new Exception($"The server still sends to a stopped download: {open.Count} of the connections it asked on are open.");
+        http.Dispose();
+        // The server's answers on those connections end before the next run's bytes are counted: awaited as the server's
+        // own signal that each of them has ended, never polled against a deadline.
+        await server.Ended(connections.Ports);
         if (!File.Exists(ArchiveDownload.PartialPath(target)) || !File.Exists(ArchiveDownload.StatePath(target)))
             throw new Exception("A stopped download did not keep its partial file and state.");
         var blocks = JsonDocument.Parse(File.ReadAllBytes(ArchiveDownload.StatePath(target))).RootElement.GetProperty("Blocks");
@@ -320,11 +328,36 @@ internal static class ArchiveDownloadChecks
         internal bool FailParts;
         internal readonly ConcurrentQueue<(string Path, long From, long To, int Status)> Requests = new();
         long served;
-        int open, active, most;
+        int active, most;
         internal long Served => Interlocked.Read(ref served);
         internal int MostAtOnce => most;
-        // Connections the server has accepted and not yet closed.
-        internal int Active => Volatile.Read(ref open);
+        // The client ports of the connections whose answers have ended, and who waits for which of them.
+        readonly object gate = new();
+        readonly HashSet<int> ended = [];
+        readonly List<(HashSet<int> Ports, TaskCompletionSource Done)> waiting = [];
+
+        // Completes when the server has ended its answer on every connection from these client ports.
+        internal Task Ended(IEnumerable<int> ports)
+        {
+            lock (gate)
+            {
+                var left = ports.Where(port => !ended.Contains(port)).ToHashSet();
+                if (left.Count == 0) return Task.CompletedTask;
+                var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                waiting.Add((left, done));
+                return done.Task;
+            }
+        }
+
+        void End(int port)
+        {
+            lock (gate)
+            {
+                ended.Add(port);
+                foreach (var wait in waiting.ToList())
+                    if (wait.Ports.Remove(port) && wait.Ports.Count == 0) { wait.Done.TrySetResult(); waiting.Remove(wait); }
+            }
+        }
         internal Uri Url => new($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}{Archive}");
 
         internal RangeServer(byte[] data)
@@ -343,7 +376,6 @@ internal static class ArchiveDownloadChecks
                 TcpClient client;
                 try { client = await listener.AcceptTcpClientAsync(stop.Token); }
                 catch { return; }
-                Interlocked.Increment(ref open);
                 _ = Serve(client);
             }
         }
@@ -351,6 +383,7 @@ internal static class ArchiveDownloadChecks
         async Task Serve(TcpClient client)
         {
             using var _ = client;
+            int port = ((IPEndPoint)client.Client.RemoteEndPoint!).Port;
             try
             {
                 var stream = client.GetStream();
@@ -409,7 +442,58 @@ internal static class ArchiveDownloadChecks
             catch (IOException) { }
             catch (OperationCanceledException) { }
             catch (ObjectDisposedException) { }
-            finally { Interlocked.Decrement(ref open); }
+            finally { End(port); }
+        }
+    }
+
+    // The client side of a download's connections: every connection the HttpClient opens, and whether it is still open.
+    sealed class ClientConnections
+    {
+        readonly ConcurrentDictionary<int, Tracked> opened = new();
+
+        // The open connections a request was sent on.
+        internal IReadOnlyList<int> Asked => opened.Where(c => c.Value.Asked && !c.Value.Closed).Select(c => c.Key).ToList();
+        internal IEnumerable<int> Ports => opened.Keys;
+
+        // The handler closes a stopped response's connection as it is disposed: by default it reads up to 1 MB of the rest
+        // of the answer in the background first, and that drain would hold the connection open past the stop.
+        internal HttpClient Client() => new(new SocketsHttpHandler
+        {
+            MaxResponseDrainSize = 0,
+            ConnectCallback = async (context, token) =>
+            {
+                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try { await socket.ConnectAsync(context.DnsEndPoint, token); }
+                catch { socket.Dispose(); throw; }
+                var stream = new Tracked(socket);
+                opened[((IPEndPoint)socket.LocalEndPoint!).Port] = stream;
+                return stream;
+            }
+        }) { Timeout = Timeout.InfiniteTimeSpan };
+
+        sealed class Tracked(Socket socket) : NetworkStream(socket, ownsSocket: true)
+        {
+            int closed, asked;
+            internal bool Closed => Volatile.Read(ref closed) != 0;
+            internal bool Asked => Volatile.Read(ref asked) != 0;
+
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
+            {
+                Volatile.Write(ref asked, 1);
+                return base.WriteAsync(buffer, token);
+            }
+
+            public override void Write(ReadOnlySpan<byte> buffer)
+            {
+                Volatile.Write(ref asked, 1);
+                base.Write(buffer);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) Volatile.Write(ref closed, 1);
+                base.Dispose(disposing);
+            }
         }
     }
 }
