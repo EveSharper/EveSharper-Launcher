@@ -109,4 +109,4 @@ python tools/build-launcher.py --output artifacts/download
 
 To publish, push a tag such as `launcher-v1.0.0`; GitHub publishes the EXE and its SHA-256 checksum. Publish versions in ascending order.
 
-The retail client and static data export are archived separately. [Client and SDE archive](https://archive.org/details/eve-online-3724492)
+The retail client and static data export are archived separately. [Client and SDE archive](https://archive.org/details/eve-online-3724492) The launcher downloads them over 8 connections at once and shows the gigabytes done, the speed and the time left. A stopped download, even after a crash or a restart, continues from what is on disk, including a partial download an earlier launcher left behind, and the finished file must match its pinned SHA-256; a part that changed on disk is downloaded again. `dotnet run --project checks -c Release -- live-download <empty folder> <connections> <seconds>` measures the real download and deletes what it wrote.

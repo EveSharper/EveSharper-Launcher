@@ -26,6 +26,29 @@ if (args is [HostingChecks.SleepArgument])
     Thread.Sleep(TimeSpan.FromMinutes(1));
     return;
 }
+// Measures the real client download from archive.org: live-download <empty folder> <connections> <seconds>. The partial file is deleted.
+if (args is ["live-download", var liveFolder, var liveConnections, var liveSeconds])
+{
+    var archive = PlayerAssets.Client;
+    string target = Path.Combine(Directory.CreateDirectory(liveFolder).FullName, archive.Name);
+    var download = new ArchiveDownload(new HttpClient { Timeout = Timeout.InfiniteTimeSpan }) { Connections = int.Parse(liveConnections) };
+    using var stopLive = new CancellationTokenSource(TimeSpan.FromSeconds(int.Parse(liveSeconds)));
+    var started = System.Diagnostics.Stopwatch.StartNew();
+    DownloadProgress last = default;
+    try
+    {
+        await download.Fetch(new Uri(PlayerAssets.ArchiveBase + Uri.EscapeDataString(archive.Name)), target, archive.Bytes, archive.Sha256,
+            done => { last = done; Console.WriteLine($"{started.Elapsed.TotalSeconds,5:F1} s  {done.Describe(archive.Name)}"); }, Console.WriteLine, stopLive.Token);
+    }
+    catch (OperationCanceledException) { }
+    finally
+    {
+        File.Delete(ArchiveDownload.PartialPath(target));
+        File.Delete(ArchiveDownload.StatePath(target));
+    }
+    Console.WriteLine($"{liveConnections} connections: {last.Done / 1e6:F0} MB in {started.Elapsed.TotalSeconds:F0} s, {last.Done / started.Elapsed.TotalSeconds / 1e6:F1} MB/s on average, {last.BytesPerSecond / 1e6:F1} MB/s over the last 10 s.");
+    return;
+}
 const string repository = "community/launcher";
 const int repositoryId = 123;
 var version = new Version(1, 2, 3);
@@ -39,6 +62,7 @@ var directory = Directory.CreateTempSubdirectory("evesharper-checks-");
 bool passed = false;
 try
 {
+    await ArchiveDownloadChecks.Run(directory.FullName);
     await WorldAssetCatalogChecks.Run(directory.FullName);
     await HostingChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) SetupRemovalChecks.Run(directory.FullName);
@@ -72,7 +96,7 @@ finally
     try { directory.Delete(recursive: true); }
     catch (IOException) when (!passed) { }
 }
-Console.WriteLine("Passed launcher update, asset catalog, hosting, start-client, old-install conversion, old-world move and removal checks.");
+Console.WriteLine("Passed launcher update, archive download, asset catalog, hosting, start-client, old-install conversion, old-world move and removal checks.");
 
 sealed class Fixture(Dictionary<string, byte[]> files) : HttpMessageHandler
 {

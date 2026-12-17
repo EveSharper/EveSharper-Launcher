@@ -13,7 +13,7 @@ internal static class PlayerAssets
         "35A43638C29C46BED76B0B15F46838F889D0A6A23074E8D2159DD6B6EA80D077");
     internal static readonly Archive Sde = new("eve-online-static-data-3720952-jsonl.zip", 99765068,
         "67C37D1149DF4BB4187EDF07DC99EAD3623D6DAA76338AFA346C8F424B892B73");
-    const string ArchiveBase = "https://archive.org/download/eve-online-3724492/";
+    internal const string ArchiveBase = "https://archive.org/download/eve-online-3724492/";
     static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
 
     internal static void CheckClientPath(string client, string path)
@@ -55,34 +55,10 @@ internal static class PlayerAssets
                 throw new InvalidDataException($"The existing {archive.Name} does not match the pinned download.");
             return path;
         }
-        RequireSpace(downloads, archive.Bytes);
-        string partial = cached + "." + Guid.NewGuid().ToString("N") + ".partial";
-        try
-        {
-            using var response = await Http.GetAsync(archive.Url ?? ArchiveBase + Uri.EscapeDataString(archive.Name), HttpCompletionOption.ResponseHeadersRead, token);
-            response.EnsureSuccessStatusCode();
-            using var input = await response.Content.ReadAsStreamAsync(token);
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = new byte[1 << 20];
-            long total = 0, last = -1;
-            using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                int count;
-                while ((count = await input.ReadAsync(buffer, token)) != 0)
-                {
-                    if ((total += count) > archive.Bytes) throw new InvalidDataException("Archive exceeds the expected size.");
-                    hash.AppendData(buffer, 0, count);
-                    await output.WriteAsync(buffer.AsMemory(0, count), token);
-                    long percent = total * 100 / archive.Bytes;
-                    if (percent != last) { last = percent; progress.Report($"Downloading {archive.Name} · {percent}%"); }
-                }
-            }
-            if (total != archive.Bytes || Convert.ToHexString(hash.GetHashAndReset()) != archive.Sha256)
-                throw new InvalidDataException($"Archive integrity check failed for {archive.Name}.");
-            File.Move(partial, cached);
-            return cached;
-        }
-        finally { File.Delete(partial); }
+        RequireSpace(downloads, archive.Bytes - ArchiveDownload.OnDisk(cached));
+        await new ArchiveDownload(Http).Fetch(new Uri(archive.Url ?? ArchiveBase + Uri.EscapeDataString(archive.Name)), cached,
+            archive.Bytes, archive.Sha256, done => progress.Report(done.Describe(archive.Name)), progress.Report, token);
+        return cached;
     }
 
     internal static string ClientIn(string root)
@@ -124,7 +100,7 @@ internal static class PlayerAssets
         foreach (var archive in clientOnly ? new[] { Client } : new[] { Client, Sde })
             if (!File.Exists(Path.Combine(world, "downloads", archive.Name)) &&
                 (sources == null || !File.Exists(Path.Combine(sources, archive.Name))))
-                bytes += archive.Bytes;
+                bytes += archive.Bytes - ArchiveDownload.OnDisk(Path.Combine(world, "downloads", archive.Name));
         RequireSpace(world, bytes);
     }
 
