@@ -313,14 +313,15 @@ internal static class HostingChecks
     // ----- Client start (Sharper's start-client) -----
 
     // What Sharper's start-client --dry-run prints for this client and route (IsolatedClient's dry run).
-    static string PlanText(string client, ClientRoute route)
+    static string PlanText(string client, ClientRoute route, string profile = NativeTools.DefaultProfile)
     {
         string bin = Path.Combine(client, "tq", "bin64");
         var text = new StringBuilder();
-        text.Append($"Program: {Path.Combine(bin, "exefile.exe")}\r\nFolder: {bin}\r\nArgument: /settingsprofile=EveSharper\r\n");
+        text.Append($"Program: {Path.Combine(bin, "exefile.exe")}\r\nFolder: {bin}\r\nArgument: /settingsprofile={profile}\r\n");
         text.Append("Container: EveSharper.Client.0123456789ABCDEF01234567 S-1-15-2-1-2-3-4-5-6-7\r\nCapabilities: none\r\n");
         text.Append("Job: ends every process in it when start-client ends\r\n");
         text.Append($"Read: {client} (kept for later starts until start-client --revoke)\r\nWrite: {Path.Combine(client, "tq", "cache")} (low integrity)\r\n");
+        text.Append($"Write: {Path.Combine(client, "tq", "settings_" + profile)} (low integrity)\r\n");
         text.Append("Relay: dotnet.exe EveSharper.Tools.dll client-relay\r\n");
         foreach (var (port, target) in route.Forwards()) text.Append($"Forward: 127.0.0.1:{port} -> {target}\r\n");
         return text.ToString();
@@ -361,6 +362,8 @@ internal static class HostingChecks
         internal readonly List<Command> Ran = [];
         internal readonly List<TaskCompletionSource> Clients = [];
         internal readonly List<Command> Breaks = [];
+        // The settings profile of each start-client run, in order.
+        internal readonly List<string> Profiles = [];
         internal int CheckFailures, Killed;
         internal bool IgnoreBreaks;
         // start-client opens the client but words its started line in a way this launcher does not know.
@@ -380,7 +383,9 @@ internal static class HostingChecks
             }
             lock (Ran) Ran.Add(command);
             string tool = command.Arguments[1];
-            if (tool == "start-client" && command.Arguments.Contains("--dry-run")) return new(0, PlanText(client, route));
+            int named = command.Arguments.ToList().IndexOf("--profile");
+            string profile = named < 0 ? NativeTools.DefaultProfile : command.Arguments[named + 1];
+            if (tool == "start-client" && command.Arguments.Contains("--dry-run")) return new(0, PlanText(client, route, profile));
             if (tool == "start-client" && !command.Arguments.Contains("--revoke"))
             {
                 var output = new StringBuilder();
@@ -388,7 +393,9 @@ internal static class HostingChecks
                 // start-client writes why it refuses to its error output.
                 void Refuse(string text) { output.Append(text).Append('\n'); (error ?? line)?.Invoke(text); }
                 string folder = command.Arguments[2];
-                string key = string.Join(' ', command.Arguments.Skip(3).TakeWhile(a => a != "--"));
+                // The route, without the client's settings profile: clients with other profiles join one relay.
+                string key = string.Join(' ', command.Arguments.Skip(3).TakeWhile(a => a != "--").Where((_, i) => named < 0 || (i + 3 != named && i + 3 != named + 1)));
+                lock (Profiles) Profiles.Add(profile);
                 FakeStart self;
                 FakeStart? owner;
                 lock (Pc)
@@ -593,6 +600,24 @@ internal static class HostingChecks
             "images through the player listener 192.168.1.5:27000 in plaintext", "A plaintext listener route.");
         Check(ClientRoute.Listener(new WorldConnectionLink("play.example", 26000, false, pin)).Tls, "A pin always means TLS.");
         ClientPlan.Parse(PlanText(client, pinned)).CheckFor(client, pinned);
+
+        // Each client of a set keeps its own settings profile, named as the released launcher named them; the plan must
+        // start the slot's profile and let the client write only its cache and that profile's folder.
+        Check(NativeTools.ProfileFor(1) == "EveSharper" && NativeTools.ProfileFor(2) == "EveSharper-2" && NativeTools.ProfileFor(10) == "EveSharper-10",
+            "Slot 1 keeps start-client's default profile, slot N the released launcher's EveSharper-N.");
+        string second = PlanText(client, local, "EveSharper-2");
+        ClientPlan.Parse(second).CheckFor(client, local, 2);
+        string settings = Path.Combine(client, "tq", "settings_EveSharper");
+        foreach (var (bad, slot, purpose) in new[] {
+            (text, 2, "the first client's profile for the second client"),
+            (second, 1, "the second client's profile for the first client"),
+            (Without(second, "Argument: /settingsprofile="), 2, "a plan that names no profile"),
+            (second.Replace($"Write: {Path.Combine(client, "tq", "settings_EveSharper-2")}", $"Write: {settings}"), 2, "a plan that writes another profile's folder"),
+            (second + $"Write: {settings} (low integrity)\r\n", 2, "a plan that also writes another profile's folder"),
+            (Without(second, "Write: " + Path.Combine(client, "tq", "cache")), 2, "a plan without the cache folder") })
+            await Throws<InvalidDataException>(() => { ClientPlan.Parse(bad).CheckFor(client, local, slot); return Task.CompletedTask; }, "Refuse " + purpose + ".");
+        await Throws<InvalidDataException>(() => Task.FromResult(ClientPlan.Parse(second + "Argument: /settingsprofile=Other\r\n")),
+            "Refuse a plan that names two profiles.", "twice");
         var system = ClientRoute.Listener(new WorldConnectionLink("play.example", 26000, true, null));
         foreach (var (planned, route, purpose) in new[] { (local, pinned, "a local plan for a listener"), (pinned, system, "a pinned plan for a route without a pin"),
             (system, ClientRoute.Listener(new WorldConnectionLink("play.example", 26000, false, null)), "a TLS plan for a plaintext route"),
@@ -614,6 +639,9 @@ internal static class HostingChecks
         Check(dry.File == dotnet && dry.Arguments.SequenceEqual([tools.Dll, "start-client", client, "--world", "127.0.0.2", "--dry-run", "--", "/windowed"]) &&
             dry.Environment["DOTNET_ROOT"] == Path.GetDirectoryName(dotnet) && dry.Environment.ContainsKey("DOTNET_ROLL_FORWARD") && dry.Environment["DOTNET_ROLL_FORWARD"] == null,
             "start-client for a world on this PC runs natively on the bundled runtime, with the client's arguments after --.");
+        Check(tools.StartClient(client, local, ["/windowed"], 3, dryRun: true).Arguments.SequenceEqual([tools.Dll, "start-client", client, "--world", "127.0.0.2",
+            "--profile", "EveSharper-3", "--dry-run", "--", "/windowed"]) && !tools.StartClient(client, local, [], 1).Arguments.Contains("--profile"),
+            "A later client's start-client names its profile before the client's arguments; the first client's names none.");
         Check(tools.StartClient(client, ClientRoute.Listener(new WorldConnectionLink("play.example", 26000, true, pin)), []).Arguments
             .SequenceEqual([tools.Dll, "start-client", client, "--remote", "play.example:26000", "--tls", "--pin", pin]), "start-client to a pinned listener.");
         Check(tools.StartClient(client, ClientRoute.Listener(new WorldConnectionLink("[fd00::5]", 26000, false, null)), []).Arguments
@@ -624,10 +652,15 @@ internal static class HostingChecks
             runner.Ran[1].Arguments.SequenceEqual([tools.Dll, "start-client", client, "--revoke"]), "configure-client --remote and start-client --revoke command lines.");
 
         var planner = new FakeRunner(command => new(0, PlanText(client, local)));
-        var plan = await new NativeTools(planner, dotnet, root).Plan(client, local, [], default);
+        var plan = await new NativeTools(planner, dotnet, root).Plan(client, local, [], 1, default);
         Check(planner.Ran.Single().Arguments.Contains("--dry-run") && plan.Forwards.Count == 5, "Plan runs the dry run and checks it.");
         var elsewhere = new FakeRunner(_ => new(0, PlanText(client, ClientRoute.Local("127.0.0.3"))));
-        await Throws<InvalidDataException>(() => new NativeTools(elsewhere, dotnet, root).Plan(client, local, [], default), "Plan refuses a dry run to another world.");
+        await Throws<InvalidDataException>(() => new NativeTools(elsewhere, dotnet, root).Plan(client, local, [], 1, default), "Plan refuses a dry run to another world.");
+        // A Sharper before per-client profiles answers --profile with its usage, which names no --profile.
+        var older = new FakeRunner(_ => new(2, "EveSharper.Tools start-client <client-dir> [--world <host> | --remote <server>[:<port>] [--tls] [--pin <sha256>]] " +
+            "[--gateway-tls] [--dry-run] [client arguments ...] | --revoke"));
+        await Throws<InvalidDataException>(() => new NativeTools(older, dotnet, root).Plan(client, local, [], 2, default),
+            "A second client is refused, not started with the first one's settings, by a Sharper without --profile.", "gives every client the same settings");
 
         string sdk = Path.Combine(root, NativeTools.SdkFolder, "dotnet.exe"), source = Path.Combine(root, "source"), output = Path.Combine(root, NativeTools.Folder);
         var publish = NativeTools.Publish(sdk, source, output);
@@ -842,6 +875,8 @@ internal static class HostingChecks
         await other.Join(link, default);
         Check(otherRunner.Ran.Select(Tool).SequenceEqual(["start-client --dry-run", "start-client"]),
             "A connect from another launcher process to the same world opens its own start-client without configuring the client.");
+        Check(runner.Profiles.SequenceEqual(["EveSharper", "EveSharper-2"]) && otherRunner.Profiles.SequenceEqual(["EveSharper-3"]),
+            "Each open client from the folder, in this launcher process or another, starts with a settings profile of its own.");
         var third = new PlayerWorld(install, new Progress<string>(), null, new ClientRunner(client, route, runner.Pc), docker);
         await Throws<InvalidOperationException>(() => third.Join(new WorldConnectionLink("elsewhere.example", 26000, true, null), default),
             "A connect from another process to another world is refused.", "another world");
@@ -854,6 +889,13 @@ internal static class HostingChecks
         runner.Clients[0].SetResult();
         await first.ClientExited.WaitAsync(TimeSpan.FromSeconds(10));
         Check(!first.Completion.IsCompleted && !all.IsCompleted && world.ClientsOpen, "Closing the first client keeps its start-client and the others.");
+        bool SlotFree(int slot)
+        {
+            try { using (new FileStream(Path.Combine(install, $"client-slot-{slot}.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) return true; }
+            catch (IOException) { return false; }
+        }
+        for (int wait = 0; wait < 100 && !SlotFree(1); wait++) await Task.Delay(50);
+        Check(SlotFree(1) && !SlotFree(2), "A closed client's profile is free for the next client while its start-client stays; an open client's is not.");
         runner.Clients[1].SetResult();
         await second.Completion;
         Check(!all.IsCompleted && world.ClientsOpen, "The first start-client stays while the other process's client runs through its relay.");
@@ -867,7 +909,7 @@ internal static class HostingChecks
         // With nothing open, the next connect prepares the client again.
         runner.Ran.Clear();
         await world.Join(link, default);
-        Check(Tool(runner.Ran[0]) == "configure-client", "A new set configures the client again.");
+        Check(Tool(runner.Ran[0]) == "configure-client" && runner.Profiles[^1] == "EveSharper", "A new set configures the client again and starts with the first profile.");
 
         // Closing the window or the world: Ctrl+Break to this launcher's start-clients; the first one closes every client,
         // also the other process's, which says why.

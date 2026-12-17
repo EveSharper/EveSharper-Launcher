@@ -598,6 +598,7 @@ internal sealed class PlayerWorld
         if (open != null && !holdFolder) throw new IOException(SetupRemoval.ClientsOpenMessage);
         if (open != null && open != target) throw new InvalidOperationException("Close EVE before opening a client on another world.");
         FileStream? held = holdFolder && clientLock == null ? SetupRemoval.HoldClients(root, open == null ? target : null) : null;
+        FileStream? slotLock = null;
         try
         {
             if (holdFolder ? open == null : first)
@@ -607,9 +608,15 @@ internal sealed class PlayerWorld
                 await PrepareClient(route.Remote, token);
             }
             else await EnsureNativeTools(token);
-            var plan = await Tools.Plan(Client, route, extra, token);
-            var session = await ClientSession.Start(commands, Tools.StartClient(Client, route, extra), plan.Program, progress, token,
+            (int slot, slotLock) = TakeSlot();
+            var plan = await Tools.Plan(Client, route, extra, slot, token);
+            var session = await ClientSession.Start(commands, Tools.StartClient(Client, route, extra, slot), plan.Program, progress, token,
                 startLimit: ClientStartLimit);
+            // The slot's settings profile is free again once its client has exited, also while its start-client stays for
+            // the clients that joined its relay.
+            var slotHeld = slotLock;
+            slotLock = null;
+            _ = session.ClientExited.ContinueWith(_ => slotHeld.Dispose(), TaskScheduler.Default);
             lock (sessions)
             {
                 if (sessions.Count == 0) { clientsClosed = new(TaskCreationOptions.RunContinuationsAsynchronously); clientFailure = null; openRoute = route; }
@@ -619,8 +626,23 @@ internal sealed class PlayerWorld
             _ = Observe(session);
             return session;
         }
-        finally { held?.Dispose(); }
+        finally { held?.Dispose(); slotLock?.Dispose(); }
     }
+
+    // The lowest client slot that no open client from this folder holds, in this launcher process or another. A slot is a
+    // lock file held while its client runs, so two clients never share a settings profile (NativeTools.ProfileFor), and a
+    // launcher that ends frees its slots with it. Callers hold world.lock.
+    (int Slot, FileStream Held) TakeSlot()
+    {
+        for (int slot = 1; slot <= MaxClients; slot++)
+        {
+            try { return (slot, new FileStream(Path.Combine(root, $"client-slot-{slot}.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)); }
+            catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33) { }
+        }
+        throw new IOException($"{MaxClients} EVE clients are open from this folder. Close one, then try again.");
+    }
+
+    const int MaxClients = 64;
 
     // How long a start-client may take to say its client started (ClientSession.StartLimit).
     internal TimeSpan ClientStartLimit { get; init; } = ClientSession.StartLimit;

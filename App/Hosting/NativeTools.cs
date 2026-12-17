@@ -46,15 +46,17 @@ internal sealed record ClientRoute(string? World, string? Server, int ServerPort
 
 // What Sharper's `start-client --dry-run` says it will do. The launcher reads it before every start, so a Sharper
 // whose start-client does not run the client in its own AppContainer (an older source) is refused instead of started.
-internal sealed record ClientPlan(string Program, string Folder, string Container, IReadOnlyDictionary<int, string> Forwards)
+internal sealed record ClientPlan(string Program, string Folder, string Container, IReadOnlyDictionary<int, string> Forwards,
+    string? Profile = null, IReadOnlyList<string>? Writes = null)
 {
     const string Outdated = "This Sharper's start-client does not run the client in its own AppContainer. Fetch a newer Sharper source (source fetch), then build its tools again (tools build).";
 
     internal static ClientPlan Parse(string output)
     {
-        string? program = null, folder = null, container = null, capabilities = null;
+        string? program = null, folder = null, container = null, capabilities = null, profile = null;
         bool job = false;
         var forwards = new Dictionary<int, string>();
+        var writes = new List<string>();
         foreach (var raw in output.Split('\n'))
         {
             string line = raw.TrimEnd('\r');
@@ -63,6 +65,11 @@ internal sealed record ClientPlan(string Program, string Folder, string Containe
             else if (line.StartsWith("Container: ", StringComparison.Ordinal)) container = line[11..];
             else if (line.StartsWith("Capabilities: ", StringComparison.Ordinal)) capabilities = line[14..];
             else if (line.StartsWith("Job: ", StringComparison.Ordinal)) job = true;
+            else if (line.StartsWith("Argument: " + ProfileArgument, StringComparison.OrdinalIgnoreCase))
+                profile = profile == null ? line[("Argument: " + ProfileArgument).Length..]
+                    : throw new InvalidDataException("Sharper's start-client named the client's settings profile twice.");
+            else if (line.StartsWith("Write: ", StringComparison.Ordinal))
+                writes.Add(line.EndsWith(LowIntegrity, StringComparison.Ordinal) ? line[7..^LowIntegrity.Length] : line[7..]);
             // The client before isolation got the launcher's own environment, minus the variables these lines named.
             else if (line.StartsWith("Unset: ", StringComparison.Ordinal)) throw new InvalidDataException(Outdated);
             else if (line.StartsWith("Forward: 127.0.0.1:", StringComparison.Ordinal) && line.IndexOf(" -> ", StringComparison.Ordinal) is var arrow and > 19 &&
@@ -71,11 +78,14 @@ internal sealed record ClientPlan(string Program, string Folder, string Containe
         }
         if (container == null || capabilities != "none" || !job || forwards.Count == 0) throw new InvalidDataException(Outdated);
         if (program == null || folder == null) throw new InvalidDataException("Sharper's start-client did not describe how to start the client.");
-        return new(program, folder, container, forwards);
+        return new(program, folder, container, forwards, profile, writes);
     }
 
-    // The plan starts this world's own client and forwards exactly the route's ports to the route's world.
-    internal void CheckFor(string client, ClientRoute route)
+    const string ProfileArgument = "/settingsprofile=", LowIntegrity = " (low integrity)";
+
+    // The plan starts this world's own client with the slot's settings profile, lets it write only its cache and that
+    // profile's folder, and forwards exactly the route's ports to the route's world.
+    internal void CheckFor(string client, ClientRoute route, int slot = 1)
     {
         string bin = Path.GetFullPath(Path.Combine(client, "tq", "bin64"));
         if (!Path.GetFullPath(Program).Equals(Path.Combine(bin, "exefile.exe"), StringComparison.OrdinalIgnoreCase) ||
@@ -84,6 +94,14 @@ internal sealed record ClientPlan(string Program, string Folder, string Containe
         var wanted = route.Forwards();
         if (wanted.Count != Forwards.Count || wanted.Any(pair => !Forwards.TryGetValue(pair.Key, out var target) || target != pair.Value))
             throw new InvalidDataException("Sharper's start-client would forward the client somewhere other than this world.");
+        string profile = NativeTools.ProfileFor(slot);
+        if (Profile != profile)
+            throw new InvalidDataException($"Sharper's start-client would start the client with the settings profile {Profile ?? "(none)"}, not {profile}.");
+        string[] writable = [Path.Combine(client, "tq", "cache"), Path.Combine(client, "tq", "settings_" + profile)];
+        static string Full(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var named = (Writes ?? []).Select(Full).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (named.Count != (Writes ?? []).Count || !named.SetEquals(writable.Select(Full)))
+            throw new InvalidDataException($"Sharper's start-client would let the client write other folders than its cache and its settings profile {profile}.");
     }
 }
 
@@ -195,15 +213,28 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
     internal Task<string> RestoreClient(string client, IProgress<string> progress, CancellationToken token) =>
         commands.Checked(Command("restore-client", client), "Restoring the EVE client's own files", token, progress.Report);
 
-    // A start-client that runs a client ends with the launcher, and its relay and client with it.
-    internal Command StartClient(string client, ClientRoute route, IReadOnlyList<string> extra, bool dryRun = false) =>
-        Command(["start-client", client, .. route.Options(), .. dryRun ? ["--dry-run"] : Array.Empty<string>(),
-            .. extra.Count == 0 ? Array.Empty<string>() : ["--", .. extra]]) with { EndsWithLauncher = !dryRun };
+    // The settings profile of the client in slot N among the clients open from one folder (the client keeps its window
+    // layout, overview and keys in tq/settings_<profile>): the first uses start-client's default, EveSharper, and a later
+    // one EveSharper-N, the names the released launcher gave them, so each client keeps the settings it had.
+    internal const string DefaultProfile = "EveSharper";
+    internal static string ProfileFor(int slot) => slot <= 1 ? DefaultProfile : DefaultProfile + "-" + slot.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-    internal async Task<ClientPlan> Plan(string client, ClientRoute route, IReadOnlyList<string> extra, CancellationToken token)
+    // A start-client that runs a client ends with the launcher, and its relay and client with it.
+    internal Command StartClient(string client, ClientRoute route, IReadOnlyList<string> extra, int slot = 1, bool dryRun = false) =>
+        Command(["start-client", client, .. route.Options(), .. slot > 1 ? ["--profile", ProfileFor(slot)] : Array.Empty<string>(),
+            .. dryRun ? ["--dry-run"] : Array.Empty<string>(), .. extra.Count == 0 ? Array.Empty<string>() : ["--", .. extra]]) with { EndsWithLauncher = !dryRun };
+
+    internal async Task<ClientPlan> Plan(string client, ClientRoute route, IReadOnlyList<string> extra, int slot, CancellationToken token)
     {
-        var plan = ClientPlan.Parse(await commands.Checked(StartClient(client, route, extra, dryRun: true), "Planning the EVE client start", token));
-        plan.CheckFor(client, route);
+        var result = await commands.Run(StartClient(client, route, extra, slot, dryRun: true), token);
+        // A Sharper before per-client profiles knows no --profile, so a second client would share the first one's settings.
+        if (result.ExitCode != 0 && slot > 1 && result.Output.Contains("start-client <client-dir>", StringComparison.Ordinal) &&
+            !result.Output.Contains("--profile", StringComparison.Ordinal))
+            throw new InvalidDataException("This Sharper's start-client gives every client the same settings, so another client would change the " +
+                "first one's. Fetch a newer Sharper source (source fetch), then build its tools again (tools build).");
+        if (result.ExitCode != 0) throw new IOException($"Planning the EVE client start failed (exit {result.ExitCode}). {result.Tail}".Trim());
+        var plan = ClientPlan.Parse(result.Output);
+        plan.CheckFor(client, route, slot);
         return plan;
     }
 
