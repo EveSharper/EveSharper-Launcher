@@ -266,11 +266,14 @@
                             <TextBlock x:Name="SharperOffer" Classes="hint" IsVisible="False" Foreground="#E8C697" AutomationProperties.LiveSetting="Polite"/>
                             <Button x:Name="UpdateSharper" Content="Update Sharper…" Click="UpdateSharperClick" IsVisible="False" Padding="14,7" HorizontalAlignment="Left"/>
                         </StackPanel></Border>
-                        <Button x:Name="RemoveSetup" Content="Remove installation…" Click="RemoveClick" Margin="14,16,0,4"
-                                Padding="14,7" HorizontalAlignment="Left" Background="Transparent" BorderBrush="#5E4F4F" Foreground="#E3C0B9"/>
                     </StackPanel>
                 </ScrollViewer>
-                <TextBlock x:Name="SettingsStatus" Grid.Row="2" Classes="hint" AutomationProperties.LiveSetting="Polite"/>
+                <!-- Outside the scrolling area, so the button is never cut to a sliver at its bottom edge. -->
+                <Grid Grid.Row="2" ColumnDefinitions="Auto,*" ColumnSpacing="14" Margin="14,12,0,0">
+                    <Button x:Name="RemoveSetup" Content="Remove installation…" Click="RemoveClick" Margin="0"
+                            Padding="14,7" Background="Transparent" BorderBrush="#5E4F4F" Foreground="#E3C0B9"/>
+                    <TextBlock x:Name="SettingsStatus" Grid.Column="1" Classes="hint" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+                </Grid>
             </Grid>
         </Border>
         <Grid x:Name="AccountsPanel" Grid.RowSpan="2" Background="#111820" IsVisible="False" Margin="28,25" RowDefinitions="Auto,Auto,Auto,*,Auto">
