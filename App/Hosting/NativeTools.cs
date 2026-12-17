@@ -160,9 +160,10 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
     internal Task<string> RestoreClient(string client, IProgress<string> progress, CancellationToken token) =>
         commands.Checked(Command("restore-client", client), "Restoring the EVE client's own files", token, progress.Report);
 
+    // A start-client that runs a client ends with the launcher, and its relay and client with it.
     internal Command StartClient(string client, ClientRoute route, IReadOnlyList<string> extra, bool dryRun = false) =>
         Command(["start-client", client, .. route.Options(), .. dryRun ? ["--dry-run"] : Array.Empty<string>(),
-            .. extra.Count == 0 ? Array.Empty<string>() : ["--", .. extra]]);
+            .. extra.Count == 0 ? Array.Empty<string>() : ["--", .. extra]]) with { EndsWithLauncher = !dryRun };
 
     internal async Task<ClientPlan> Plan(string client, ClientRoute route, IReadOnlyList<string> extra, CancellationToken token)
     {

@@ -534,6 +534,7 @@ internal static class HostingChecks
         await Clients(Directory.CreateDirectory(Path.Combine(root, "clients")).FullName);
         if (OperatingSystem.IsWindows()) OldInstall(Path.Combine(root, "old-install"));
         if (OperatingSystem.IsWindows()) await MinimizedClose();
+        if (OperatingSystem.IsWindows()) await EndsWithLauncher(root);
         await Throws<System.Text.Json.JsonException>(() => Task.FromResult(System.Text.Json.JsonSerializer.Deserialize<WorldSharing>("""{"Address":"127.0.0.1"}""")),
             "A saved sharing choice without its TLS choice is refused.");
         await Throws<InvalidDataException>(() => { new WorldMode("local", "127.0.0.1").Validate(); return Task.CompletedTask; },
@@ -876,6 +877,62 @@ internal static class HostingChecks
             Check(ClientSession.AskToClose(child.Id, self) && child.WaitForExit(10000), "A client window that is not minimized is asked to close, and closes.");
         }
         finally { if (!child.HasExited) child.Kill(); }
+    }
+
+    // A launcher that is killed takes its start-clients with it, and the processes they started: a stand-in launcher
+    // process runs a stand-in start-client the way the launcher runs one, which starts a stand-in EVE; killing the
+    // launcher alone (not its tree) must end both within seconds.
+    internal const string LauncherArgument = "--stand-in-launcher", StartClientArgument = "--stand-in-start-client", SleepArgument = "--sleep";
+
+    static System.Diagnostics.ProcessStartInfo Self(params string[] arguments)
+    {
+        string self = Environment.ProcessPath!;
+        var start = new System.Diagnostics.ProcessStartInfo(self) { UseShellExecute = false, CreateNoWindow = true };
+        if (Path.GetFileNameWithoutExtension(self).Equals("dotnet", StringComparison.OrdinalIgnoreCase)) start.ArgumentList.Add(typeof(HostingChecks).Assembly.Location);
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        return start;
+    }
+
+    internal static async Task StandInLauncher(string pids)
+    {
+        var start = Self(StartClientArgument, pids);
+        var command = new Command(start.FileName, [.. start.ArgumentList]) { EndsWithLauncher = true };
+        await SystemCommands.Instance.Run(command, default);
+    }
+
+    internal static void StandInStartClient(string pids)
+    {
+        using var game = System.Diagnostics.Process.Start(Self(SleepArgument))!;
+        File.WriteAllText(pids + ".tmp", $"{Environment.ProcessId} {game.Id}");
+        File.Move(pids + ".tmp", pids);
+        Thread.Sleep(TimeSpan.FromMinutes(1));
+    }
+
+    [SupportedOSPlatform("windows")]
+    static async Task EndsWithLauncher(string root)
+    {
+        var tools = new NativeTools(new FakeRunner(_ => Ok), "dotnet.exe", root);
+        Check(tools.StartClient("c", ClientRoute.Local("127.0.0.2"), []).EndsWithLauncher && !tools.StartClient("c", ClientRoute.Local("127.0.0.2"), [], dryRun: true).EndsWithLauncher,
+            "A start-client that runs a client ends with the launcher; its dry run needs not.");
+        string pids = Path.Combine(root, "stand-in.pids");
+        var started = new List<System.Diagnostics.Process>();
+        using var launcher = System.Diagnostics.Process.Start(Self(LauncherArgument, pids))!;
+        try
+        {
+            for (int wait = 0; wait < 400 && !File.Exists(pids); wait++) await Task.Delay(50);
+            Check(File.Exists(pids), "Fixture: the stand-in start-client started its stand-in EVE.");
+            foreach (var id in File.ReadAllText(pids).Split(' ').Select(int.Parse)) started.Add(System.Diagnostics.Process.GetProcessById(id));
+            launcher.Kill();
+            launcher.WaitForExit();
+            var limit = System.Diagnostics.Stopwatch.StartNew();
+            while (started.Any(p => !p.HasExited) && limit.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(50);
+            Check(started.All(p => p.HasExited), "Killing the launcher ends its start-client and the EVE client that start-client started.");
+        }
+        finally
+        {
+            if (!launcher.HasExited) launcher.Kill(true);
+            foreach (var process in started) { if (!process.HasExited) process.Kill(true); process.Dispose(); }
+        }
     }
 
     // The stand-in client: one minimized window, off screen when restored, held until it is closed or for a minute.

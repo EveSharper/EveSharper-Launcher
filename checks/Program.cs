@@ -10,6 +10,22 @@ if (args is [HostingChecks.WindowArgument])
     if (OperatingSystem.IsWindows()) HostingChecks.HoldWindow();
     return;
 }
+// The stand-ins HostingChecks.EndsWithLauncher starts: a launcher running a start-client, and a start-client running EVE.
+if (args is [HostingChecks.LauncherArgument, var launcherPids])
+{
+    await HostingChecks.StandInLauncher(launcherPids);
+    return;
+}
+if (args is [HostingChecks.StartClientArgument, var startClientPids])
+{
+    HostingChecks.StandInStartClient(startClientPids);
+    return;
+}
+if (args is [HostingChecks.SleepArgument])
+{
+    Thread.Sleep(TimeSpan.FromMinutes(1));
+    return;
+}
 const string repository = "community/launcher";
 const int repositoryId = 123;
 var version = new Version(1, 2, 3);

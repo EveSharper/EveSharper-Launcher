@@ -15,6 +15,8 @@ internal sealed record Command(string File, IReadOnlyList<string> Arguments)
     // The output is not read: a server the program starts keeps the program's pipes open after the program exits
     // (pg_ctl start on Windows), so reading them would wait for that server to end.
     public bool OutputUnread { get; init; }
+    // The program and every process it starts end with the launcher (LauncherJob), however the launcher ends.
+    public bool EndsWithLauncher { get; init; }
     public override string ToString() => string.Join(' ', new[] { File }.Concat(Arguments).Select(Quote));
     static string Quote(string value) => value.Length > 0 && !value.Any(c => char.IsWhiteSpace(c) || c == '"') ? value : '"' + value.Replace("\"", "\\\"") + '"';
 }
@@ -69,6 +71,7 @@ internal sealed class SystemCommands : ICommandRunner
             catch (Win32Exception failure) when (failure.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
             using (child)
             {
+                if (command.EndsWithLauncher) LauncherJob.Hold(child);
                 started?.Invoke(child.Id);
                 await child.WaitForExitAsync(token);
                 return new(child.ExitCode, "");
@@ -88,6 +91,7 @@ internal sealed class SystemCommands : ICommandRunner
         process.ErrorDataReceived += Received(error ?? line);
         try { process.Start(); }
         catch (Win32Exception failure) when (failure.NativeErrorCode is 2 or 3) { throw new CommandNotFoundException(command.File); }
+        if (command.EndsWithLauncher) LauncherJob.Hold(process);
         started?.Invoke(process.Id);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
