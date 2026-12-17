@@ -919,6 +919,7 @@ internal static class HostingChecks
         File.WriteAllText(cert, "renewed certificate");
         await Throws<InvalidOperationException>(() => world.ApplyMode(shared, default), "A newly chosen certificate runs world setup again.", "static.evescache");
         WriteEnv(worldFolder, "local");
+        if (OperatingSystem.IsWindows()) await Accounts(install, source, worldFolder);
         await world.Remove(SetupRemoval.Parts.Server, default);
         Check(runner.Ran.All(c => !c.Arguments.Contains("--volumes")) && runner.Ran.Any(c => Line(c) == "image rm evesharper/sharper:local") &&
             File.Exists(Path.Combine(install, "world", "sharper.env")), "Removing the setup keeps the world's database.");
@@ -926,5 +927,48 @@ internal static class HostingChecks
         await world.Remove(SetupRemoval.Parts.Database, default);
         Check(runner.Ran.Count(c => c.Arguments.Contains("--volumes")) == 1 && !Directory.Exists(Path.Combine(install, "world")),
             "Removing the world's data removes its volume and its folder.");
+    }
+
+    // A set-up world's accounts, against a Sharper that keeps the accounts it creates: the password is saved on this PC
+    // before the account exists, a fresh install's first account included, and a failed creation keeps the password
+    // only when the account was made after all.
+    static async Task Accounts(string install, string source, string worldFolder)
+    {
+        File.WriteAllText(Path.Combine(worldFolder, "static.evescache"), "cache");
+        string passwords = Path.Combine(install, "account-passwords");
+        Check(!Directory.Exists(passwords), "Fixture: a fresh install has no saved passwords yet.");
+        var accounts = new List<string>();
+        var savedFirst = new List<bool>();
+        string fail = "";
+        var runner = new FakeRunner(command =>
+        {
+            if (Is(command, "compose") && command.Arguments.Contains("ps")) return new(0, "");
+            if (command.Arguments.Contains("list-eve-accounts"))
+                return new(0, string.Concat(accounts.Select((name, at) => $"{at + 1} {name} GM=False disabled=False\n")));
+            if (command.Arguments.Contains("create-eve-account"))
+            {
+                string name = command.Arguments[^1];
+                savedFirst.Add(File.Exists(PlayerWorld.PasswordFile(install, name)));
+                if (fail == "before") return new(1, "The store could not be reached.");
+                accounts.Add(name);
+                if (fail == "after") return new(1, "The connection closed after the account was made.");
+            }
+            return DockerReplies()(command);
+        });
+        var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner));
+        world.SetSource(SharperSource.Local(source));
+        Check(world.Configured, "Fixture: the world is set up.");
+
+        await world.CreateAccount("pilot", "Pilot-1!", default);
+        Check(savedFirst.SequenceEqual([true]) && world.RevealPassword("pilot") == "Pilot-1!" && accounts.SequenceEqual(["pilot"]),
+            "A fresh install's first account is created with its password already saved, and the password reveals.");
+
+        fail = "before";
+        await Throws<IOException>(() => world.CreateAccount("miner", "Miner-1!", default), "A failed creation is reported.", "Creating the account failed");
+        Check(!world.HasPassword("miner") && !accounts.Contains("miner"), "A creation that made no account leaves no saved password.");
+        fail = "after";
+        await Throws<IOException>(() => world.CreateAccount("trader", "Trader-1!", default), "A creation reported as failed is reported.", "Creating the account failed");
+        Check(accounts.Contains("trader") && world.RevealPassword("trader") == "Trader-1!", "An account made before its creation failed keeps its saved password.");
+        Check(world.RevealPassword("pilot") == "Pilot-1!", "Earlier accounts keep their passwords.");
     }
 }

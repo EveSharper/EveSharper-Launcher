@@ -654,12 +654,45 @@ internal sealed class PlayerWorld
         if (!Configured) throw new InvalidOperationException("Finish world setup before creating accounts.");
         using var operation = Lock();
         if ((await ListAccounts(token)).Contains(username, StringComparer.OrdinalIgnoreCase)) throw new IOException("That login already exists in this world.");
-        await WorldTool(new() { ["EVESHARPER_EVE_PASSWORD"] = password }, "Creating the account", token,
-            "create-eve-account", ComposeStack.StoreInContainer, OwnerEmail, username);
-        if (!(await ListAccounts(token)).Contains(username, StringComparer.OrdinalIgnoreCase))
-            throw new IOException("Sharper could not confirm the new account.");
-        try { PlayerAssets.ReplaceClientFile(PasswordPath(username), Protect(password)); }
-        catch (Exception ex) { throw new IOException("The account was created, but Windows could not save its password on this PC.", ex); }
+        // The password is saved before the account exists, so a world never holds an account whose password this PC lost.
+        string path = PasswordPath(username);
+        byte[]? earlier;
+        try
+        {
+            byte[] secured = Protect(password);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            earlier = File.Exists(path) ? File.ReadAllBytes(path) : null;
+            PlayerAssets.ReplaceClientFile(path, secured);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new IOException("Windows could not save the account's password on this PC, so the account was not created.", ex);
+        }
+        try
+        {
+            await WorldTool(new() { ["EVESHARPER_EVE_PASSWORD"] = password }, "Creating the account", token,
+                "create-eve-account", ComposeStack.StoreInContainer, OwnerEmail, username);
+            if (!(await ListAccounts(token)).Contains(username, StringComparer.OrdinalIgnoreCase))
+                throw new IOException("Sharper could not confirm the new account.");
+        }
+        catch
+        {
+            // Only the password this call saved is taken back, and only once the world shows no such account: a
+            // creation that went through before failing keeps the password its account logs in with.
+            if (!await MayHaveAccount(username))
+            {
+                if (earlier != null) PlayerAssets.ReplaceClientFile(path, earlier);
+                else File.Delete(path);
+            }
+            throw;
+        }
+    }
+
+    // Whether the world may hold the account; true when its accounts cannot be read.
+    async Task<bool> MayHaveAccount(string username)
+    {
+        try { return (await ListAccounts(CancellationToken.None)).Contains(username, StringComparer.OrdinalIgnoreCase); }
+        catch (Exception) { return true; }
     }
 
     // Imports one pilot snapshot (written by the character importer) through Sharper's import-transfer command.
