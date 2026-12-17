@@ -99,7 +99,7 @@ internal sealed class PlayerWorld
     internal HttpClient Http { get; init; } = SharedHttp;
 
     readonly string root;
-    readonly IProgress<string> progress;
+    readonly StepLines progress;
     readonly string? supportZip;
     readonly ICommandRunner commands;
     readonly DockerEngine docker;
@@ -113,12 +113,13 @@ internal sealed class PlayerWorld
     public PlayerWorld(string folder, IProgress<string> progress, string? supportZip = null, ICommandRunner? commands = null, DockerEngine? docker = null)
     {
         root = Path.GetFullPath(folder);
-        this.progress = progress;
+        // While install steps run side by side, the status line shows each one's text; otherwise a line as it is.
+        this.progress = new StepLines(progress);
         this.supportZip = supportZip;
         // What the programs print goes to the install's log; the status line shows the launcher's own step text.
         Log = new ToolLog(root);
         this.commands = new LoggedCommands(commands ?? SystemCommands.Instance, Log);
-        this.docker = docker ?? DockerEngine.ForThisPC(progress, Log);
+        this.docker = docker ?? DockerEngine.ForThisPC(this.progress, Log);
     }
 
     internal ToolLog Log { get; }
@@ -442,6 +443,12 @@ internal sealed class PlayerWorld
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException("build-static-cache runs only on 64-bit Windows.");
         Claim(root);
         using var operation = Lock();
+        await BuildStaticCacheHeld(sde, client, token);
+    }
+
+    // Callers hold the folder's lock.
+    async Task BuildStaticCacheHeld(string? sde, string? client, CancellationToken token)
+    {
         await EnsureNativeTools(token);
         sde ??= await PlayerAssets.Obtain(PlayerAssets.Sde, Downloads, root, progress, token);
         client ??= Client;
@@ -470,8 +477,17 @@ internal sealed class PlayerWorld
         finally { File.Delete(temp); }
     }
 
-    // Callers hold the folder's lock.
-    async Task EnsureNativeTools(CancellationToken token)
+    // Callers hold the folder's lock. Steps of one install that run side by side and each need the tools (the tools
+    // step, and a client found in place, which the tools check) share one build of them.
+    Task EnsureNativeTools(CancellationToken token)
+    {
+        lock (toolsGate) return toolsBuild is { IsCompleted: false } running ? running : toolsBuild = EnsureNativeToolsOnce(token);
+    }
+
+    readonly object toolsGate = new();
+    Task? toolsBuild;
+
+    async Task EnsureNativeToolsOnce(CancellationToken token)
     {
         await EnsureSupport(token);
         // Tools built from another source than the one this folder builds (a source the player has since changed) are built again.
@@ -698,6 +714,12 @@ internal sealed class PlayerWorld
         mode.Validate();
         Claim(root);
         using var operation = Lock();
+        await SetupWorldHeld(mode, token);
+    }
+
+    // Callers hold the folder's lock. An install that has just built the image does not build it again.
+    async Task SetupWorldHeld(WorldMode mode, CancellationToken token, bool buildImage = true)
+    {
         // A converted install brings the static cache the earlier launcher built; it is copied in as cache import would.
         if (!File.Exists(Cache) && OldInstall.StaticCache(root) is { } earlier)
         {
@@ -718,7 +740,7 @@ internal sealed class PlayerWorld
         }
         var stack = new ComposeStack(docker.Cli, (await BuildSourceHeld(token)).Folder, WorldFolder);
         string project = Project;
-        await BuildImageFrom(stack, token);
+        if (buildImage) await BuildImageFrom(stack, token);
         await ToolLog.Step(progress, "Configuring the world…", () => commands.Checked(stack.WorldSetup(project, mode.Options()), "Sharper's world-setup", token));
         var env = Env ?? throw new InvalidDataException("world-setup did not write sharper.env.");
         // A world the earlier launcher kept in this folder moves into this one before Sharper first opens it. The move
@@ -766,23 +788,66 @@ internal sealed class PlayerWorld
         if (!saved) PrivateAccess.ReplaceFile(path, Protect(password));
     }
 
-    // The whole first-time setup the Install button runs: Docker, source, client, image, tools, game data, world, client settings.
+    // The whole first-time setup the Install button runs: Docker, source, client, image, tools, game data, world, client
+    // settings, side by side where one does not need another (InstallPlan.Prepare).
     public async Task Prepare(PrepareOptions options, CancellationToken token)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         options.Mode.Validate();
         Claim(root);
-        await docker.Ensure(options.InstallDocker, token);
-        await FetchSource(token);
-        await InstallClient(token);
-        await BuildImage(token);
-        // Built only when missing or from another source: a client found in place already had them built for its check.
-        await InstallPlayerTools(token);
-        if (options.StaticCache != null) ImportStaticCache(options.StaticCache);
+        using var operation = Lock();
+        var work = new PrepareWork(this, options);
+        // The steps write beside each other, so the space all of them need is checked before any starts: the client's
+        // download and unpacked files, the static data export when the game data is built here, and the .NET SDK.
+        PlayerAssets.CheckInstallSpace(root, root, clientOnly: !work.DownloadsStaticData, ClientArchive, besides: SdkBytes());
+        var run = new InstallRun(InstallPlan.Prepare(work), progress);
+        await run.Run(token);
+    }
+
+    // The .NET SDK's archive and unpacked files, when the folder has not unpacked it yet.
+    long SdkBytes()
+    {
+        if (Directory.Exists(Path.Combine(root, NativeTools.SdkFolder))) return 0;
+        string zip = Path.Combine(Downloads, SdkArchive.Name);
+        return SdkArchive.UnpackedBytes + (File.Exists(zip) ? 0 : SdkArchive.Bytes - ArchiveDownload.OnDisk(zip));
+    }
+
+    // Prepare's steps on this folder. The caller holds the folder's lock for all of them.
+    sealed class PrepareWork(PlayerWorld world, PrepareOptions options) : IInstallWork
+    {
+        string? source, sde = options.Sde;
+        // The game data is built here (not copied in, not already there, not brought by a converted install).
+        readonly bool buildsGameData = options.StaticCache == null && !File.Exists(world.Cache) && OldInstall.StaticCache(world.root) == null;
+        internal bool DownloadsStaticData => buildsGameData && options.Sde == null;
+
+        public Task Docker(CancellationToken token) => world.docker.Ensure(options.InstallDocker, token);
+        public async Task Source(CancellationToken token) => source = (await world.BuildSourceHeld(token, again: true)).Folder;
+        public Task Runtime(CancellationToken token) => world.EnsureSupport(token);
+
+        public async Task StaticData(CancellationToken token)
+        {
+            if (DownloadsStaticData) sde = await PlayerAssets.Obtain(PlayerAssets.Sde, world.Downloads, world.root, world.progress, token);
+        }
+
+        public async Task Client(CancellationToken token)
+        {
+            await world.EnsureClient(token);
+            SetupRemoval.Installed(world.root, false);
+        }
+
+        // Built only when missing or from another source: a client found in place has them built for its check.
+        public Task Tools(CancellationToken token) => world.EnsureNativeTools(token);
+        public Task Image(CancellationToken token) => world.BuildImageFrom(new ComposeStack(world.docker.Cli, source!, world.WorldFolder), token);
+
         // World setup copies in a converted install's earlier static cache, so none is built for it.
-        else if (!File.Exists(Cache) && OldInstall.StaticCache(root) == null) await BuildStaticCache(options.Sde, null, token);
-        await SetupWorld(options.Mode, token);
-        await ConfigureClient(options.Mode.Remote, token);
+        public async Task GameData(CancellationToken token)
+        {
+            if (options.StaticCache != null) world.CopyStaticCache(options.StaticCache);
+            else if (buildsGameData) await world.BuildStaticCacheHeld(sde, null, token);
+        }
+
+        public Task World(CancellationToken token) => world.SetupWorldHeld(options.Mode, token, buildImage: false);
+        public Task ClientSettings(CancellationToken token) => world.PrepareClient(world.Client, options.Mode.Remote, token);
     }
 
     // Re-runs world-setup when the window's sharing choice no longer matches the world.

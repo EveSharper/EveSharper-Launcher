@@ -49,6 +49,13 @@ if (args is ["live-download", var liveFolder, var liveConnections, var liveSecon
     Console.WriteLine($"{liveConnections} connections: {last.Done / 1e6:F0} MB in {started.Elapsed.TotalSeconds:F0} s, {last.Done / started.Elapsed.TotalSeconds / 1e6:F1} MB/s on average, {last.BytesPerSecond / 1e6:F1} MB/s over the last 10 s.");
     return;
 }
+// Runs only the install step checks: install-run.
+if (args is ["install-run"])
+{
+    await InstallRunChecks.Run();
+    Console.WriteLine("Passed install step checks.");
+    return;
+}
 // Runs only the archive download checks: archive-download.
 if (args is ["archive-download"])
 {
@@ -74,6 +81,7 @@ try
     await ArchiveDownloadChecks.Run(directory.FullName);
     await WorldAssetCatalogChecks.Run(directory.FullName);
     await HostingChecks.Run(directory.FullName);
+    await InstallRunChecks.Run();
     if (OperatingSystem.IsWindows()) SetupRemovalChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) OldInstallChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) await OldWorldMoveChecks.Run(directory.FullName);

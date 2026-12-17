@@ -13,6 +13,8 @@ internal static class PlayerAssets
     {
         // Where the archive may be downloaded from, in the order tried; the pinned SHA-256 decides, not the source.
         internal IReadOnlyList<Uri> Sources { get; init; } = [];
+        // The bytes its files take once unpacked, where an install unpacks it beside other steps; 0 when not counted.
+        internal long UnpackedBytes { get; init; }
         internal ChunkList? Chunks { get; init; }
     }
 
@@ -176,21 +178,24 @@ internal static class PlayerAssets
 
     // A client or client archive found in the install folder is used in place or named, never downloaded, so it needs no
     // room here; unpacking a found archive checks the room its files take.
-    public static void CheckInstallSpace(string world, string? sources, bool clientOnly = false, Archive? client = null)
+    // besides: what other steps of the same install write to the folder's disk while the client downloads and unpacks.
+    public static void CheckInstallSpace(string world, string? sources, bool clientOnly = false, Archive? client = null, long besides = 0)
     {
         client ??= Client;
-        if (HasClient(ClientIn(world))) return;
-        bool found = ClientFinder.Scan(world, client).Paths.Any();
-        long unpacked = found || MatchesBuild(ClientIn(world)) || CanRepairMissingBuild(world, ClientIn(world)) ? 0 : ClientUnpackedBytes;
+        bool installed = HasClient(ClientIn(world));
+        bool found = !installed && ClientFinder.Scan(world, client).Paths.Any();
+        long unpacked = installed || found || MatchesBuild(ClientIn(world)) || CanRepairMissingBuild(world, ClientIn(world)) ? 0 : ClientUnpackedBytes;
         long download = 0;
         foreach (var archive in clientOnly ? new[] { client } : new[] { client, Sde })
-            if (!(found && archive == client) && !File.Exists(Path.Combine(world, "downloads", archive.Name)) &&
+            if (!((installed || found) && archive == client) && !File.Exists(Path.Combine(world, "downloads", archive.Name)) &&
                 (sources == null || !File.Exists(Path.Combine(sources, archive.Name))))
                 download += archive.Bytes - ArchiveDownload.OnDisk(Path.Combine(world, "downloads", archive.Name));
+        if (installed && download + besides == 0) return;
         // Both are on the disk while the client unpacks; the download goes once the unpacked client passes its check.
-        RequireSpace(world, unpacked + download, unpacked == 0 || download == 0 ? null :
-            $"{Gigabytes(download)} for the download and {Gigabytes(unpacked)} for the unpacked client. The download is deleted once the client is " +
-            $"unpacked and checked, so the install keeps {Gigabytes(unpacked)}.");
+        RequireSpace(world, unpacked + download + besides, unpacked == 0 || download == 0 ? null :
+            $"{Gigabytes(download)} for the downloads and {Gigabytes(unpacked)} for the unpacked client" +
+            (besides == 0 ? "" : $", and {Gigabytes(besides)} for the .NET SDK that builds Sharper's tools beside them") +
+            $". The client download is deleted once the client is unpacked and checked, so the install keeps {Gigabytes(unpacked + besides)}.");
     }
 
     // The unpacked size of the pinned client archive.

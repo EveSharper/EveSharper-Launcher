@@ -115,7 +115,7 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
     // The SDK that builds the tools (SHA-512 0f6f74b0…9237c282 in Microsoft's release metadata for 10.0.16).
     internal static readonly PlayerAssets.Archive Sdk = new("dotnet-sdk-10.0.405-win-x64.zip", 303609984,
         "D88229E853E254122027AF63A802D62BBC70E3E83779B1A7ADFEBB00DEF9C794",
-        "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-win-x64.zip");
+        "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-win-x64.zip") { UnpackedBytes = 812_161_521 };
     // Whether the unpacked SDK holds exactly the archive's files with the archive's bytes, and no link to elsewhere.
     internal static bool Unpacked(string zipPath, string folder)
     {
