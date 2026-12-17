@@ -68,7 +68,7 @@ internal static class SetupRemoval
 
     [Flags]
     internal enum Parts { None = 0, Client = 1, Server = 2, Database = 4 }
-    sealed record Removal(Guid Id, bool Server, bool Database, string ClientFolder, bool? Client = null)
+    internal sealed record Removal(Guid Id, bool Server, bool Database, string ClientFolder, bool? Client = null)
     {
         public Parts Selection() => ((Client ?? !Server) ? Parts.Client : Parts.None) |
             (Server ? Parts.Server : Parts.None) | (Database ? Parts.Database : Parts.None);
@@ -107,24 +107,61 @@ internal static class SetupRemoval
 
     internal static string Remove(string root, Parts selection)
     {
+        using var removal = Begin(root, selection);
+        return removal.Finish();
+    }
+
+    // Takes world.lock and validates the selection; the lock is held until the removal is disposed, so whatever the
+    // caller deletes before Finish (the world's Docker volume) is deleted only for a removal that is going ahead.
+    internal static Begun Begin(string root, Parts selection)
+    {
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         string drive = Path.GetPathRoot(root)!;
         if (root == drive) throw new IOException("Choose a dedicated installation folder.");
         PlayerAssets.CheckClientPath(drive, root);
         if (!Claimed(root)) throw new IOException("This folder is not a managed EveSharper installation.");
-        string Local(string part)
+        var operation = new FileStream(Begun.Local(root, "world.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            if (OpenClients(root) != null) throw new IOException(ClientsOpenMessage);
+            var existing = ReadPending(root);
+            if (selection == Parts.None || (selection & AvailableParts(root, true)) != selection ||
+                (existing != null && selection != existing.Selection()))
+                throw new IOException("The available components changed. Reopen Remove installation and review the selection.");
+            // A removal changes what the released launcher uses, so a converted folder becomes this launcher's alone first.
+            OldInstall.Commit(root);
+            return new(operation, root, selection, existing);
+        }
+        catch { operation.Dispose(); throw; }
+    }
+
+    internal sealed class Begun : IDisposable
+    {
+        readonly FileStream operation;
+        readonly string root;
+        readonly Parts selection;
+        readonly Removal? existing;
+
+        internal Begun(FileStream operation, string root, Parts selection, Removal? existing) =>
+            (this.operation, this.root, this.selection, this.existing) = (operation, root, selection, existing);
+
+        public void Dispose() => operation.Dispose();
+
+        internal static string Local(string root, string part)
         {
             string path = Path.GetFullPath(Path.Combine(root, part));
             PlayerAssets.CheckClientPath(root, path);
             return path;
         }
-        using var operation = new FileStream(Local("world.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        if (OpenClients(root) != null) throw new IOException(ClientsOpenMessage);
-        var existing = ReadPending(root);
+
+        // Moves the selected parts aside and sends them to the Recycle Bin, still under the lock Begin took.
+        internal string Finish() => Move(root, selection, existing);
+    }
+
+    static string Move(string root, Parts selection, Removal? existing)
+    {
+        string Local(string part) => Begun.Local(root, part);
         bool resume = existing != null;
-        if (selection == Parts.None || (selection & AvailableParts(root, true)) != selection ||
-            (resume && selection != existing!.Selection()))
-            throw new IOException("The available components changed. Reopen Remove installation and review the selection.");
         bool server = selection.HasFlag(Parts.Server), database = selection.HasFlag(Parts.Database), client = selection.HasFlag(Parts.Client);
         string pending = Local(".removal-pending.json");
         var plan = existing ?? new Removal(Guid.NewGuid(), server, database, Path.GetRelativePath(root, PlayerAssets.ClientIn(root)), client);
@@ -141,8 +178,6 @@ internal static class SetupRemoval
         }
         string backup = Local(Path.Combine("Removed setups", plan.Id.ToString("N")));
         var moves = names.Select(part => (From: Local(part), To: Local(Path.Combine(backup, part)))).ToArray();
-        // A removal changes what the released launcher uses, so a converted folder becomes this launcher's alone first.
-        OldInstall.Commit(root);
         Directory.CreateDirectory(backup);
         if (!resume) PlayerAssets.ReplaceClientFile(pending, JsonSerializer.SerializeToUtf8Bytes(plan));
         foreach (var (from,to) in moves)

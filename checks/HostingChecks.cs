@@ -927,9 +927,61 @@ internal static class HostingChecks
         Check(runner.Ran.All(c => !c.Arguments.Contains("--volumes")) && runner.Ran.Any(c => Line(c) == "image rm evesharper/sharper:local") &&
             File.Exists(Path.Combine(install, "world", "sharper.env")), "Removing the setup keeps the world's database.");
         runner.Ran.Clear();
+        // Another launcher action holds world.lock: the removal is refused before the database volume is touched.
+        using (new FileStream(Path.Combine(install, "world.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            await Throws<IOException>(() => world.Remove(SetupRemoval.Parts.Database, default), "A removal waits for world.lock.");
+        Check(!runner.Ran.Any(c => c.Arguments.Contains("--volumes")) && File.Exists(Path.Combine(install, "world", "sharper.env")),
+            "A removal that cannot take world.lock deletes nothing, the database volume included.");
+        // A selection that is no longer available is refused the same way, before the volume is touched.
+        await Throws<IOException>(() => world.Remove(SetupRemoval.Parts.Database | SetupRemoval.Parts.Client, default), "A stale selection is refused.", "available components changed");
+        Check(!runner.Ran.Any(c => c.Arguments.Contains("--volumes")), "A refused selection deletes nothing, the database volume included.");
         await world.Remove(SetupRemoval.Parts.Database, default);
         Check(runner.Ran.Count(c => c.Arguments.Contains("--volumes")) == 1 && !Directory.Exists(Path.Combine(install, "world")),
             "Removing the world's data removes its volume and its folder.");
+        if (OperatingSystem.IsWindows()) await RemovalRevokes(Path.Combine(root, "revoke"), source);
+    }
+
+    // start-client's kept grant on the client folder is taken back with Sharper's tools: removing the tools takes it back
+    // first, and removing the client after the tools went builds them again to take it back.
+    [SupportedOSPlatform("windows")]
+    static async Task RemovalRevokes(string root, string source)
+    {
+        string install = Path.Combine(root, "install"), client = FakeInstall(install);
+        string state = Directory.CreateDirectory(Path.Combine(root, "start-client")).FullName, kept = OldClientContainer.StartClientState;
+        OldClientContainer.StartClientState = state;
+        try
+        {
+            string record = OldClientContainer.StartClientRecord(client);
+            File.WriteAllText(record, "kept\t...");
+            var runner = new FakeRunner(command =>
+            {
+                if (command.Arguments.Contains("--revoke")) File.Delete(record);
+                if (command.Arguments.FirstOrDefault() == "publish")
+                {
+                    string to = command.Arguments[command.Arguments.ToList().IndexOf("-o") + 1];
+                    Directory.CreateDirectory(to);
+                    File.WriteAllText(Path.Combine(to, "EveSharper.Tools.dll"), "rebuilt");
+                }
+                return Ok;
+            });
+            var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner));
+            world.SetSource(SharperSource.Local(source));
+            bool Revoked(Command command) => command.Arguments.Skip(1).SequenceEqual(["start-client", client, "--revoke"]);
+
+            await world.Remove(SetupRemoval.Parts.Server, default);
+            Check(runner.Ran.Count(Revoked) == 1 && !File.Exists(record) && !Directory.Exists(Path.Combine(install, NativeTools.Folder)),
+                "Removing the server tools while start-client keeps a grant runs start-client --revoke first.");
+
+            // A later grant, with the tools gone: removing the client builds them again and takes the grant back.
+            File.WriteAllText(record, "kept\t...");
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(install, NativeTools.SdkFolder)).FullName, "dotnet.exe"), "");
+            runner.Ran.Clear();
+            await world.Remove(SetupRemoval.Parts.Client, default);
+            int publish = runner.Ran.FindIndex(c => c.Arguments.FirstOrDefault() == "publish"), revoke = runner.Ran.FindIndex(Revoked);
+            Check(publish >= 0 && revoke > publish && !File.Exists(record) && SetupRemoval.Removed(install, false),
+                "Removing the client after the tools rebuilds them and runs start-client --revoke before the client goes.");
+        }
+        finally { OldClientContainer.StartClientState = kept; }
     }
 
     // A copied install names the original's world folder and Compose project in its sharper.env: the copy gets a project

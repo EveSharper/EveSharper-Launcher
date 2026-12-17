@@ -869,6 +869,10 @@ internal sealed class PlayerWorld
         if (parts.HasFlag(SetupRemoval.Parts.Database) && Env is { } own && own.Project != ComposeStack.ProjectFor(WorldFolder))
             throw new InvalidOperationException($"This world was moved here from another folder, and its database is kept under the name it had there ({own.Project}). " +
                 "The launcher deletes only a database it set up in this folder, so nothing was removed.");
+        bool client = parts.HasFlag(SetupRemoval.Parts.Client) && SupportsLocalPlay && SetupRemoval.Claimed(root);
+        if (client && (ClientsOpen || SetupRemoval.OpenClients(root) != null)) throw new InvalidOperationException("Close EVE before removing it.");
+        // world.lock is held, and the selection validated, before anything is deleted, until the files are moved aside.
+        using var removal = SetupRemoval.Begin(root, parts);
         if ((parts & (SetupRemoval.Parts.Server | SetupRemoval.Parts.Database)) != 0 && Env is { } env && Source.Current(root) != null)
         {
             await docker.Ensure(false, token);
@@ -878,14 +882,18 @@ internal sealed class PlayerWorld
                 await commands.Checked(Stack.Down(env, removeData: true), "Removing the world's database volume", token);
             if (parts.HasFlag(SetupRemoval.Parts.Server)) await commands.Run(ComposeStack.RemoveImage(docker.Cli), token);
         }
-        // start-client keeps its container's read permission on the client folder, and a record of it, until --revoke.
-        if (parts.HasFlag(SetupRemoval.Parts.Client) && SupportsLocalPlay && SetupRemoval.Claimed(root))
+        // start-client keeps its container's read permission on the client folder, and a record of it, until --revoke,
+        // which needs Sharper's tools: a removal of the tools takes the grant back first, and a client removal after
+        // them builds the tools again to take it back.
+        bool recorded = SupportsLocalPlay && File.Exists(OldClientContainer.StartClientRecord(Client));
+        if (client)
         {
-            if (ClientsOpen || SetupRemoval.OpenClients(root) != null) throw new InvalidOperationException("Close EVE before removing it.");
+            if (recorded && !CanRevoke && PlayerAssets.HasClient(Client)) await EnsureNativeTools(token);
             bool revoked = CanRevoke;
             if (revoked) progress.Report(await Tools.Revoke(Client, token));
             await ReleaseOldContainer(revoked, token);
         }
-        return SetupRemoval.Remove(root, parts);
+        else if (parts.HasFlag(SetupRemoval.Parts.Server) && recorded && CanRevoke) progress.Report(await Tools.Revoke(Client, token));
+        return removal.Finish();
     }
 }
