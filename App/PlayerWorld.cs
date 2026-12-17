@@ -124,6 +124,9 @@ internal sealed class PlayerWorld
 
     internal ToolLog Log { get; }
 
+    // How long each step of the last install from this folder took (Prepare), also of one that failed; null before one.
+    internal IReadOnlyList<StepTime>? LastInstall { get; private set; }
+
     internal string Root => root;
     internal string WorldFolder => Path.Combine(root, "world");
     // This launcher's own runtime, unpacked from its player support archive; an install from the earlier launcher keeps
@@ -789,7 +792,8 @@ internal sealed class PlayerWorld
     }
 
     // The whole first-time setup the Install button runs: Docker, source, client, image, tools, game data, world, client
-    // settings, side by side where one does not need another (InstallPlan.Prepare).
+    // settings, side by side where one does not need another (InstallPlan.Prepare). Each step's time goes to the
+    // install's log and to LastInstall, also when the install fails.
     public async Task Prepare(PrepareOptions options, CancellationToken token)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
@@ -801,7 +805,13 @@ internal sealed class PlayerWorld
         // download and unpacked files, the static data export when the game data is built here, and the .NET SDK.
         PlayerAssets.CheckInstallSpace(root, root, clientOnly: !work.DownloadsStaticData, ClientArchive, besides: SdkBytes());
         var run = new InstallRun(InstallPlan.Prepare(work), progress);
-        await run.Run(token);
+        try { await run.Run(token); }
+        finally
+        {
+            LastInstall = run.Times;
+            Log.Write($"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} install timing");
+            foreach (string row in InstallRun.Table(LastInstall)) Log.Write(row);
+        }
     }
 
     // The .NET SDK's archive and unpacked files, when the folder has not unpacked it yet.

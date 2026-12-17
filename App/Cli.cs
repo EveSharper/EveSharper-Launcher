@@ -190,7 +190,13 @@ internal static class Cli
                 bool install = options.Flag("--install-docker");
                 string? cache = Full(options.Value("--static-cache")), sde = Full(options.Value("--sde"));
                 options.End();
-                await world.Prepare(new PrepareOptions(mode, install, cache, sde), token);
+                // Where the install's time went, step by step, also when it failed (the same table is in logs/tools.log).
+                try { await world.Prepare(new PrepareOptions(mode, install, cache, sde), token); }
+                finally
+                {
+                    if (world.LastInstall is { } times)
+                        foreach (string row in InstallRun.Table(times)) Console.WriteLine(row);
+                }
                 Console.WriteLine("Ready. Create an account (account create <login>), then play.");
                 return 0;
             }

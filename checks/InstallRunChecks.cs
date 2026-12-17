@@ -3,7 +3,7 @@ using EveSharper.Launcher;
 
 // The first install's real plan (InstallPlan.Prepare) run with stand-in work: steps that do not need each other run side
 // by side, measured with gates (a step holds until the steps it should overlap have finished) and a logical clock; a
-// step that fails stops the others and is the one failure reported; the status line
+// step that fails stops the others and is the one failure reported; the timing table lists every step; the status line
 // shows each running step's text. Nothing here waits on time: the one deadline only turns a run that would otherwise
 // hang (steps run one after another, or a failure that does not stop the others) into a failed check.
 internal static class InstallRunChecks
@@ -14,6 +14,7 @@ internal static class InstallRunChecks
     {
         await Overlap();
         await FailureStopsTheRest();
+        await TimingTable();
         await StatusLine();
     }
 
@@ -141,6 +142,31 @@ internal static class InstallRunChecks
             throw new Exception("The timing did not name the image build as the one failed step.");
         if (times[InstallPlan.Client] != StepOutcome.Stopped || times[InstallPlan.Tools] != StepOutcome.Stopped || times[InstallPlan.World] != StepOutcome.NotStarted)
             throw new Exception("The timing did not show the stopped and the never started steps as such.");
+    }
+
+    // The timing table has a row for every step of the plan in its order, started or not, with its outcome, then the total.
+    static async Task TimingTable()
+    {
+        var work = new Work();
+        work.Does[InstallPlan.Client] = _ => throw new InvalidDataException("No client.");
+        InstallRun? run = null;
+        try
+        {
+            run = new InstallRun(InstallPlan.Prepare(work), new StepLines(new Lines()));
+            await run.Run(CancellationToken.None);
+        }
+        catch (InvalidDataException) { }
+        var rows = InstallRun.Table(run!.Times).ToList();
+        var steps = InstallPlan.Prepare(work).Select(step => step.Name).ToList();
+        if (rows.Count != steps.Count + 2 || !rows[0].StartsWith("Step", StringComparison.Ordinal) || !rows[^1].StartsWith("Total", StringComparison.Ordinal))
+            throw new Exception("The timing table is not a header, one row per step and the total:\n" + string.Join("\n", rows));
+        for (int i = 0; i < steps.Count; i++)
+            if (!rows[i + 1].StartsWith(steps[i] + " ", StringComparison.Ordinal))
+                throw new Exception($"Row {i + 1} of the timing table is not the step {steps[i]}:\n" + string.Join("\n", rows));
+        if (!rows.Single(row => row.StartsWith(InstallPlan.Client + " ", StringComparison.Ordinal)).EndsWith("failed", StringComparison.Ordinal) ||
+            !rows.Single(row => row.StartsWith(InstallPlan.World + " ", StringComparison.Ordinal)).EndsWith("not started", StringComparison.Ordinal) ||
+            !rows.Single(row => row.StartsWith(InstallPlan.Source + " ", StringComparison.Ordinal)).EndsWith("done", StringComparison.Ordinal))
+            throw new Exception("The timing table does not show each step's outcome:\n" + string.Join("\n", rows));
     }
 
     // Two steps running show both their texts on one line in the order they started; a step that ends leaves the line,

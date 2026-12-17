@@ -123,6 +123,33 @@ internal sealed class InstallRun
             }
         }
     }
+
+    // The timing summary: one row per step in the plan's order, with its start, duration and outcome, then the total.
+    internal static IEnumerable<string> Table(IReadOnlyList<StepTime> times)
+    {
+        int width = Math.Max("Step".Length, times.Max(time => time.Name.Length));
+        var started = times.Where(time => time.Start != null).ToList();
+        yield return $"{"Step".PadRight(width)}  Start     Duration  Outcome";
+        foreach (var time in times)
+            yield return $"{time.Name.PadRight(width)}  {(time.Start is { } at ? at.ToString("HH:mm:ss", CultureInfo.InvariantCulture) : "-"),-8}  " +
+                $"{(time.Start == null ? "-" : Duration(time.Duration)),8}  {Outcome(time.Outcome)}";
+        if (started.Count == 0) yield break;
+        var first = started.Min(time => time.Start!.Value);
+        var last = started.Max(time => time.Start!.Value + time.Duration);
+        yield return $"{"Total".PadRight(width)}  {first.ToString("HH:mm:ss", CultureInfo.InvariantCulture),-8}  {Duration(last - first),8}";
+    }
+
+    static string Duration(TimeSpan time) => time.TotalHours >= 1
+        ? string.Create(CultureInfo.InvariantCulture, $"{(int)time.TotalHours}:{time.Minutes:00}:{time.Seconds:00}")
+        : string.Create(CultureInfo.InvariantCulture, $"{time.Minutes}:{time.Seconds:00}");
+
+    static string Outcome(StepOutcome outcome) => outcome switch
+    {
+        StepOutcome.Done => "done",
+        StepOutcome.Failed => "failed",
+        StepOutcome.Stopped => "stopped",
+        _ => "not started",
+    };
 }
 
 // The status line while steps run side by side: each running step's latest text, in the order the steps started,
