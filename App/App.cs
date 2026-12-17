@@ -38,6 +38,8 @@ public sealed partial class App : Application
         Stream Resource(string name) => assembly.GetManifestResourceStream(name)
             ?? throw new InvalidDataException($"Missing launcher resource {name}.");
         if (!LauncherFeed.Installed().Configured) throw new InvalidDataException("Missing launcher release configuration.");
+        // Loading the client archive's sources checks that the embedded client-archive.json names the pinned archive.
+        if (PlayerAssets.Client.Sources.Count == 0) throw new InvalidDataException("Missing client archive sources.");
         foreach (var name in new[] { "retail-release.json", "ThirdPartyNotices.txt" })
         {
             using var resource = Resource(name);

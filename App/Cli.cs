@@ -25,7 +25,9 @@ internal static class Cli
           image build
           tools build                        build Sharper's tools from source with the pinned .NET SDK
           cache build [--sde <zip>] [--client <folder>] | import <file>
-          client install | configure [--remote] | restore | revoke
+          client install [--source <url|file>] | configure [--remote] | restore | revoke
+                                    --source: the EVE client archive from a URL (tried before the pinned sources) or
+                                    a file; either is used only when its SHA-256 matches the pinned archive
           world setup [world options] | start | stop | status | logs [--lines <n>]
           world remove [--data] --confirm REMOVE
           account list | create <login> | import <login> <snapshot.json>
@@ -278,7 +280,15 @@ internal static class Cli
             case "client":
                 switch (Sub("install", "configure", "restore", "revoke"))
                 {
-                    case "install": options.End(); await world.InstallClient(token); await world.InstallPlayerTools(token); Console.WriteLine("Client installed."); break;
+                    case "install":
+                        string? source = options.Value("--source");
+                        options.End();
+                        if (source != null && PlayerAssets.DownloadUrl(source) == null)
+                        {
+                            source = Path.GetFullPath(source);
+                            if (!File.Exists(source)) throw new UsageException("--source names neither an http(s) URL nor an existing file: " + source);
+                        }
+                        await world.InstallClient(token, source); await world.InstallPlayerTools(token); Console.WriteLine("Client installed."); break;
                     case "configure": bool remote = options.Flag("--remote"); options.End(); await world.ConfigureClient(remote, token); Console.WriteLine("Client configured."); break;
                     case "restore": options.End(); await world.RestoreClient(token); Console.WriteLine("Client files restored."); break;
                     default: options.End(); await world.RevokeClient(token); break;

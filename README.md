@@ -62,7 +62,7 @@ EveSharper.Launcher [--folder <install folder>] [--support-zip <player-support.z
   image build
   tools build
   cache build [--sde <zip>] [--client <folder>] | import <file>
-  client install | configure [--remote] | restore | revoke
+  client install [--source <url|file>] | configure [--remote] | restore | revoke
   world setup [world options] | start | stop | status | logs [--lines <n>]
   world remove [--data] --confirm REMOVE
   account list | create <login> | import <login> <snapshot.json>
@@ -112,3 +112,5 @@ python tools/build-launcher.py --output artifacts/download
 To publish, push a tag such as `launcher-v1.0.0`; GitHub publishes the EXE and its SHA-256 checksum. Publish versions in ascending order.
 
 The retail client and static data export are archived separately. [Client and SDE archive](https://archive.org/details/eve-online-3724492) The launcher downloads them over 8 connections at once and shows the gigabytes done, the speed and the time left. A stopped download, even after a crash or a restart, continues from what is on disk, including a partial download an earlier launcher left behind, and the finished file must match its pinned SHA-256; a part that changed on disk is downloaded again. `dotnet run --project checks -c Release -- live-download <empty folder> <connections> <seconds>` measures the real download and deletes what it wrote.
+
+The client archive is defined by its pinned size and SHA-256, so any source is acceptable when the result matches: the sources in `App/client-archive.json` (archive.org), tried in order, and a URL or file the player gives with `client install --source <url|file>` (a URL is tried first). A source that fails a part 8 times is left for the next one. With the pinned list of SHA-256 checksums per 256 MB chunk, each chunk is checked as soon as it is in, and a damaged chunk is downloaded again, from the next source. Fill that list once from a verified copy of the archive with `python tools/client-chunks.py "<EVE Online - 3724492.zip>"`, which refuses a file of another size or SHA-256; while it is empty, the whole file is checked at the end.

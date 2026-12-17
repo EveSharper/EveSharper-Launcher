@@ -18,6 +18,7 @@
     <EmbeddedResource Include="$(PlayerSupportZip)" LogicalName="player-support.zip" Condition="'$(PlayerSupportZip)' != ''"/>
     <EmbeddedResource Include="launcher-channel.json" LogicalName="launcher-channel.json"/>
     <EmbeddedResource Include="retail-release.json" LogicalName="retail-release.json"/>
+    <EmbeddedResource Include="client-archive.json" LogicalName="client-archive.json"/>
     <EmbeddedResource Include="Transfer/ThirdPartyNotices.txt" LogicalName="ThirdPartyNotices.txt"/>
   </ItemGroup>
 </Project>

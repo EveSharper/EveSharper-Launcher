@@ -11,7 +11,9 @@ using EveSharper.Launcher;
 // parts arrive over several connections and assemble the exact bytes, a stopped download resumes with only the parts it
 // lacks, a server that ignores Range is read with one stream, a part changed on disk after it was downloaded is found by
 // the checksum and only that part is downloaded again, failed parts are retried, an earlier launcher's partial download
-// is reused after its end is checked, and progress reports bytes, speed and time left at least every second.
+// is reused after its end is checked, and progress reports bytes, speed and time left at least every second. With pinned
+// chunks a damaged chunk is downloaded again as soon as it is found, from the next source when one keeps sending it
+// damaged, dead sources are left, and the whole-file check finds a damaged chunk among reused parts.
 internal static class ArchiveDownloadChecks
 {
     const int Part = 1 << 20;
@@ -34,19 +36,109 @@ internal static class ArchiveDownloadChecks
         await Retries(Folder(root, "retries"));
         await EarlierPartial(Folder(root, "earlier"));
         await Progress(Folder(root, "progress"));
+        await DamagedChunk(Folder(root, "damaged-chunk"));
+        await NextSource(Folder(root, "next-source"));
+        await DeadSources(Folder(root, "dead-sources"));
+        await ReusedChunk(Folder(root, "reused-chunk"));
+        if (PlayerAssets.Client.Sources is not [{ Host: "archive.org" }, ..] || PlayerAssets.Client.Chunks is { ChunkBytes: not 268435456 })
+            throw new Exception("The embedded client-archive.json did not give the client its archive.org source.");
     }
 
     static string Folder(string root, string name) => Directory.CreateDirectory(Path.Combine(root, "download-" + name)).FullName;
 
-    static ArchiveDownload Downloader(int connections = 4) => new(new HttpClient { Timeout = Timeout.InfiniteTimeSpan })
+    static ArchiveDownload Downloader(int connections = 4, ChunkList? chunks = null) => new(new HttpClient { Timeout = Timeout.InfiniteTimeSpan })
     {
         Connections = connections, PartBytes = Part, ReportEvery = TimeSpan.FromMilliseconds(50),
-        Stall = TimeSpan.FromSeconds(10), Backoff = _ => TimeSpan.FromMilliseconds(10)
+        Stall = TimeSpan.FromSeconds(10), Backoff = _ => TimeSpan.FromMilliseconds(10), Chunks = chunks
     };
+
+    // The served file's pinned chunks: two parts each, the last one shorter.
+    const int ChunkBytes = 2 * Part;
+    static readonly ChunkList Chunks = new(ChunkBytes, Enumerable.Range(0, (Data.Length + ChunkBytes - 1) / ChunkBytes)
+        .Select(chunk => Convert.ToHexString(SHA256.HashData(Data.AsSpan(chunk * ChunkBytes, Math.Min(ChunkBytes, Data.Length - chunk * ChunkBytes))))).ToList());
 
     static Task Fetch(ArchiveDownload download, RangeServer server, string target, CancellationToken token = default,
         Action<DownloadProgress>? progress = null, List<string>? status = null) =>
-        download.Fetch(server.Url, target, Data.Length, Sha, progress ?? (_ => { }), message => { if (status != null) lock (status) status.Add(message); }, token);
+        Fetch(download, [server.Url], target, token, progress, status);
+
+    static Task Fetch(ArchiveDownload download, IReadOnlyList<Uri> sources, string target, CancellationToken token = default,
+        Action<DownloadProgress>? progress = null, List<string>? status = null) =>
+        download.Fetch(sources, target, Data.Length, Sha, progress ?? (_ => { }), message => { if (status != null) lock (status) status.Add(message); }, token);
+
+    static int Asked(RangeServer server, int part) => server.Requests.Count(r => r.From == (long)part * Part && r.To > r.From && r.Status == 206);
+
+    // A chunk that comes in damaged is found as soon as its parts are in, and only its parts are downloaded again,
+    // before the whole-file check.
+    static async Task DamagedChunk(string folder)
+    {
+        using var server = new RangeServer(Data);
+        server.Corrupt[4L * Part] = 1;
+        string target = Path.Combine(folder, "file.zip");
+        var status = new List<string>();
+        await Fetch(Downloader(chunks: Chunks), server, target, status: status);
+        Same(target, "Download with a damaged chunk");
+        if (!status.Any(s => s.StartsWith("Chunk 3 of file.zip from ") && s.Contains("does not match its pinned checksum")))
+            throw new Exception("The damaged chunk was not found when its parts came in: " + string.Join(" | ", status));
+        if (status.Any(s => s.Contains("does not match its pinned checksum because")))
+            throw new Exception("The damaged chunk was left for the whole-file check: " + string.Join(" | ", status));
+        if (Enumerable.Range(0, 11).Any(part => Asked(server, part) != (part is 4 or 5 ? 2 : 1)))
+            throw new Exception("Other parts than the damaged chunk's two were downloaded again: " + string.Join(",", Enumerable.Range(0, 11).Select(part => Asked(server, part))));
+        if (server.Served != Data.Length + 1 + ChunkBytes)
+            throw new Exception($"Repairing one damaged chunk fetched {server.Served} bytes; {Data.Length + 1 + ChunkBytes} were needed.");
+    }
+
+    // A source that keeps sending a damaged chunk: the chunk comes again from the next source, which is asked only then.
+    static async Task NextSource(string folder)
+    {
+        using var bad = new RangeServer(Data);
+        using var good = new RangeServer(Data);
+        bad.Corrupt[4L * Part] = int.MaxValue;
+        string target = Path.Combine(folder, "file.zip");
+        var status = new List<string>();
+        await Fetch(Downloader(chunks: Chunks), [bad.Url, good.Url], target, status: status);
+        Same(target, "Download with a source that sends a damaged chunk");
+        if (good.Served != 1 + ChunkBytes || Asked(good, 4) != 1 || Asked(good, 5) != 1)
+            throw new Exception($"The second source sent {good.Served} bytes; only its probe and the damaged chunk ({1 + ChunkBytes} bytes) were needed.");
+        if (!status.Any(s => s.Contains("downloading it again from the next source")))
+            throw new Exception("Moving the damaged chunk to the next source was not reported: " + string.Join(" | ", status));
+    }
+
+    // A source that cannot be reached and one whose parts keep failing are left; the third source sends the whole file.
+    static async Task DeadSources(string folder)
+    {
+        using var unreachable = new RangeServer(Data);
+        using var failing = new RangeServer(Data) { FailParts = true };
+        using var good = new RangeServer(Data);
+        unreachable.Fail[0] = int.MaxValue;
+        string target = Path.Combine(folder, "file.zip");
+        var status = new List<string>();
+        await Fetch(Downloader(chunks: Chunks), [unreachable.Url, failing.Url, good.Url], target, status: status);
+        Same(target, "Download past two dead sources");
+        if (status.Count(s => s.StartsWith("Stopped downloading file.zip from ")) != 2)
+            throw new Exception("The two dead sources were not reported as left: " + string.Join(" | ", status));
+        if (unreachable.Served != 0 || failing.Served != 1 || good.Served != Data.Length + 1)
+            throw new Exception($"The sources sent {unreachable.Served}, {failing.Served} and {good.Served} bytes; 0, 1 and {Data.Length + 1} were expected.");
+    }
+
+    // An earlier launcher's partial download with a byte changed in its middle: the whole-file check finds the damaged chunk
+    // and downloads only its parts again, not every reused part.
+    static async Task ReusedChunk(string folder)
+    {
+        using var server = new RangeServer(Data);
+        string target = Path.Combine(folder, "file.zip");
+        var earlier = Data.AsSpan(0, 6 * Part).ToArray();
+        earlier[Part + 99] ^= 0x5A;
+        File.WriteAllBytes(Path.Combine(folder, "file.zip." + Guid.NewGuid().ToString("N") + ".partial"), earlier);
+        var status = new List<string>();
+        await Fetch(Downloader(chunks: Chunks), server, target, status: status);
+        Same(target, "Download reusing an earlier partial download with a damaged chunk");
+        if (!status.Any(s => s.Contains("1 of its chunks do not match theirs")))
+            throw new Exception("The whole-file check did not name the damaged chunk: " + string.Join(" | ", status));
+        // Part 5 is compared with the server, parts 6 to 10 are missing, and the second round fetches chunk 1 (parts 0 and 1).
+        long expected = 1 + Part + (Data.Length - 6L * Part) + 1 + ChunkBytes;
+        if (server.Served != expected)
+            throw new Exception($"Repairing the damaged reused chunk fetched {server.Served} bytes; {expected} were needed.");
+    }
 
     static void Same(string path, string what)
     {
@@ -223,7 +315,9 @@ internal static class ArchiveDownloadChecks
         readonly byte[] data;
         internal bool HonourRange = true;
         internal TimeSpan ChunkDelay = TimeSpan.Zero;
-        internal readonly ConcurrentDictionary<long, int> Fail = new(), Drop = new();
+        internal readonly ConcurrentDictionary<long, int> Fail = new(), Drop = new(), Corrupt = new();
+        // Every part (not the one-byte probe) is answered 503.
+        internal bool FailParts;
         internal readonly ConcurrentQueue<(string Path, long From, long To, int Status)> Requests = new();
         long served;
         int open, active, most;
@@ -280,9 +374,9 @@ internal static class ArchiveDownloadChecks
                 long from = 0, to = data.Length - 1;
                 bool partial = range != null && HonourRange;
                 if (partial) { var ends = range!.Split('-'); from = long.Parse(ends[0]); to = long.Parse(ends[1]); }
-                if (Fail.TryGetValue(from, out int fails) && fails > 0)
+                if (Fail.TryGetValue(from, out int fails) && fails > 0 || FailParts && partial && to > from)
                 {
-                    Fail[from] = fails - 1;
+                    if (!(FailParts && partial && to > from)) Fail[from] = fails - 1;
                     Requests.Enqueue((path, from, to, 503));
                     await Head("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n");
                     return;
@@ -292,6 +386,9 @@ internal static class ArchiveDownloadChecks
                     : $"HTTP/1.1 200 OK\r\nContent-Length: {data.Length}\r\n");
                 bool drop = Drop.TryGetValue(from, out int drops) && drops > 0;
                 if (drop) Drop[from] = drops - 1;
+                int corrupts = 0;
+                bool corrupt = partial && to > from && Corrupt.TryGetValue(from, out corrupts) && corrupts > 0;
+                if (corrupt) Corrupt[from] = corrupts - 1;
                 int now = Interlocked.Increment(ref active);
                 for (int seen = most; now > seen; seen = most) Interlocked.CompareExchange(ref most, now, seen);
                 try
@@ -300,7 +397,9 @@ internal static class ArchiveDownloadChecks
                     {
                         if (drop && at - from >= (to - from) / 2) { client.Client.LingerState = new LingerOption(true, 0); return; }
                         int count = (int)Math.Min(65536, to - at + 1);
-                        await stream.WriteAsync(data.AsMemory((int)at, count), stop.Token);
+                        var block = data.AsMemory((int)at, count);
+                        if (corrupt && at == from) { var damaged = block.ToArray(); damaged[100] ^= 0xA5; block = damaged; }
+                        await stream.WriteAsync(block, stop.Token);
                         Interlocked.Add(ref served, count);
                         if (ChunkDelay > TimeSpan.Zero && at + count <= to) await Task.Delay(ChunkDelay, stop.Token);
                     }

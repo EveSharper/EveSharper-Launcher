@@ -31,13 +31,13 @@ if (args is ["live-download", var liveFolder, var liveConnections, var liveSecon
 {
     var archive = PlayerAssets.Client;
     string target = Path.Combine(Directory.CreateDirectory(liveFolder).FullName, archive.Name);
-    var download = new ArchiveDownload(new HttpClient { Timeout = Timeout.InfiniteTimeSpan }) { Connections = int.Parse(liveConnections) };
+    var download = new ArchiveDownload(new HttpClient { Timeout = Timeout.InfiniteTimeSpan }) { Connections = int.Parse(liveConnections), Chunks = archive.Chunks };
     using var stopLive = new CancellationTokenSource(TimeSpan.FromSeconds(int.Parse(liveSeconds)));
     var started = System.Diagnostics.Stopwatch.StartNew();
     DownloadProgress last = default;
     try
     {
-        await download.Fetch(new Uri(PlayerAssets.ArchiveBase + Uri.EscapeDataString(archive.Name)), target, archive.Bytes, archive.Sha256,
+        await download.Fetch(archive.Sources, target, archive.Bytes, archive.Sha256,
             done => { last = done; Console.WriteLine($"{started.Elapsed.TotalSeconds,5:F1} s  {done.Describe(archive.Name)}"); }, Console.WriteLine, stopLive.Token);
     }
     catch (OperationCanceledException) { }
@@ -47,6 +47,15 @@ if (args is ["live-download", var liveFolder, var liveConnections, var liveSecon
         File.Delete(ArchiveDownload.StatePath(target));
     }
     Console.WriteLine($"{liveConnections} connections: {last.Done / 1e6:F0} MB in {started.Elapsed.TotalSeconds:F0} s, {last.Done / started.Elapsed.TotalSeconds / 1e6:F1} MB/s on average, {last.BytesPerSecond / 1e6:F1} MB/s over the last 10 s.");
+    return;
+}
+// Runs only the archive download checks: archive-download.
+if (args is ["archive-download"])
+{
+    var only = Directory.CreateTempSubdirectory("evesharper-download-checks-");
+    try { await ArchiveDownloadChecks.Run(only.FullName); }
+    finally { only.Delete(recursive: true); }
+    Console.WriteLine("Passed archive download checks.");
     return;
 }
 const string repository = "community/launcher";

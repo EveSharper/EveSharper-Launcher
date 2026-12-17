@@ -2,18 +2,52 @@ using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
 using System.Security.Cryptography;
+using System.Text.Json;
 
 namespace EveSharper.Launcher;
 
 internal static class PlayerAssets
 {
     // Url: where to download it when it is not on the EVE archive.
-    internal sealed record Archive(string Name, long Bytes, string Sha256, string? Url = null);
-    internal static readonly Archive Client = new("EVE Online - 3724492.zip", 33192502857,
-        "35A43638C29C46BED76B0B15F46838F889D0A6A23074E8D2159DD6B6EA80D077");
+    internal sealed record Archive(string Name, long Bytes, string Sha256, string? Url = null)
+    {
+        // Where the archive may be downloaded from, in the order tried; the pinned SHA-256 decides, not the source.
+        internal IReadOnlyList<Uri> Sources { get; init; } = [];
+        internal ChunkList? Chunks { get; init; }
+    }
+
+    internal static readonly Archive Client = WithSources(new("EVE Online - 3724492.zip", 33192502857,
+        "35A43638C29C46BED76B0B15F46838F889D0A6A23074E8D2159DD6B6EA80D077"), "client-archive.json");
+    internal const string ArchiveBase = "https://archive.org/download/eve-online-3724492/";
+
+    sealed record SourcesFile(string Name, long Bytes, string Sha256, List<string> Sources, long ChunkBytes, List<string> Chunks);
+
+    // The archive with the sources and per-chunk SHA-256 list of the embedded file, which must name the same archive.
+    // tools/client-chunks.py fills the chunk list from a verified copy of the archive.
+    static Archive WithSources(Archive archive, string resource)
+    {
+        using var stream = typeof(PlayerAssets).Assembly.GetManifestResourceStream(resource)
+            ?? throw new InvalidDataException($"Missing launcher resource {resource}.");
+        var file = JsonSerializer.Deserialize<SourcesFile>(stream, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })
+            ?? throw new InvalidDataException($"{resource} is empty.");
+        if (file.Name != archive.Name || file.Bytes != archive.Bytes || !file.Sha256.Equals(archive.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"{resource} describes another archive than the pinned {archive.Name}.");
+        if (file.Sources is not { Count: > 0 } || file.ChunkBytes <= 0 || file.Chunks is null ||
+            file.Chunks.Count != 0 && (file.Chunks.Count != (file.Bytes + file.ChunkBytes - 1) / file.ChunkBytes ||
+                file.Chunks.Any(hash => hash.Length != 64 || !hash.All(Uri.IsHexDigit))))
+            throw new InvalidDataException($"{resource} needs sources, a chunk size and one SHA-256 per chunk (or none).");
+        return archive with
+        {
+            Sources = file.Sources.Select(url => new Uri(url, UriKind.Absolute)).ToList(),
+            Chunks = file.Chunks.Count == 0 ? null : new ChunkList(file.ChunkBytes, file.Chunks)
+        };
+    }
+
+    // A source the player names: an http(s) URL, or null for a file path.
+    internal static Uri? DownloadUrl(string source) =>
+        Uri.TryCreate(source, UriKind.Absolute, out var url) && (url.Scheme == Uri.UriSchemeHttps || url.Scheme == Uri.UriSchemeHttp) ? url : null;
     internal static readonly Archive Sde = new("eve-online-static-data-3720952-jsonl.zip", 99765068,
         "67C37D1149DF4BB4187EDF07DC99EAD3623D6DAA76338AFA346C8F424B892B73");
-    internal const string ArchiveBase = "https://archive.org/download/eve-online-3724492/";
     static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
 
     internal static void CheckClientPath(string client, string path)
@@ -40,8 +74,10 @@ internal static class PlayerAssets
         finally { File.Delete(staging); }
     }
 
+    // The archive from the downloads or local folder, else downloaded: from the player's URL first when given, then
+    // from the archive's sources.
     public static async Task<string> Obtain(Archive archive, string downloads, string? localDirectory,
-        IProgress<string> progress, CancellationToken token)
+        IProgress<string> progress, CancellationToken token, Uri? playerSource = null)
     {
         Directory.CreateDirectory(downloads);
         string cached = Path.Combine(downloads, archive.Name);
@@ -55,7 +91,8 @@ internal static class PlayerAssets
             return path;
         }
         RequireSpace(downloads, archive.Bytes - ArchiveDownload.OnDisk(cached));
-        await new ArchiveDownload(Http).Fetch(new Uri(archive.Url ?? ArchiveBase + Uri.EscapeDataString(archive.Name)), cached,
+        IReadOnlyList<Uri> pinned = archive.Sources.Count > 0 ? archive.Sources : [new Uri(archive.Url ?? ArchiveBase + Uri.EscapeDataString(archive.Name))];
+        await new ArchiveDownload(Http) { Chunks = archive.Chunks }.Fetch(playerSource == null ? pinned : [playerSource, .. pinned], cached,
             archive.Bytes, archive.Sha256, done => progress.Report(done.Describe(archive.Name)), progress.Report, token);
         return cached;
     }

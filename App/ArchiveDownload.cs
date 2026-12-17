@@ -26,15 +26,24 @@ internal readonly record struct DownloadProgress(long Done, long Total, double B
         : time.TotalMinutes >= 1 ? $"{(int)time.TotalMinutes} min left" : $"{Math.Max(1, (int)time.TotalSeconds)} s left";
 }
 
+// The pinned SHA-256 of each ChunkBytes-long piece of an archive (the last one shorter), computed once from a verified copy.
+internal sealed record ChunkList(long ChunkBytes, IReadOnlyList<string> Sha256);
+
 // Downloads one pinned archive with several ranged connections into "<target>.partial", recording each finished part's
 // SHA-256 in "<target>.partial.json" so a cancelled, crashed or rebooted download resumes with the parts it lacks.
+// The archive is defined by its hash, so it may come from any of several sources, tried in order: a source is probed only
+// when it is needed, and one that fails a part Attempts times is left for the next. With pinned Chunks each chunk is
+// checked as soon as its parts are in, and a damaged chunk is downloaded again, from the next source.
 // The finished file must match the archive's pinned SHA-256; a mismatch is traced to the parts that changed on disk.
 internal sealed class ArchiveDownload(HttpClient http)
 {
     internal HttpClient Http { get; } = http;
     internal int Connections { get; init; } = 8;
     // The size of one part; by default the archive is cut into parts of up to 32 MB, at least four per connection.
+    // With Chunks a part is a whole fraction of a chunk.
     internal int? PartBytes { get; init; }
+    // The archive's pinned per-chunk SHA-256 list; null or empty checks the whole file only.
+    internal ChunkList? Chunks { get; init; }
     internal TimeSpan ReportEvery { get; init; } = TimeSpan.FromSeconds(1);
     // A connection that delivers nothing for this long is dropped and its part retried.
     internal TimeSpan Stall { get; init; } = TimeSpan.FromSeconds(60);
@@ -66,14 +75,18 @@ internal sealed class ArchiveDownload(HttpClient http)
     // else the SHA-256 of the bytes received for it. Checked: whether the end of a reused download was compared to the server.
     sealed record State(string Sha256, long Bytes, int PartBytes, string?[] Blocks, bool Checked);
 
-    public async Task Fetch(Uri url, string target, long bytes, string sha256, Action<DownloadProgress> progress,
+    public async Task Fetch(IReadOnlyList<Uri> sources, string target, long bytes, string sha256, Action<DownloadProgress> progress,
         Action<string> status, CancellationToken token)
     {
+        if (sources.Count == 0) throw new ArgumentException("Name at least one source.", nameof(sources));
+        var chunks = Chunks is { Sha256.Count: > 0 } list ? list : null;
+        if (chunks != null && (chunks.ChunkBytes <= 0 || chunks.Sha256.Count != (bytes + chunks.ChunkBytes - 1) / chunks.ChunkBytes))
+            throw new ArgumentException($"The chunk list has {chunks.Sha256.Count} chunks of {chunks.ChunkBytes} bytes for a {bytes}-byte archive.");
         string partial = PartialPath(target), statePath = StatePath(target);
-        int partBytes = PartBytes ?? (int)Math.Clamp(bytes / (Connections * 4L), 1L << 20, 32L << 20);
-        var state = Resume(partial, statePath, bytes, sha256) ?? Reuse(target, partial, bytes, sha256, partBytes);
+        int partBytes = PartSize(bytes, chunks);
+        var state = Resume(partial, statePath, bytes, sha256, chunks) ?? Reuse(target, partial, bytes, sha256, partBytes);
         state ??= new State(sha256, bytes, partBytes, new string?[(int)((bytes + partBytes - 1) / partBytes)], true);
-        var job = new Job(this, url, partial, statePath, state, Path.GetFileName(target), progress, status);
+        var job = new Job(this, sources, chunks, partial, statePath, state, Path.GetFileName(target), progress, status);
         try
         {
             job.Save();
@@ -97,8 +110,20 @@ internal sealed class ArchiveDownload(HttpClient http)
         File.Delete(statePath);
     }
 
+    // Parts of up to 32 MB, at least four per connection and at least 1 MB, unless set; with chunks a part divides a chunk.
+    int PartSize(long bytes, ChunkList? chunks)
+    {
+        int wanted = PartBytes ?? (int)Math.Clamp(bytes / (Connections * 4L), 1L << 20, 32L << 20);
+        if (chunks == null) return wanted;
+        if (PartBytes != null && chunks.ChunkBytes % wanted != 0)
+            throw new ArgumentException($"A part of {wanted} bytes does not divide a chunk of {chunks.ChunkBytes} bytes.");
+        long pieces = (chunks.ChunkBytes + wanted - 1) / wanted;
+        while (chunks.ChunkBytes % pieces != 0) pieces++;
+        return (int)(chunks.ChunkBytes / pieces);
+    }
+
     // The state of this launcher's own interrupted download of the archive, or null when there is none to resume.
-    static State? Resume(string partial, string statePath, long bytes, string sha256)
+    static State? Resume(string partial, string statePath, long bytes, string sha256, ChunkList? chunks)
     {
         if (!File.Exists(partial)) { File.Delete(statePath); return null; }
         State? state = null;
@@ -106,7 +131,8 @@ internal sealed class ArchiveDownload(HttpClient http)
         catch (Exception ex) when (ex is IOException or JsonException) { }
         long length = new FileInfo(partial).Length;
         if (state == null || state.Bytes != bytes || state.Sha256 != sha256 || state.PartBytes <= 0 ||
-            state.Blocks.Length != (bytes + state.PartBytes - 1) / state.PartBytes || length > bytes)
+            state.Blocks.Length != (bytes + state.PartBytes - 1) / state.PartBytes || length > bytes ||
+            chunks != null && chunks.ChunkBytes % state.PartBytes != 0)
         {
             File.Delete(partial); File.Delete(statePath);
             return null;
@@ -137,36 +163,65 @@ internal sealed class ArchiveDownload(HttpClient http)
         return new State(sha256, bytes, partBytes, blocks, false);
     }
 
+    // One place the archive can be downloaded from. Node: where its parts go, the server its URL redirected to.
+    sealed class Source(Uri url, int index)
+    {
+        internal Uri Url { get; } = url;
+        internal int Index { get; } = index;
+        internal Uri Node = url;
+        internal bool Probed, Ranged, Dead;
+        internal string Host => Url.IsFile ? Url.LocalPath : Url.Authority;
+    }
+
     sealed class Job : IDisposable
     {
         readonly ArchiveDownload owner;
-        readonly Uri url;
-        Uri source;
+        readonly List<Source> sources;
+        readonly ChunkList? chunks;
+        readonly SemaphoreSlim picking = new(1, 1);
+        // Why the last source was given up, thrown when none is left.
+        ExceptionDispatchInfo? failure;
+        // A source that ignores Range and its whole-file answer to the probe, read when no source honours Range.
+        (Source Source, HttpResponseMessage? Answer)? whole;
         readonly string statePath;
         State state;
         readonly SafeFileHandle file;
         readonly Action<DownloadProgress> progress;
         readonly Action<string> status;
         readonly object stateLock = new();
+        // Per part: the source to try first and the source that sent the bytes on disk. Per chunk: checked since its
+        // parts came in, and how often it came in damaged.
+        readonly int[] preferred, servedBy;
+        readonly bool[] chunkChecked;
+        readonly int[] chunkFailures;
         long done;
         internal string Name { get; }
         internal long Done => Interlocked.Read(ref done);
         internal long Reused => Enumerable.Range(0, state.Blocks.Length).Where(part => state.Blocks[part] == "").Sum(part => (long)Length(part));
         long Bytes => state.Bytes;
 
-        internal Job(ArchiveDownload owner, Uri url, string partial, string statePath, State state, string name,
-            Action<DownloadProgress> progress, Action<string> status)
+        internal Job(ArchiveDownload owner, IReadOnlyList<Uri> sources, ChunkList? chunks, string partial, string statePath, State state,
+            string name, Action<DownloadProgress> progress, Action<string> status)
         {
-            (this.owner, this.url, source, this.statePath, this.state, Name, this.progress, this.status) =
-                (owner, url, url, statePath, state, name, progress, status);
+            (this.owner, this.chunks, this.statePath, this.state, Name, this.progress, this.status) =
+                (owner, chunks, statePath, state, name, progress, status);
+            this.sources = sources.Select((url, index) => new Source(url, index)).ToList();
+            preferred = new int[state.Blocks.Length];
+            servedBy = new int[state.Blocks.Length];
+            chunkChecked = new bool[chunks?.Sha256.Count ?? 0];
+            chunkFailures = new int[chunkChecked.Length];
             file = File.OpenHandle(partial, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
             for (int i = 0; i < state.Blocks.Length; i++) if (state.Blocks[i] != null) done += Length(i);
         }
 
-        public void Dispose() => file.Dispose();
+        public void Dispose() { file.Dispose(); whole?.Answer?.Dispose(); }
 
         long Start(int part) => (long)part * state.PartBytes;
         int Length(int part) => (int)Math.Min(state.PartBytes, Bytes - Start(part));
+        int ChunkOf(int part) => (int)(Start(part) / chunks!.ChunkBytes);
+        int PartsPerChunk => (int)(chunks!.ChunkBytes / state.PartBytes);
+        IEnumerable<int> PartsOf(int chunk) =>
+            Enumerable.Range(chunk * PartsPerChunk, Math.Min(PartsPerChunk, state.Blocks.Length - chunk * PartsPerChunk));
 
         internal void Save()
         {
@@ -185,10 +240,15 @@ internal sealed class ArchiveDownload(HttpClient http)
             var reports = Report(stopReports.Token);
             try
             {
-                var probe = await Probe(token);
-                if (probe != null)
+                // Each round probes its sources again, so parts go to the server the archive redirects to now.
+                foreach (var source in sources) source.Probed = false;
+                whole?.Answer?.Dispose();
+                whole = null;
+                if (await Pick(0, token) == null)
                 {
-                    await SingleStream(probe, token);
+                    if (whole is not var (wholeSource, answer)) { failure!.Throw(); return; }
+                    whole = null;
+                    await SingleStream(wholeSource, answer, token);
                     return;
                 }
                 if (!state.Checked) await CheckReused(token);
@@ -201,15 +261,56 @@ internal sealed class ArchiveDownload(HttpClient http)
             }
         }
 
-        // Asks for the first byte. Returns null when the server honours Range, or its whole-file answer when it ignores it.
-        async Task<HttpResponseMessage?> Probe(CancellationToken token)
+        // The first usable source that honours Range, starting at index from and wrapping around; null when none does.
+        // A source is probed when it is first needed in a round; one that cannot be reached or sends another file is left.
+        async Task<Source?> Pick(int from, CancellationToken token)
+        {
+            await picking.WaitAsync(token);
+            try
+            {
+                for (int i = 0; i < sources.Count; i++)
+                {
+                    var source = sources[(from + i) % sources.Count];
+                    if (source.Dead) continue;
+                    if (!source.Probed)
+                    {
+                        try { await Probe(source, token); }
+                        catch (Exception ex) when (!token.IsCancellationRequested &&
+                            ex is IOException or HttpRequestException or InvalidDataException or InvalidOperationException)
+                        {
+                            Drop(source, ex);
+                            continue;
+                        }
+                    }
+                    if (source.Ranged) return source;
+                }
+                return null;
+            }
+            finally { picking.Release(); }
+        }
+
+        // Gives a source up for this download; when another is left, the download goes on there.
+        void Drop(Source source, Exception why)
+        {
+            lock (stateLock)
+            {
+                if (source.Dead) return;
+                source.Dead = true;
+                failure = ExceptionDispatchInfo.Capture(why);
+            }
+            if (sources.Any(other => !other.Dead)) status($"Stopped downloading {Name} from {source.Host}: {why.Message} Using the next source.");
+        }
+
+        // Asks the source for the first byte. A source that honours Range sends its parts to the node it redirected to;
+        // one that ignores it keeps its whole-file answer for a single stream when no source honours Range.
+        async Task Probe(Source source, CancellationToken token)
         {
             for (int failures = 0; ; failures++)
             {
                 HttpResponseMessage? response = null;
                 try
                 {
-                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                    using var request = new HttpRequestMessage(HttpMethod.Get, source.Url);
                     request.Headers.Range = new RangeHeaderValue(0, 0);
                     response = await owner.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
                     Accept(response);
@@ -217,14 +318,18 @@ internal sealed class ArchiveDownload(HttpClient http)
                     {
                         if (response.Content.Headers.ContentLength is { } length && length != Bytes)
                             throw new InvalidDataException($"The server's {Name} has {length} bytes; the pinned file has {Bytes}.");
-                        return response;
+                        (source.Probed, source.Ranged) = (true, false);
+                        if (whole == null) whole = (source, response);
+                        else response.Dispose();
+                        return;
                     }
                     if (response.Content.Headers.ContentRange is not { Unit: "bytes", Length: var total } || total != Bytes)
                         throw new InvalidDataException($"The server's {Name} has {response.Content.Headers.ContentRange?.Length} bytes; the pinned file has {Bytes}.");
                     // Later parts go straight to the server the archive redirected to.
-                    source = response.RequestMessage?.RequestUri ?? url;
+                    source.Node = response.RequestMessage?.RequestUri ?? source.Url;
+                    (source.Probed, source.Ranged) = (true, true);
                     response.Dispose();
-                    return null;
+                    return;
                 }
                 catch (Exception ex) when (Retryable(ex, token))
                 {
@@ -236,9 +341,10 @@ internal sealed class ArchiveDownload(HttpClient http)
         }
 
         // The server ignores Range: the whole file streams through one connection from its start.
-        async Task SingleStream(HttpResponseMessage first, CancellationToken token)
+        async Task SingleStream(Source source, HttpResponseMessage? first, CancellationToken token)
         {
             var response = first;
+            var url = source.Url;
             for (int failures = 0; ; failures++)
             {
                 lock (stateLock) Array.Fill(state.Blocks, null);
@@ -253,7 +359,10 @@ internal sealed class ArchiveDownload(HttpClient http)
                     attempt.CancelAfter(owner.Stall);
                     using var input = await response.Content.ReadAsStreamAsync(attempt.Token);
                     for (int part = 0; part < state.Blocks.Length; part++)
+                    {
+                        servedBy[part] = source.Index;
                         Record(part, await Receive(input, part, compare: false, attempt.Token, attempt));
+                    }
                     if (await input.ReadAsync(new byte[1], attempt.Token) != 0) throw new InvalidDataException($"The server's {Name} is longer than the pinned file.");
                     return;
                 }
@@ -285,9 +394,12 @@ internal sealed class ArchiveDownload(HttpClient http)
             lock (stateLock) { state = state with { Checked = true }; Save(); }
         }
 
+        // Downloads the missing parts over several connections. A chunk found damaged once its parts are in puts its parts
+        // back in the queue, so a connection waits while parts are still out that may come back.
         async Task Parallel(CancellationToken token)
         {
             var missing = new Queue<int>(Enumerable.Range(0, state.Blocks.Length).Where(part => state.Blocks[part] == null));
+            int outstanding = missing.Count;
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
             var workers = Enumerable.Range(0, Math.Min(owner.Connections, missing.Count)).Select(async _ =>
             {
@@ -296,8 +408,20 @@ internal sealed class ArchiveDownload(HttpClient http)
                     while (true)
                     {
                         int part;
-                        lock (missing) if (!missing.TryDequeue(out part)) return;
+                        lock (missing)
+                            if (!missing.TryDequeue(out part))
+                            {
+                                if (outstanding == 0) return;
+                                part = -1;
+                            }
+                        if (part < 0) { await Task.Delay(20, linked.Token); continue; }
                         await Part(part, compare: false, linked.Token);
+                        var again = await CheckChunk(part, linked.Token);
+                        lock (missing)
+                        {
+                            foreach (int back in again) missing.Enqueue(back);
+                            outstanding += again.Count - 1;
+                        }
                     }
                 }
                 catch { linked.Cancel(); throw; }
@@ -312,18 +436,20 @@ internal sealed class ArchiveDownload(HttpClient http)
         }
 
         // Downloads one part with retries and records it. With compare, returns whether the bytes on disk were the same.
+        // A source that fails the part Attempts times is given up and the part goes on at the next source.
         async Task<bool> Part(int part, bool compare, CancellationToken token)
         {
             long start = Start(part);
             int length = Length(part);
+            var source = await Pick(preferred[part], token) ?? NoSourceLeft();
             for (int failures = 0; ; failures++)
             {
-                long before = Done;
+                if (source.Dead) { source = await Pick(source.Index + 1, token) ?? NoSourceLeft(); failures = 0; }
                 using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
                 try
                 {
                     attempt.CancelAfter(owner.Stall);
-                    using var request = new HttpRequestMessage(HttpMethod.Get, source);
+                    using var request = new HttpRequestMessage(HttpMethod.Get, source.Node);
                     request.Headers.Range = new RangeHeaderValue(start, start + length - 1);
                     using var response = await owner.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, attempt.Token);
                     Accept(response);
@@ -333,14 +459,71 @@ internal sealed class ArchiveDownload(HttpClient http)
                     using var input = await response.Content.ReadAsStreamAsync(attempt.Token);
                     var same = new StrongBox<bool>(true);
                     string hash = await Receive(input, part, compare, attempt.Token, attempt, same);
+                    servedBy[part] = source.Index;
                     Record(part, hash);
                     return same.Value;
                 }
                 catch (Exception ex) when (Retryable(ex, token))
                 {
-                    if (source != url) source = url;
-                    await Retry(failures, ex, $"download part {part + 1} of", token);
+                    source.Node = source.Url;
+                    if (failures + 1 >= owner.Attempts)
+                        Drop(source, new IOException($"Could not download part {part + 1} of {Name} after {owner.Attempts} tries: {ex.Message}", ex));
+                    else await Retry(failures, ex, $"download part {part + 1} of", token);
                 }
+            }
+        }
+
+        Source NoSourceLeft()
+        {
+            failure!.Throw();
+            throw new UnreachableException();
+        }
+
+        // Once every part of the part's chunk is in, hashes the chunk from disk. A chunk that does not match its pinned
+        // SHA-256 is marked missing and its parts returned to be downloaded again, from the source after the one that sent
+        // them; a chunk damaged more often than there are sources is given up.
+        async Task<IReadOnlyList<int>> CheckChunk(int part, CancellationToken token)
+        {
+            if (chunks == null) return [];
+            int chunk = ChunkOf(part);
+            var parts = PartsOf(chunk).ToList();
+            lock (stateLock)
+            {
+                if (chunkChecked[chunk] || parts.Any(p => state.Blocks[p] == null)) return [];
+                chunkChecked[chunk] = true;
+            }
+            long start = chunk * chunks.ChunkBytes;
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[4 << 20];
+            for (long at = start, end = Math.Min(Bytes, start + chunks.ChunkBytes); at < end;)
+            {
+                int count = await RandomAccess.ReadAsync(file, buffer.AsMemory(0, (int)Math.Min(buffer.Length, end - at)), at, token);
+                if (count == 0) throw new IOException($"{Name} ended before its chunk {chunk + 1}.");
+                hash.AppendData(buffer, 0, count);
+                at += count;
+            }
+            if (Convert.ToHexString(hash.GetHashAndReset()).Equals(chunks.Sha256[chunk], StringComparison.OrdinalIgnoreCase)) return [];
+            string from = sources[servedBy[part]].Host;
+            lock (stateLock)
+            {
+                if (++chunkFailures[chunk] > sources.Count)
+                    throw new InvalidDataException($"Chunk {chunk + 1} of {Name} came in damaged {chunkFailures[chunk]} times; no source sent it intact.");
+                Requeue(parts);
+                Save();
+            }
+            status($"Chunk {chunk + 1} of {Name} from {from} does not match its pinned checksum; downloading it again{(sources.Count > 1 ? " from the next source" : "")}.");
+            return parts;
+        }
+
+        // Marks a damaged chunk's parts missing, to be downloaded from the source after the one that sent each. Callers hold stateLock.
+        void Requeue(IEnumerable<int> parts)
+        {
+            foreach (int part in parts)
+            {
+                if (state.Blocks[part] != null) Interlocked.Add(ref done, -Length(part));
+                state.Blocks[part] = null;
+                preferred[part] = (servedBy[part] + 1) % sources.Count;
+                chunkChecked[ChunkOf(part)] = false;
             }
         }
 
@@ -421,13 +604,15 @@ internal sealed class ArchiveDownload(HttpClient http)
             }
         }
 
-        // Hashes the whole file and each part in one pass. Null when it matches the pinned SHA-256; otherwise marks
-        // the parts to download again and returns why.
+        // Hashes the whole file, each part and each pinned chunk in one pass. Null when it matches the pinned SHA-256;
+        // otherwise marks the parts to download again and returns why.
         internal async Task<string?> Verify(CancellationToken token)
         {
             using var whole = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using var chunk = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var buffer = new byte[4 << 20];
             var changed = new List<int>();
+            var damaged = new List<int>();
             var clock = Stopwatch.StartNew();
             long offset = 0;
             double reported = -1;
@@ -440,6 +625,7 @@ internal sealed class ArchiveDownload(HttpClient http)
                     if (count == 0) throw new IOException($"{Name} ended before its part {part + 1}.");
                     whole.AppendData(buffer, 0, count);
                     piece.AppendData(buffer, 0, count);
+                    if (chunks != null) chunk.AppendData(buffer, 0, count);
                     read += count; offset += count;
                     if (clock.Elapsed.TotalSeconds >= reported + owner.ReportEvery.TotalSeconds)
                     {
@@ -448,6 +634,9 @@ internal sealed class ArchiveDownload(HttpClient http)
                     }
                 }
                 if (state.Blocks[part] is { Length: > 0 } received && received != Convert.ToHexString(piece.GetHashAndReset())) changed.Add(part);
+                if (chunks != null && (offset % chunks.ChunkBytes == 0 || offset == Bytes) &&
+                    !Convert.ToHexString(chunk.GetHashAndReset()).Equals(chunks.Sha256[ChunkOf(part)], StringComparison.OrdinalIgnoreCase))
+                    damaged.Add(ChunkOf(part));
             }
             if (Convert.ToHexString(whole.GetHashAndReset()) == state.Sha256) return null;
             string cause;
@@ -456,6 +645,17 @@ internal sealed class ArchiveDownload(HttpClient http)
             {
                 again = changed;
                 cause = $"{Name} does not match its pinned checksum because {changed.Count} of its parts changed on disk after they were downloaded; downloading {(changed.Count == 1 ? "that part" : "those parts")} again.";
+            }
+            else if (damaged.Count > 0)
+            {
+                again = damaged.SelectMany(PartsOf).ToList();
+                cause = $"{Name} does not match its pinned checksum because {damaged.Count} of its chunks do not match theirs; downloading {(damaged.Count == 1 ? "that chunk" : "those chunks")} again.";
+                lock (stateLock)
+                {
+                    foreach (int bad in damaged) chunkFailures[bad]++;
+                    // The next round asks the source after the one that sent the damaged chunk.
+                    foreach (int part in again) preferred[part] = (servedBy[part] + 1) % sources.Count;
+                }
             }
             else if ((again = Enumerable.Range(0, state.Blocks.Length).Where(part => state.Blocks[part] == "").ToList()).Count > 0)
                 cause = $"{Name} does not match its pinned checksum and the part reused from the earlier interrupted download cannot be checked piece by piece; downloading that part again.";
@@ -466,7 +666,12 @@ internal sealed class ArchiveDownload(HttpClient http)
             }
             lock (stateLock)
             {
-                foreach (int part in again) { state.Blocks[part] = null; Interlocked.Add(ref done, -Length(part)); }
+                foreach (int part in again)
+                {
+                    state.Blocks[part] = null;
+                    Interlocked.Add(ref done, -Length(part));
+                    if (chunks != null) chunkChecked[ChunkOf(part)] = false;
+                }
                 Save();
             }
             return cause;

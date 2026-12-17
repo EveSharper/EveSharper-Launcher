@@ -461,14 +461,15 @@ internal sealed class PlayerWorld
         await EnsureNativeTools(token);
     }
 
-    public async Task InstallClient(CancellationToken token)
+    // source: a client archive file or an http(s) URL the player names; a URL is tried before the pinned sources.
+    public async Task InstallClient(CancellationToken token, string? source = null)
     {
         if (!SupportsLocalPlay) throw new PlatformNotSupportedException(PlatformNotice);
         Claim(root);
         using var operation = Lock();
         PlayerAssets.CheckInstallSpace(root, root, clientOnly: true, ClientArchive);
         await EnsureSupport(token);
-        await EnsureClient(token);
+        await EnsureClient(token, source);
         SetupRemoval.Installed(root, false);
     }
 
@@ -479,10 +480,20 @@ internal sealed class PlayerWorld
     // place (no copy, no move) once Sharper's check-dev-client passes it, else a client archive under any name once its
     // SHA-256 matches, unpacked. A client found but not usable (another build, missing or changed files, an archive with
     // other contents) is named and nothing is downloaded; only a folder holding no client downloads it. Callers hold the
-    // folder's lock.
-    async Task EnsureClient(CancellationToken token)
+    // folder's lock. A client archive file the player names is used when its SHA-256 matches, else named.
+    async Task EnsureClient(CancellationToken token, string? source = null)
     {
         if (PlayerAssets.HasClient(Client)) return;
+        var sourceUrl = source == null ? null : PlayerAssets.DownloadUrl(source);
+        if (source != null && sourceUrl == null)
+        {
+            progress.Report($"Checking {source}…");
+            if (!File.Exists(source)) throw new FileNotFoundException($"{source} does not exist.", source);
+            if (!await PlayerAssets.Matches(ClientArchive, source, token))
+                throw new InvalidDataException($"{source} is not the EVE client archive: its size or SHA-256 differs from the pinned {ClientArchive.Name}, so it was not used.");
+            await Extract(source);
+            return;
+        }
         progress.Report("Looking for an EVE client already in this folder…");
         var found = await Task.Run(() => ClientFinder.Scan(root, ClientArchive), token);
         var problems = new List<string>();
@@ -523,7 +534,7 @@ internal sealed class PlayerWorld
         if (problems.Count != 0)
             throw new InvalidDataException("The EVE client in this folder cannot be used, so nothing was downloaded. " + string.Join(" ", problems) +
                 " Replace or remove these files, then try again.");
-        await Extract(await PlayerAssets.Obtain(ClientArchive, Downloads, root, progress, token));
+        await Extract(await PlayerAssets.Obtain(ClientArchive, Downloads, root, progress, token, sourceUrl));
 
         async Task Extract(string zip)
         {

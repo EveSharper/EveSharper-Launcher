@@ -1,6 +1,7 @@
 """Build and check the standalone Windows player download from a source checkout."""
 import argparse
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import re
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from zipfile import ZipFile
 
@@ -23,9 +25,18 @@ RUNTIME_FILES = (
 EXE = "EveSharper.Launcher.exe"
 
 
-def fetch(url, path):
-    with urllib.request.urlopen(url, timeout=90) as response, path.open("xb") as file:
-        shutil.copyfileobj(response, file, 1024 * 1024)
+def fetch(url, path, attempts=2, wait=15):
+    """Downloads url to path; a failed try (a read timeout, a dropped connection) is tried once more after a pause."""
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=90) as response, path.open("wb") as file:
+                shutil.copyfileobj(response, file, 1024 * 1024)
+            return
+        except (OSError, http.client.HTTPException) as error:
+            if attempt == attempts:
+                raise
+            print(f"Fetching {url} failed ({error}); trying again in {wait} s.", file=sys.stderr)
+            time.sleep(wait)
 
 
 def run(*args, cwd=ROOT, timeout=None):
@@ -42,6 +53,7 @@ def build(output, version):
     with tempfile.TemporaryDirectory(prefix="EveSharper-build-") as directory:
         work = Path(directory)
         run("dotnet", "run", "--project", "checks/Launcher.Checks.csproj", "-c", "Release")
+        run(sys.executable, "tools/client_chunks_test.py")
         for url, expected in RUNTIME_FILES:
             archive = work / url.rsplit("/", 1)[1]
             fetch(url, archive)
