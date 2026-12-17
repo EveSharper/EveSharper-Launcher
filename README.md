@@ -7,7 +7,7 @@ The EveSharper desktop launcher uses C# and Avalonia. On Windows x64 it sets up 
 A hosted world runs with **Docker Compose from Sharper's source**, the same stack `./sharper` drives on Linux. There are no server packages. **Install** does the whole setup in the folder selected under **Host a world**:
 
 1. Checks Docker. If Docker Desktop is missing, the launcher asks before installing it with `winget` (administrator rights; Docker Desktop needs WSL 2 and may ask for a restart). A stopped Docker Desktop is started.
-2. Fetches Sharper's source: by default `main` of `rrfarmer/EveSharper` from GitHub, or another repository and branch, or a local folder. Until that repository is public, choose a local folder (`source set --folder`).
+2. Fetches Sharper's source: by default one reviewed commit of `rrfarmer/EveSharper`, pinned in this launcher build. The archive is downloaded by that commit's ID and nothing is built from it unless its files make exactly that commit's git tree; the tools and the image are built again whenever the fetched source is not the chosen one. You can choose another repository at a branch, tag or commit, or a local folder, with `source set ... --unreviewed`; the launcher then always names it as your choice, not the reviewed commit, and `source set --reviewed` goes back. Until that repository is public, choose a local folder (`source set --folder <path> --unreviewed`).
 3. Installs the EVE client (33.2 GB download, 52.5 GB to extract; matching files and ZIPs in the folder or its `downloads` subfolder are reused).
 4. Builds Sharper's image for the world, and builds Sharper's tools on this PC from the same source with a pinned .NET SDK (10.0.405, downloaded once and checked against its SHA-256); the tools run with the .NET runtime the launcher carries.
 5. Builds the static cache natively from the client and the static data export, or uses a `static.evescache` you copy in (`cache import`).
@@ -44,7 +44,8 @@ EveSharper.Launcher [--folder <install folder>] [--support-zip <player-support.z
 
   prepare [world options] [--install-docker] [--static-cache <file>] [--sde <zip>]
   docker status | start | install
-  source show | set --github <owner/repo[@ref]> | set --folder <path> | fetch
+  source show | fetch | set --reviewed
+  source set --github <owner/repo[@ref]> --unreviewed | set --folder <path> --unreviewed
   image build
   tools build
   cache build [--sde <zip>] [--client <folder>] | import <file>

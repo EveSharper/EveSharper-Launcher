@@ -128,36 +128,91 @@ internal static class HostingChecks
         return stream.ToArray();
     }
 
+    // An archive with each entry's Unix mode, as git archive writes it (0 for a plain file).
+    static byte[] ModeZip(params (string Name, string Content, int Mode)[] entries)
+    {
+        using var stream = new MemoryStream();
+        using (var zip = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
+            foreach (var (name, content, mode) in entries)
+            {
+                var entry = zip.CreateEntry(name);
+                entry.ExternalAttributes = mode << 16;
+                if (!name.EndsWith('/')) using (var open = entry.Open()) open.Write(Encoding.UTF8.GetBytes(content));
+            }
+        return stream.ToArray();
+    }
+
     static async Task Source(string root)
     {
         var source = SharperSource.GitHub("rrfarmer/EveSharper", "feature/dedicated-server-setup");
         Check(source.Archive.ToString() == "https://codeload.github.com/rrfarmer/EveSharper/zip/feature/dedicated-server-setup", "Archive URL for a branch.");
-        Check(SharperSource.Default.Archive.ToString() == "https://codeload.github.com/rrfarmer/EveSharper/zip/main", "Default source is rrfarmer/EveSharper main.");
+        Check(SharperSource.Default.Archive.ToString() == "https://codeload.github.com/rrfarmer/EveSharper/zip/" + SharperSource.ReviewedCommit &&
+            System.Text.RegularExpressions.Regex.IsMatch(SharperSource.ReviewedCommit + SharperSource.ReviewedTree, "^[0-9a-f]{80}$"),
+            "The default source is one reviewed commit of rrfarmer/EveSharper, downloaded by its full ID, never a branch.");
+        Check(SharperSource.Default.Reviewed && SharperSource.Default.Describe.Contains("reviewed commit") &&
+            !source.Reviewed && source.Describe.Contains("not Sharper's reviewed commit") && SharperSource.Local(root).Describe.Contains("not Sharper's reviewed commit"),
+            "Any source but the reviewed commit is named as the player's choice.");
         foreach (var (repository, reference) in new[] { ("rrfarmer", "main"), ("a/b/c", "main"), ("../x", "main"), ("o/r", "../main"), ("o/r", "a//b"), ("o/r", "a b"), ("o/r", "x?y") })
             await Throws<InvalidDataException>(() => Task.FromResult(SharperSource.GitHub(repository, reference)), $"Refuse {repository} at {reference}.");
+        await Throws<InvalidDataException>(() => Task.Run(() => (SharperSource.Default with { Ref = "main" }).Validate()),
+            "A checked source names a commit, not a branch.");
 
+        // The tree ID of the archive git archive makes (modes as it writes them) is git's: 43b203b6 came from git write-tree.
+        var fixture = new (string, string, int)[] { ("top/", "", 0), ("top/a.txt", "a\n", 0), ("top/dir.txt", "a\n", 0), ("top/dir/", "", 0),
+            ("top/dir/b.sh", "b\n", 0x81ED), ("top/dir/sub/", "", 0), ("top/dir/sub/c", "c", 0), ("top/link", "a.txt", 0xA1FF) };
+        string fixtureZip = Path.Combine(root, "fixture.zip");
+        File.WriteAllBytes(fixtureZip, ModeZip(fixture));
+        Check(SharperSource.TreeOf(fixtureZip) == "43b203b6aa45f04a7df6a831bae09027372d8222", "An archive's git tree ID is git's own.");
+        File.WriteAllBytes(fixtureZip, ModeZip([.. fixture[..4], ("top/dir/b.sh", "b\n", 0), .. fixture[5..]]));
+        Check(SharperSource.TreeOf(fixtureZip) != "43b203b6aa45f04a7df6a831bae09027372d8222", "A file's lost executable mode changes the tree ID.");
+        foreach (var bad in new[] { ModeZip(("a/x", "", 0), ("b/y", "", 0)), ModeZip(("a/x", "", 0), ("a/x", "", 0)), ModeZip(("a/../x", "", 0)) })
+        {
+            File.WriteAllBytes(fixtureZip, bad);
+            await Throws<InvalidDataException>(() => Task.Run(() => SharperSource.TreeOf(fixtureZip)), "An archive with two top folders, a file twice or a .. path has no tree ID.");
+        }
+        File.Delete(fixtureZip);
+
+        var branch = SharperSource.GitHub("rrfarmer/EveSharper", null);
         byte[] good = Zip(Tree.Select(f => "EveSharper-main/" + f).ToArray());
         byte[] reply = good;
         var handler = new Archives(uri => uri.AbsolutePath.Contains("/missing/")
             ? new HttpResponseMessage(HttpStatusCode.NotFound) : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(reply) });
         using var http = new HttpClient(handler);
         var progress = new Progress<string>();
-        string fetched = await SharperSource.Default.Fetch(root, http, progress, default);
+        string fetched = await branch.Fetch(root, http, progress, default);
         Check(fetched == Path.Combine(root, SharperSource.FetchedFolder) && File.Exists(Path.Combine(fetched, "compose.yaml")), "Fetch unpacks the tree.");
-        Check(SharperSource.Default.Current(root) == fetched, "A fetched tree is the current source.");
+        Check(branch.Current(root) == fetched && branch.Fetched(root) == fetched, "A fetched tree is the current source.");
         Check(handler.Requested.Single().Host == "codeload.github.com", "Fetch downloads from codeload.");
+        Check(SharperSource.Default.Current(root) == fetched && SharperSource.Default.Fetched(root) == null,
+            "A tree fetched from a branch is never what the reviewed source builds from.");
 
         reply = Zip(Tree.Select(f => "EveSharper-main/" + f).Concat(["EveSharper-main/NEW"]).ToArray());
-        await SharperSource.Default.Fetch(root, http, progress, default);
+        await branch.Fetch(root, http, progress, default);
         Check(File.Exists(Path.Combine(fetched, "NEW")) && Directory.GetDirectories(root).Length == 1, "A new fetch replaces the tree and leaves no temp folders.");
 
         foreach (var bad in new[] { Zip(Tree.Select(f => "a/" + f).Concat(["b/x"]).ToArray()), Zip(Tree.Select(f => "a/" + f).Skip(1).ToArray()), Zip("../escape/compose.yaml") })
         {
             reply = bad;
-            await Throws<Exception>(() => SharperSource.Default.Fetch(root, http, progress, default), "Refuse a malformed source archive.");
+            await Throws<Exception>(() => branch.Fetch(root, http, progress, default), "Refuse a malformed source archive.");
             Check(File.Exists(Path.Combine(fetched, "NEW")) && Directory.GetDirectories(root).Length == 1 && !File.Exists(Path.Combine(root, "escape", "compose.yaml")),
                 "A refused archive keeps the previous tree.");
         }
+
+        // The reviewed source builds only from an archive whose files make its pinned tree.
+        reply = good;
+        await Throws<InvalidDataException>(() => SharperSource.Default.Fetch(root, http, progress, default),
+            "The reviewed source refuses an archive that is not its commit's tree.", "not Sharper's commit");
+        Check(File.Exists(Path.Combine(fetched, "NEW")) && Directory.GetDirectories(root).Length == 1 && SharperSource.Default.Fetched(root) == null,
+            "A refused archive of the reviewed source keeps the previous tree and builds nothing from it.");
+        File.WriteAllBytes(fixtureZip, good);
+        var pinned = SharperSource.Default with { Tree = SharperSource.TreeOf(fixtureZip) };
+        File.Delete(fixtureZip);
+        Check(await pinned.Fetch(root, http, progress, default) == fetched && !File.Exists(Path.Combine(fetched, "NEW")) &&
+            pinned.Fetched(root) == fetched && branch.Fetched(root) == null && SharperSource.BuiltFrom(fetched) == pinned.Identity,
+            "An archive with the pinned tree is unpacked and names the commit and tree it came from.");
+        Check(handler.Requested.Last().AbsolutePath.EndsWith("/zip/" + SharperSource.ReviewedCommit, StringComparison.Ordinal),
+            "The pinned source downloads its commit by ID.");
+
         await Throws<IOException>(() => SharperSource.GitHub("rrfarmer/missing", null).Fetch(root, http, progress, default),
             "A 404 says the repository may be private and names the local folder option.", "source set --folder");
 
@@ -165,10 +220,15 @@ internal static class HostingChecks
         await Throws<InvalidDataException>(() => SharperSource.Local(local).Fetch(root, http, progress, default), "A local folder without Compose files is refused.");
         foreach (var file in Tree) { Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(local, file))!); File.WriteAllText(Path.Combine(local, file), ""); }
         var chosen = SharperSource.Local(local);
-        Check(await chosen.Fetch(root, http, progress, default) == local && handler.Requested.Count == 6, "A local folder is used in place without a download.");
+        int requests = handler.Requested.Count;
+        Check(await chosen.Fetch(root, http, progress, default) == local && handler.Requested.Count == requests && chosen.Fetched(root) == local,
+            "A local folder is used in place without a download.");
         string world = Path.Combine(root, "settings-root");
         chosen.Save(world);
         Check(SharperSource.Load(world) == chosen && SharperSource.Load(Path.Combine(root, "none")) == SharperSource.Default, "The source choice is saved per install folder.");
+        SharperSource.Default.Save(world);
+        Check(SharperSource.Load(world) == SharperSource.Default && !File.Exists(Path.Combine(world, SharperSource.SettingsFile)),
+            "Going back to the reviewed source keeps no saved choice, so a later launcher's reviewed commit applies.");
     }
 
     // ----- Compose -----
@@ -462,6 +522,7 @@ internal static class HostingChecks
             Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, file))!);
             File.WriteAllText(Path.Combine(root, file), "");
         }
+        File.WriteAllText(Path.Combine(root, NativeTools.Folder, SharperSource.IdentityFile), SharperSource.Default.Identity);
         return client;
     }
 
@@ -566,7 +627,7 @@ internal static class HostingChecks
         Directory.CreateDirectory(output);
         File.WriteAllText(Path.Combine(output, "EveSharper.Tools.dll"), "old");
         var empty = new FakeRunner(_ => Ok);
-        await Throws<InvalidDataException>(() => NativeTools.Build(empty, sdk, source, output, new Progress<string>(), default), "A build without the tools is refused.");
+        await Throws<InvalidDataException>(() => NativeTools.Build(empty, sdk, source, "built from", output, new Progress<string>(), default), "A build without the tools is refused.");
         Check(File.ReadAllText(Path.Combine(output, "EveSharper.Tools.dll")) == "old", "A failed build keeps the tools in place.");
         var building = new FakeRunner(command =>
         {
@@ -575,8 +636,8 @@ internal static class HostingChecks
             File.WriteAllText(Path.Combine(to, "EveSharper.Tools.dll"), "new");
             return Ok;
         });
-        await NativeTools.Build(building, sdk, source, output, new Progress<string>(), default);
-        Check(File.ReadAllText(Path.Combine(output, "EveSharper.Tools.dll")) == "new" &&
+        await NativeTools.Build(building, sdk, source, "built from", output, new Progress<string>(), default);
+        Check(File.ReadAllText(Path.Combine(output, "EveSharper.Tools.dll")) == "new" && SharperSource.BuiltFrom(output) == "built from" &&
             Directory.GetDirectories(root).All(d => !Path.GetFileName(d).StartsWith(NativeTools.Folder + ".", StringComparison.Ordinal)),
             "A finished build replaces the tools and leaves no temporary folders.");
     }
@@ -939,6 +1000,41 @@ internal static class HostingChecks
         Check(runner.Ran.Count(c => c.Arguments.Contains("--volumes")) == 1 && !Directory.Exists(Path.Combine(install, "world")),
             "Removing the world's data removes its volume and its folder.");
         if (OperatingSystem.IsWindows()) await RemovalRevokes(Path.Combine(root, "revoke"), source);
+        if (OperatingSystem.IsWindows()) await ToolsFollowSource(Path.Combine(root, "follow"), source);
+    }
+
+    // Tools built from another source than the chosen one (an earlier launcher's moving branch) are never run: the
+    // next use builds them again from the chosen source, and tools that name it are used as they are.
+    [SupportedOSPlatform("windows")]
+    static async Task ToolsFollowSource(string root, string source)
+    {
+        string install = Path.Combine(root, "install");
+        FakeInstall(install);
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(install, NativeTools.SdkFolder)).FullName, "dotnet.exe"), "");
+        var runner = new FakeRunner(command =>
+        {
+            if (command.Arguments.FirstOrDefault() == "publish")
+            {
+                string to = command.Arguments[command.Arguments.ToList().IndexOf("-o") + 1];
+                Directory.CreateDirectory(to);
+                File.WriteAllText(Path.Combine(to, "EveSharper.Tools.dll"), "rebuilt");
+            }
+            return Ok;
+        });
+        var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner));
+        int Publishes() => runner.Ran.Count(c => c.Arguments.FirstOrDefault() == "publish");
+        await world.ConfigureClient(false, default);
+        Check(Publishes() == 0, "Tools built from the chosen source are used as they are.");
+        world.SetSource(SharperSource.Local(source));
+        runner.Ran.Clear();
+        await world.ConfigureClient(false, default);
+        int publish = runner.Ran.FindIndex(c => c.Arguments.FirstOrDefault() == "publish"),
+            configure = runner.Ran.FindIndex(c => c.Arguments.Skip(1).FirstOrDefault() == "configure-client");
+        Check(publish >= 0 && configure > publish && SharperSource.BuiltFrom(Path.Combine(install, NativeTools.Folder)) == SharperSource.Local(source).Identity,
+            "Tools built from another source are built again from the chosen one before any of them runs.");
+        runner.Ran.Clear();
+        await world.ConfigureClient(false, default);
+        Check(Publishes() == 0, "Tools built from the chosen source are not built again.");
     }
 
     // start-client's kept grant on the client folder is taken back with Sharper's tools: removing the tools takes it back

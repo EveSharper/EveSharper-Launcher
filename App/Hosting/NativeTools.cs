@@ -120,7 +120,8 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
             WorkingDirectory = source
         };
 
-    internal static async Task Build(ICommandRunner commands, string sdkDotnet, string source, string destination, IProgress<string> progress, CancellationToken token)
+    // The tools name the source they were built from (SharperSource.Identity), so tools from another source are built again.
+    internal static async Task Build(ICommandRunner commands, string sdkDotnet, string source, string identity, string destination, IProgress<string> progress, CancellationToken token)
     {
         progress.Report("Building Sharper's tools from source…");
         string temp = destination + "." + Guid.NewGuid().ToString("N");
@@ -131,6 +132,7 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
                 if (!string.IsNullOrWhiteSpace(line)) progress.Report(line.Length > 160 ? line[..160] : line);
             });
             if (!File.Exists(Path.Combine(temp, "EveSharper.Tools.dll"))) throw new InvalidDataException("Sharper's build wrote no EveSharper.Tools.dll.");
+            File.WriteAllText(Path.Combine(temp, SharperSource.IdentityFile), identity);
             string? old = Directory.Exists(destination) ? destination + ".old-" + Guid.NewGuid().ToString("N") : null;
             if (old != null) Directory.Move(destination, old);
             Directory.Move(temp, destination);

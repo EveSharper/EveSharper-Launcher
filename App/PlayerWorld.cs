@@ -143,6 +143,10 @@ internal sealed class PlayerWorld
     }
 
     string SourceFolder => Source.Current(root) ?? throw new InvalidOperationException("Fetch Sharper's source first (EveSharper.Launcher source fetch).");
+
+    // The tree to build from: the chosen source's, fetched again when the folder holds another source's (an earlier
+    // launcher's branch, or a source the player has since changed). Callers hold the folder's lock.
+    async Task<string> BuildSourceHeld(CancellationToken token) => Source.Fetched(root) ?? await Source.Fetch(root, Http, progress, token);
     ComposeStack Stack => new(docker.Cli, SourceFolder, WorldFolder);
     string Project => Env?.Project ?? ComposeStack.ProjectFor(WorldFolder);
 
@@ -184,8 +188,11 @@ internal sealed class PlayerWorld
     internal async Task BuildImage(CancellationToken token)
     {
         await docker.Ensure(false, token);
+        string source;
+        Claim(root);
+        using (Lock()) source = await BuildSourceHeld(token);
         progress.Report("Building Sharper's image from source…");
-        await commands.Checked(Stack.SetupBuild(Project), "Building Sharper's image", token, Progress);
+        await commands.Checked(new ComposeStack(docker.Cli, source, WorldFolder).SetupBuild(Project), "Building Sharper's image", token, Progress);
     }
 
     // Builds Sharper's tools on this PC from the fetched source with the pinned .NET SDK; needs no Docker.
@@ -200,9 +207,10 @@ internal sealed class PlayerWorld
     async Task BuildToolsHeld(CancellationToken token)
     {
         await EnsureSupport(token);
-        string source = Source.Current(root) ?? await Source.Fetch(root, Http, progress, token);
+        var chosen = Source;
+        string source = await BuildSourceHeld(token);
         await EnsureSdk(token);
-        await NativeTools.Build(commands, SdkDotnet, source, Path.Combine(root, NativeTools.Folder), progress, token);
+        await NativeTools.Build(commands, SdkDotnet, source, chosen.Identity, Path.Combine(root, NativeTools.Folder), progress, token);
     }
 
     async Task EnsureSdk(CancellationToken token)
@@ -259,7 +267,8 @@ internal sealed class PlayerWorld
     async Task EnsureNativeTools(CancellationToken token)
     {
         await EnsureSupport(token);
-        if (!Tools.Present) await BuildToolsHeld(token);
+        // Tools built from another source than the chosen one (an earlier launcher's branch) are built again.
+        if (!Tools.Present || SharperSource.BuiltFrom(Path.Combine(root, NativeTools.Folder)) != Source.Identity) await BuildToolsHeld(token);
     }
 
     // Everything a player who only connects needs besides the client: the runtime, Sharper's source and its tools.
@@ -394,7 +403,7 @@ internal sealed class PlayerWorld
             File.Copy(mode.CertificateFile, Path.Combine(WorldFolder, SuppliedCertificate), true);
             File.Copy(mode.KeyFile!, Path.Combine(WorldFolder, SuppliedKey), true);
         }
-        var stack = Stack;
+        var stack = new ComposeStack(docker.Cli, await BuildSourceHeld(token), WorldFolder);
         string project = Project;
         progress.Report("Building Sharper's image from source…");
         await commands.Checked(stack.SetupBuild(project), "Building Sharper's image", token, Progress);

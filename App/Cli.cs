@@ -14,7 +14,10 @@ internal static class Cli
           prepare [world options] [--install-docker] [--static-cache <file>] [--sde <zip>]
                                     the whole first-time setup the Install button runs
           docker status | start | install
-          source show | set --github <owner/repo[@ref]> | set --folder <path> | fetch
+          source show | fetch | set --reviewed
+                                    Sharper's reviewed commit, checked after download (the default)
+          source set --github <owner/repo[@ref]> --unreviewed | set --folder <path> --unreviewed
+                                    build your own choice of Sharper instead, not checked against a review
           image build
           tools build                        build Sharper's tools from source with the pinned .NET SDK
           cache build [--sde <zip>] [--client <folder>] | import <file>
@@ -191,22 +194,26 @@ internal static class Cli
                         options.End();
                         var source = world.Source;
                         Console.WriteLine("Source: " + source.Describe);
-                        Console.WriteLine("Fetched: " + (source.Current(world.Root) ?? "not yet"));
+                        Console.WriteLine("Fetched: " + (source.Fetched(world.Root) ?? (source.Current(world.Root) != null ? "another source's tree; the next build fetches this one" : "not yet")));
                         return 0;
                     case "set":
                     {
                         string? github = options.Value("--github"), local = options.Value("--folder");
+                        bool reviewed = options.Flag("--reviewed"), unreviewed = options.Flag("--unreviewed");
                         options.End();
-                        if ((github == null) == (local == null)) throw new UsageException("Use source set --github <owner/repo[@ref]> or source set --folder <path>.");
+                        if ((github != null ? 1 : 0) + (local != null ? 1 : 0) + (reviewed ? 1 : 0) != 1 || unreviewed == reviewed)
+                            throw new UsageException("Use source set --reviewed, or source set --github <owner/repo[@ref]> --unreviewed or --folder <path> --unreviewed " +
+                                "to build a Sharper that is not the reviewed commit.");
                         SharperSource chosen;
-                        if (local != null) chosen = SharperSource.Local(local);
+                        if (reviewed) chosen = SharperSource.Default;
+                        else if (local != null) chosen = SharperSource.Local(local);
                         else
                         {
                             int at = github!.IndexOf('@');
                             chosen = at < 0 ? SharperSource.GitHub(github, null) : SharperSource.GitHub(github[..at], github[(at + 1)..]);
                         }
                         world.SetSource(chosen);
-                        Console.WriteLine("Source saved.");
+                        Console.WriteLine("Source saved: " + chosen.Describe);
                         return 0;
                     }
                     default: options.End(); Console.WriteLine(await world.FetchSource(token)); return 0;
