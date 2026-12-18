@@ -35,6 +35,14 @@
         <Style Selector="TextBlock.settingTitle"><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="16"/><Setter Property="Margin" Value="0,0,0,0"/></Style>
         <Style Selector="TextBlock.hint"><Setter Property="Foreground" Value="#AFBEC8"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
         <Style Selector="TextBlock#SettingsStatus:empty"><Setter Property="IsVisible" Value="False"/></Style>
+        <!-- The install's step rows: ruled like an account's character rows; a running step's rule and text are bright, a
+             waiting or finished one is muted and a failed one is in the remove button's warning tone. -->
+        <Style Selector="ItemsControl#InstallSteps Border.step"><Setter Property="BorderBrush" Value="#48545A"/></Style>
+        <Style Selector="ItemsControl#InstallSteps Border.step.running"><Setter Property="BorderBrush" Value="#ECC18A"/></Style>
+        <Style Selector="ItemsControl#InstallSteps Border.step.failed"><Setter Property="BorderBrush" Value="#5E4F4F"/></Style>
+        <Style Selector="ItemsControl#InstallSteps TextBlock.says"><Setter Property="Foreground" Value="#AFBEC8"/></Style>
+        <Style Selector="ItemsControl#InstallSteps TextBlock.says.running"><Setter Property="Foreground" Value="#EDF2F5"/></Style>
+        <Style Selector="ItemsControl#InstallSteps TextBlock.says.failed"><Setter Property="Foreground" Value="#E3C0B9"/></Style>
         <Style Selector="Button.browse">
             <Setter Property="Background" Value="#253039"/>
             <Setter Property="BorderBrush" Value="#455360"/>
@@ -154,7 +162,9 @@
                 </ListBox>
             </DockPanel>
         </Border>
-        <Grid Grid.Column="1" RowDefinitions="*,Auto" Background="#111820">
+        <!-- The title above, the play area below in the rest: when the play area needs more than is left (many step rows, a long
+             reason), its status scrolls instead of pushing the folder and the Install button out of the window. -->
+        <Grid Grid.Column="1" RowDefinitions="Auto,*" Background="#111820">
         <Grid x:Name="Artwork" Grid.RowSpan="2" ClipToBounds="True">
             <Image Source="/Assets/Orbit.png" Stretch="UniformToFill"/>
             <Rectangle>
@@ -174,18 +184,32 @@
                     </LinearGradientBrush>
                 </Rectangle.Fill>
             </Rectangle>
-            <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Top">
-                <TextBlock x:Name="HeroTitle" Text="Host a world" Margin="28,22,12,0"
-                           FontSize="36" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                <Border Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="12" Padding="7,3" CornerRadius="3" Background="#B610161D">
-                    <TextBlock x:Name="BuildLabel" Text="EVE 3724492" Foreground="#B4C0CA" FontSize="11"/>
-                </Border>
-            </Grid>
         </Grid>
-        <Grid x:Name="PlayArea" Grid.Row="1" Margin="28,0,28,26" RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,Auto" ColumnSpacing="16">
-            <StackPanel x:Name="HostPanel" Grid.ColumnSpan="2" VerticalAlignment="Center">
-                <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="15" AutomationProperties.LiveSetting="Polite"/>
-            </StackPanel>
+        <Grid x:Name="Hero" ColumnDefinitions="*,Auto" VerticalAlignment="Top">
+            <TextBlock x:Name="HeroTitle" Text="Host a world" Margin="28,22,12,8"
+                       FontSize="36" FontWeight="SemiBold" TextWrapping="Wrap"/>
+            <Border Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="12" Padding="7,3" CornerRadius="3" Background="#B610161D">
+                <TextBlock x:Name="BuildLabel" Text="EVE 3724492" Foreground="#B4C0CA" FontSize="11"/>
+            </Border>
+        </Grid>
+        <Grid x:Name="PlayArea" Grid.Row="1" Margin="28,0,28,26" VerticalAlignment="Bottom" RowDefinitions="*,Auto,Auto" ColumnDefinitions="*,Auto" ColumnSpacing="16">
+            <ScrollViewer x:Name="HostPanel" Grid.ColumnSpan="2" VerticalAlignment="Center" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <ItemsControl x:Name="InstallSteps" IsVisible="False" Grid.IsSharedSizeScope="True" Margin="0,0,0,8" AutomationProperties.Name="Install steps">
+                        <ItemsControl.ItemTemplate><DataTemplate x:DataType="local:StepRow" x:CompileBindings="True">
+                            <Border Classes="step" Classes.running="{Binding Running}" Classes.failed="{Binding Failed}" BorderThickness="2,0,0,0" Padding="10,2">
+                                <Grid ColumnSpacing="14">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" SharedSizeGroup="StepName"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" Foreground="#D1DCE5"/>
+                                    <TextBlock Grid.Column="1" Classes="says" Classes.running="{Binding Running}" Classes.failed="{Binding Failed}"
+                                               Text="{Binding Says}" ToolTip.Tip="{Binding Says}" FontSize="13" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
+                                </Grid>
+                            </Border>
+                        </DataTemplate></ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="15" AutomationProperties.LiveSetting="Polite"/>
+                </StackPanel>
+            </ScrollViewer>
             <StackPanel x:Name="JoinPanel" IsVisible="False" Grid.ColumnSpan="2" Margin="0,0,0,6">
                 <TextBlock x:Name="JoinStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
                 <Button x:Name="UseConnectionLink" Content="Use connection details…" Click="ConnectionLinkClick" HorizontalAlignment="Right"

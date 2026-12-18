@@ -24,6 +24,12 @@ public partial class Shell : Window
         }
     }
 
+    // An install's step rows, shown in the order they arrive (always posted, so a clear queued after them comes after them).
+    sealed class StepRowsView(Shell shell) : IProgress<IReadOnlyList<StepRow>>
+    {
+        public void Report(IReadOnlyList<StepRow> rows) => Dispatcher.UIThread.Post(() => shell.ShowSteps(rows));
+    }
+
     readonly LauncherFeed feed = LauncherFeed.Installed();
     readonly CancellationTokenSource lifetime = new();
     Task startupCheck = Task.CompletedTask;
@@ -43,6 +49,9 @@ public partial class Shell : Window
     string worldPath;
     PlayerWorld world;
     readonly IProgress<string> progress;
+    // The install's steps, one row each, under the host status line: shown while an install runs and after one fails.
+    readonly IProgress<IReadOnlyList<StepRow>> stepRows;
+    readonly System.Collections.ObjectModel.ObservableCollection<StepRow> shownSteps = [];
     // Newer commits of Sharper's main found for the host and connect folders, by folder, offered until the player accepts;
     // a check that could not reach GitHub keeps its reason instead.
     readonly Dictionary<string, SharperUpdate> sharperUpdates = new(StringComparer.OrdinalIgnoreCase);
@@ -90,7 +99,9 @@ public partial class Shell : Window
         JoinButton.IsEnabled = PlayerWorld.SupportsLocalPlay;
         if (!PlayerWorld.SupportsLocalPlay) JoinStatus.Text = PlayerWorld.PlatformNotice;
         progress = new StatusProgress(this);
-        world = new PlayerWorld(worldPath, progress);
+        stepRows = new StepRowsView(this);
+        InstallSteps.ItemsSource = shownSteps;
+        world = new PlayerWorld(worldPath, progress, steps: stepRows);
         HostDestination.LostFocus += (_, _) => { SelectHostPreferences(); UpdateSettings(); };
         Deactivated += (_, _) => ConcealPasswords();
         Opened += OnLoaded;
@@ -343,6 +354,7 @@ public partial class Shell : Window
     {
         if (busy) return;
         busy = true;
+        stepRows.Report([]);
         operation = new(TaskCreationOptions.RunContinuationsAsynchronously);
         FolderSelector.IsEnabled = EndpointSelector.IsEnabled = false;
         SettingsPanel.IsEnabled = false;
@@ -366,6 +378,20 @@ public partial class Shell : Window
             operation.TrySetResult();
             operation = null;
         }
+    }
+
+    // Replaces only the rows that changed, so a row's text updates in place while the others stay as they are.
+    void ShowSteps(IReadOnlyList<StepRow> rows)
+    {
+        if (shownSteps.Count != rows.Count || !shownSteps.Select(row => row.Name).SequenceEqual(rows.Select(row => row.Name)))
+        {
+            shownSteps.Clear();
+            foreach (var row in rows) shownSteps.Add(row);
+        }
+        else
+            for (int i = 0; i < rows.Count; i++)
+                if (shownSteps[i] != rows[i]) shownSteps[i] = rows[i];
+        InstallSteps.IsVisible = rows.Count > 0;
     }
 
     void UpdateButtons()
@@ -394,7 +420,7 @@ public partial class Shell : Window
         bool accounts = Navigation.SelectedIndex == 2;
         bool settings = Navigation.SelectedIndex == 3;
         bool install = connect ? !clientReady && joined == null : !hostReady;
-        Artwork.IsVisible = PlayArea.IsVisible = !settings && !accounts;
+        Artwork.IsVisible = Hero.IsVisible = PlayArea.IsVisible = !settings && !accounts;
         AccountsPanel.IsVisible = accounts;
         bool statusBesidePlay = !connect && hostReady && !world.Running;
         Grid.SetRow(HostPanel, statusBesidePlay ? 2 : 0);
@@ -428,7 +454,8 @@ public partial class Shell : Window
             JoinButton.Content = joined != null ? "Launch another client" : clientReady ? "Play" : "Install";
             JoinButton.Classes.Set("sessionAction", joined != null);
         }
-        HostPanel.IsEnabled = SettingsPanel.IsEnabled = AccountsPanel.IsEnabled = !busy && joined == null;
+        // The host status and the install's step rows stay enabled while busy, so a long list scrolls and shows its tips.
+        SettingsPanel.IsEnabled = AccountsPanel.IsEnabled = !busy && joined == null;
         GameButton.IsEnabled = !busy && PlayerWorld.SupportsLocalPlay && joined == null;
         RunningActions.IsEnabled = GameButton.IsEnabled;
         AnotherClient.Content = world.ClientCompletion is { IsCompleted: false } ? "Launch another client" : "Launch client";
@@ -619,7 +646,7 @@ public partial class Shell : Window
     async Task InstallWorldAt(string folder)
     {
         PlayerWorld.InspectFolder(folder);
-        var target = new PlayerWorld(folder, progress);
+        var target = new PlayerWorld(folder, progress, steps: stepRows);
         var mode = CurrentMode();
         bool installDocker = false;
         var docker = await target.DockerStatus(lifetime.Token);
@@ -634,6 +661,8 @@ public partial class Shell : Window
             installDocker = true;
         }
         await target.Prepare(new PrepareOptions(mode, installDocker), lifetime.Token);
+        // The rows of a finished install go; its timing is in the install's log.
+        stepRows.Report([]);
         SaveProfile(worldFile, System.Text.Encoding.UTF8.GetBytes(folder));
         bool switchedWorld = !string.Equals(worldPath, folder, StringComparison.OrdinalIgnoreCase);
         worldPath = folder; world = target;

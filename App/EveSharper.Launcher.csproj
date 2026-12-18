@@ -21,4 +21,6 @@
     <EmbeddedResource Include="client-archive.json" LogicalName="client-archive.json"/>
     <EmbeddedResource Include="Transfer/ThirdPartyNotices.txt" LogicalName="ThirdPartyNotices.txt"/>
   </ItemGroup>
+  <!-- The window checks drive the install's step rows with stand-in steps. -->
+  <ItemGroup><InternalsVisibleTo Include="Preferences.Checks"/></ItemGroup>
 </Project>

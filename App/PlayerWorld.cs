@@ -110,11 +110,13 @@ internal sealed class PlayerWorld
     Exception? clientFailure;
     IDisposable? clientLock;
 
-    public PlayerWorld(string folder, IProgress<string> progress, string? supportZip = null, ICommandRunner? commands = null, DockerEngine? docker = null)
+    // steps: where an install's step rows go (the window's rows); without it they go to progress as lines.
+    internal PlayerWorld(string folder, IProgress<string> progress, string? supportZip = null, ICommandRunner? commands = null, DockerEngine? docker = null,
+        IProgress<IReadOnlyList<StepRow>>? steps = null)
     {
         root = Path.GetFullPath(folder);
-        // While install steps run side by side, the status line shows each one's text; otherwise a line as it is.
-        this.progress = new StepLines(progress);
+        // While install steps run side by side, each one's text goes to its row; otherwise a line as it is.
+        this.progress = new StepLines(progress, steps ?? new StepRowLines(progress));
         this.supportZip = supportZip;
         // What the programs print goes to the install's log; the status line shows the launcher's own step text.
         Log = new ToolLog(root);
@@ -125,7 +127,7 @@ internal sealed class PlayerWorld
     internal ToolLog Log { get; }
 
     // How long each step of the last install from this folder took (Prepare), also of one that failed; null before one.
-    internal IReadOnlyList<StepTime>? LastInstall { get; private set; }
+    internal IReadOnlyList<StepRow>? LastInstall { get; private set; }
 
     internal string Root => root;
     internal string WorldFolder => Path.Combine(root, "world");

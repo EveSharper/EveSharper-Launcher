@@ -3,8 +3,8 @@ using EveSharper.Launcher;
 
 // The first install's real plan (InstallPlan.Prepare) run with stand-in work: steps that do not need each other run side
 // by side, measured with gates (a step holds until the steps it should overlap have finished) and a logical clock; a
-// step that fails stops the others and is the one failure reported; the timing table lists every step; the status line
-// shows each running step's text. Nothing here waits on time: the one deadline only turns a run that would otherwise
+// step that fails stops the others and is the one failure reported; the timing table lists every step; the command line
+// shows each running step's text and each step's state as it starts and ends. Nothing here waits on time: the one deadline only turns a run that would otherwise
 // hang (steps run one after another, or a failure that does not stop the others) into a failed check.
 internal static class InstallRunChecks
 {
@@ -15,7 +15,7 @@ internal static class InstallRunChecks
         await Overlap();
         await FailureStopsTheRest();
         await TimingTable();
-        await StatusLine();
+        await CommandLine();
     }
 
     // Stand-in work: each step records when it started and ended on a logical clock and does what the check gives it.
@@ -61,12 +61,15 @@ internal static class InstallRunChecks
         internal readonly List<string> Shown = [];
         public void Report(string value) { lock (Shown) Shown.Add(value); }
         internal string Last { get { lock (Shown) return Shown[^1]; } }
+        internal bool Has(string line) { lock (Shown) return Shown.Contains(line); }
+        internal string All { get { lock (Shown) return string.Join("\n", Shown); } }
     }
 
     // Runs the plan; a run still going at the hang guard is stopped and named.
     static async Task<InstallRun> Install(Work work, string hang, IProgress<string>? lines = null)
     {
-        var run = new InstallRun(InstallPlan.Prepare(work), new StepLines(lines ?? new Lines()));
+        lines ??= new Lines();
+        var run = new InstallRun(InstallPlan.Prepare(work), new StepLines(lines, new StepRowLines(lines)));
         using var stop = new CancellationTokenSource();
         var running = run.Run(stop.Token);
         if (await Task.WhenAny(running, Task.Delay(HangGuard)) != running)
@@ -120,7 +123,8 @@ internal static class InstallRunChecks
             try { await Task.Delay(Timeout.Infinite, token); }
             catch (OperationCanceledException) { Interlocked.Increment(ref stopped); throw new IOException("The tools build ended early."); }
         };
-        var run = new InstallRun(InstallPlan.Prepare(work), new StepLines(new Lines()));
+        var said = new Lines();
+        var run = new InstallRun(InstallPlan.Prepare(work), new StepLines(said, new StepRowLines(said)));
         using var stop = new CancellationTokenSource();
         var running = run.Run(stop.Token);
         if (await Task.WhenAny(running, Task.Delay(HangGuard)) != running)
@@ -137,11 +141,15 @@ internal static class InstallRunChecks
         if (stopped != 2) throw new Exception($"{stopped} of the 2 steps running beside the failed one were stopped.");
         foreach (string never in new[] { InstallPlan.GameData, InstallPlan.World, InstallPlan.ClientSettings })
             if (work.Ran.ContainsKey(never)) throw new Exception($"{never} started after a step it needs had failed.");
-        var times = run.Times.ToDictionary(time => time.Name, time => time.Outcome);
-        if (times.Count(time => time.Value == StepOutcome.Failed) != 1 || times[InstallPlan.Image] != StepOutcome.Failed)
+        var times = run.Times.ToDictionary(time => time.Name, time => time.State);
+        if (times.Count(time => time.Value == StepState.Failed) != 1 || times[InstallPlan.Image] != StepState.Failed)
             throw new Exception("The timing did not name the image build as the one failed step.");
-        if (times[InstallPlan.Client] != StepOutcome.Stopped || times[InstallPlan.Tools] != StepOutcome.Stopped || times[InstallPlan.World] != StepOutcome.NotStarted)
+        if (times[InstallPlan.Client] != StepState.Stopped || times[InstallPlan.Tools] != StepState.Stopped || times[InstallPlan.World] != StepState.NotStarted)
             throw new Exception("The timing did not show the stopped and the never started steps as such.");
+        // The command line says each step's end: the failed one with its reason, the stopped ones, the ones never started.
+        foreach (string line in new[] { "Sharper's image: failed after 0:00: Building Sharper's image failed.", "EVE client: stopped after 0:00",
+            "Sharper's tools: stopped after 0:00", "World setup: not started" })
+            if (!said.Has(line)) throw new Exception($"The command line did not say \"{line}\":\n" + said.All);
     }
 
     // The timing table has a row for every step of the plan in its order, started or not, with its outcome, then the total.
@@ -152,7 +160,8 @@ internal static class InstallRunChecks
         InstallRun? run = null;
         try
         {
-            run = new InstallRun(InstallPlan.Prepare(work), new StepLines(new Lines()));
+            var lines = new Lines();
+            run = new InstallRun(InstallPlan.Prepare(work), new StepLines(lines, new StepRowLines(lines)));
             await run.Run(CancellationToken.None);
         }
         catch (InvalidDataException) { }
@@ -169,32 +178,31 @@ internal static class InstallRunChecks
             throw new Exception("The timing table does not show each step's outcome:\n" + string.Join("\n", rows));
     }
 
-    // Two steps running show both their texts on one line in the order they started; a step that ends leaves the line,
-    // and a line reported outside any step is shown as it is.
-    static async Task StatusLine()
+    // On the command line, while two steps run their texts share one line in the order the steps started; each step says
+    // when it starts and when it is done, with its time; a line reported outside any step is shown as it is.
+    static async Task CommandLine()
     {
+        var work = new Work();
         var shown = new Lines();
-        var lines = new StepLines(shown);
-        var downloading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var client = lines.Run(InstallPlan.Client, async () =>
+        var lines = new StepLines(shown, new StepRowLines(shown));
+        var clientSaid = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string Sde = "Downloading the static data 0.4 / 0.9 GB", Download = "Downloading EVE client 12.4 / 33.2 GB · 11 MB/s · 31 min left";
+        // The static data download starts first (it needs nothing) and is still running when the client says its line.
+        work.Does[InstallPlan.StaticData] = async _ => { lines.Report(Sde); await clientSaid.Task; };
+        work.Does[InstallPlan.Client] = async _ =>
         {
-            lines.Report("Downloading EVE client 12.4 / 33.2 GB · 11 MB/s · 31 min left");
-            downloading.SetResult();
-            await release.Task;
-        });
-        await downloading.Task;
-        await lines.Run(InstallPlan.Tools, async () =>
-        {
-            await Task.Yield();
-            lines.Report("Building Sharper's tools…");
-            if (shown.Last != "Downloading EVE client 12.4 / 33.2 GB · 11 MB/s · 31 min left — Building Sharper's tools…")
-                throw new Exception("The status line did not show both running steps: " + shown.Last);
-        });
-        if (shown.Last != "Downloading EVE client 12.4 / 33.2 GB · 11 MB/s · 31 min left")
-            throw new Exception("A step that ended stayed on the status line: " + shown.Last);
-        release.SetResult();
-        await client;
+            await work.Started(InstallPlan.StaticData);
+            lines.Report(Download);
+            clientSaid.SetResult();
+            await work.Finished(InstallPlan.StaticData);
+        };
+        var run = new InstallRun(InstallPlan.Prepare(work), lines);
+        var running = run.Run(CancellationToken.None);
+        if (await Task.WhenAny(running, Task.Delay(HangGuard)) != running) throw new Exception("The install with two talking steps did not end.");
+        await running;
+        foreach (string line in new[] { "Static data download: running", Sde, "EVE client: running", Sde + StepRowLines.Between + Download,
+            "Static data download: done in 0:00", "EVE client: done in 0:00", "Client settings: done in 0:00" })
+            if (!shown.Has(line)) throw new Exception($"The command line did not say \"{line}\":\n" + shown.All);
         lines.Report("Ready.");
         if (shown.Last != "Ready.") throw new Exception("A line outside any step was not shown as it is: " + shown.Last);
     }
