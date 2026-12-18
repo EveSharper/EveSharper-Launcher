@@ -221,11 +221,12 @@ internal sealed class PlayerWorld
     // Main's newest commit when it is not the one this folder runs; null when the folder runs another source, has no
     // Sharper installed yet, or main has not moved.
     // For a folder built from a source zip: the newer Sharper source zip the player has since put in the folder (an older
-    // one, such as the zip it was built from, is not offered), else null.
+    // one, such as the zip it was built from, is not offered), else main's newest commit when it is another than the
+    // zip's and dated after it, else null.
     internal async Task<SharperUpdate?> CheckSharperUpdate(CancellationToken token)
     {
         var source = Source;
-        if (source.Zip != null) return await Task.Run(() => ZipUpdate(source), token);
+        if (source.Zip != null) return await Task.Run(() => ZipUpdate(source), token) ?? await MainAfterZip(source, token);
         if (!source.IsMain || InstalledSharper is not { } installed) return null;
         var newest = await SharperSource.Main.Newest(Http, token);
         return newest.Commit == installed.Commit ? null : SharperUpdate.OfMain(installed, newest);
@@ -243,15 +244,27 @@ internal sealed class PlayerWorld
         };
     }
 
+    // Sharper's main for a folder built from a source zip. GitHub's answer is only an offer: a check that fails (no
+    // network, or Sharper's repository still private) offers nothing and reports nothing.
+    async Task<SharperUpdate?> MainAfterZip(SharperSource installed, CancellationToken token)
+    {
+        SharperCommit newest;
+        try { newest = await SharperSource.Main.Newest(Http, token); }
+        catch (Exception) when (!token.IsCancellationRequested) { return null; }
+        return newest.Commit != installed.ZipCommit && newest.Date > installed.ZipMade ? SharperUpdate.OfZipToMain(installed, newest) : null;
+    }
+
     internal Task UpdateSharper(SharperUpdate update, CancellationToken token) =>
         update.Newest is { } newest ? UpdateSharper(newest, token) : UpdateSharper(update.Zip!, token);
 
-    // Updates the folder to a newer commit of Sharper's main the player accepted.
+    // Updates the folder to a newer commit of Sharper's main the player accepted. A folder built from a source zip
+    // follows main from then on.
     internal Task UpdateSharper(SharperCommit newest, CancellationToken token)
     {
-        if (!Source.IsMain) throw new InvalidOperationException("This folder builds " + Source.Describe + "; choose Sharper's main to update it (source set --main).");
-        return Update(SharperSource.Main.At(newest), () => InstalledSharper?.Commit == newest.Commit, () => newest.Save(root),
-            "main at " + newest.Describe, token);
+        if (!Source.IsMain && Source.Zip == null)
+            throw new InvalidOperationException("This folder builds " + Source.Describe + "; choose Sharper's main to update it (source set --main).");
+        return Update(SharperSource.Main.At(newest), () => Source.IsMain && InstalledSharper?.Commit == newest.Commit,
+            () => { newest.Save(root); SharperSource.Main.Save(root); }, "main at " + newest.Describe, token);
     }
 
     // Updates a folder built from a source zip to the other Sharper source zip the player put in it and accepted.
@@ -262,35 +275,128 @@ internal sealed class PlayerWorld
         return Update(next, () => Source.ZipSha256 == zip.Sha256, () => next.Save(root), next.Describe, token);
     }
 
-    // The source, the tools and, for a world set up here, its image are all built beside the installed ones first, and
-    // replace them only once every build has passed, so a failed update keeps the working version; then record names it.
     async Task Update(SharperSource next, Func<bool> installed, Action record, string describe, CancellationToken token)
     {
         Claim(root);
         using var operation = Lock();
         if (installed()) return;
-        bool hosted = Env != null;
-        if (hosted)
-        {
-            await docker.Ensure(false, token);
-            if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before updating Sharper.");
-        }
-        string staging = Path.Combine(root, UpdateFolder);
+        await UpdateHeld(await StoppedWorld("updating Sharper", token), next, record, describe, copyFirst: true, token);
+    }
+
+    // The world's sharper.env once its world is stopped (Docker started when needed); null for a folder hosting no world.
+    async Task<SharperEnv?> StoppedWorld(string before, CancellationToken token)
+    {
+        if (Env is not { } env) return null;
+        await docker.Ensure(false, token);
+        if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before " + before + ".");
+        return env;
+    }
+
+    // The steps of the last update (or restore) of Sharper from this folder, also of one that failed; null before one.
+    internal IReadOnlyList<StepRow>? LastUpdate { get; private set; }
+
+    // An update's steps, one row each with its time like the install's: the world copy (copyFirst, for a world with a
+    // database), the source, the tools and, for a world set up here, its image. The source, the tools and the image are
+    // built beside the installed ones and replace them only once every step has passed, so a failed update keeps the
+    // working version and a failed world copy stops the update before anything is replaced; then record names the new
+    // version. Callers hold the folder's lock and pass the stopped world's sharper.env (StoppedWorld).
+    async Task UpdateHeld(SharperEnv? env, SharperSource next, Action record, string describe, bool copyFirst, CancellationToken token)
+    {
+        string? database = copyFirst && env != null ? WorldCopy.Database(WorldFolder) : null;
+        string staging = Path.Combine(root, UpdateFolder), tools = Path.Combine(staging, NativeTools.Folder);
         if (Directory.Exists(staging)) Directory.Delete(staging, true);
+        string? source = null;
+        var steps = new List<InstallStep>();
+        if (database != null) steps.Add(new(InstallPlan.WorldCopy, [], stepToken => CopyWorld(env!, database, stepToken)));
+        steps.Add(new(InstallPlan.Source, [], async stepToken => source = await next.Fetch(staging, Http, progress, stepToken)));
+        steps.Add(new(InstallPlan.Tools, [InstallPlan.Source], async stepToken =>
+        {
+            await EnsureSupport(stepToken);
+            await EnsureSdk(stepToken);
+            await NativeTools.Build(commands, SdkDotnet, source!, next.Identity, tools, progress, stepToken);
+        }));
+        if (env != null)
+            steps.Add(new(InstallPlan.Image, [InstallPlan.Tools], stepToken => BuildImageFrom(new ComposeStack(docker.Cli, source!, WorldFolder), stepToken)));
+        var run = new InstallRun(steps, progress);
         try
         {
             progress.Report("Updating Sharper to " + describe + "…");
-            string source = await next.Fetch(staging, Http, progress, token);
-            await EnsureSupport(token);
-            await EnsureSdk(token);
-            string tools = Path.Combine(staging, NativeTools.Folder);
-            await NativeTools.Build(commands, SdkDotnet, source, next.Identity, tools, progress, token);
-            if (hosted) await BuildImageFrom(new ComposeStack(docker.Cli, source, WorldFolder), token);
-            ReplaceFolders((source, Path.Combine(root, SharperSource.FetchedFolder)), (tools, Path.Combine(root, NativeTools.Folder)));
+            try { await run.Run(token); }
+            finally
+            {
+                LastUpdate = run.Times;
+                Log.Write($"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} Sharper update timing ({describe})");
+                foreach (string row in InstallRun.Table(LastUpdate)) Log.Write(row);
+            }
+            ReplaceFolders((source!, Path.Combine(root, SharperSource.FetchedFolder)), (tools, Path.Combine(root, NativeTools.Folder)));
             record();
             progress.Report("Sharper updated to " + describe + ".");
         }
         finally { if (Directory.Exists(staging)) Directory.Delete(staging, true); }
+    }
+
+    // The world copy an update takes first: the world's database is started for it and stopped again (the world is stopped).
+    async Task CopyWorld(SharperEnv env, string database, CancellationToken token)
+    {
+        var stack = Stack;
+        try
+        {
+            progress.Report("Starting the world's database…");
+            await commands.Checked(stack.StartDatabase(env), "Starting the world's database", token);
+            var source = Source;
+            SharperCommit? commit = source.IsMain ? InstalledSharper : null;
+            string description = source.IsMain ? "Sharper's main" + (commit is { } at ? " at commit " + at.Describe : "") : source.Describe;
+            await new WorldCopy(commands, docker.Cli, stack, env, progress).Take(database, source, commit, description, token);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            throw new IOException("The world could not be copied, so Sharper was not updated and nothing was replaced. " + error.Message, error);
+        }
+        finally { await commands.Run(stack.StopDatabase(env), CancellationToken.None); }
+    }
+
+    // The world copy the last accepted update took; null before one.
+    internal WorldCopyRecord? LastCopy => WorldCopy.Read(WorldFolder);
+
+    // Puts back the world copy the last accepted update took: reinstalls the Sharper the world ran then (its commit of
+    // main, or its source zip, which must still be in the folder as it was), restores the copy into a new database,
+    // points player.store at it, then drops the database it replaces. Returns the copy.
+    internal async Task<WorldCopyRecord> RestoreCopy(CancellationToken token)
+    {
+        Claim(root);
+        using var operation = Lock();
+        var copy = LastCopy ?? throw new InvalidOperationException("This folder holds no world copy. One is taken each time you accept a Sharper update.");
+        if (Env == null) throw new InvalidOperationException("This folder hosts no world to restore the copy into. Set up the world first (world setup).");
+        var copied = copy.SharperSource;
+        SharperSource next;
+        Func<bool> installed;
+        Action record;
+        if (copied.IsMain)
+        {
+            var commit = copy.Commit ?? throw new InvalidDataException("The world copy names Sharper's main without its commit, so its Sharper cannot be installed again.");
+            next = SharperSource.Main.At(commit);
+            installed = () => Source.IsMain && InstalledSharper?.Commit == commit.Commit;
+            record = () => { commit.Save(root); SharperSource.Main.Save(root); };
+        }
+        else
+        {
+            if (copied.Zip is { } zip && (!File.Exists(zip) || SharperZip.Sha256Of(zip) != copied.ZipSha256))
+                throw new FileNotFoundException($"The world copy was taken with {copy.Description}, and that zip is no longer in this folder as it was ({zip}). " +
+                    "Put it back, then restore again. Nothing was changed.");
+            next = copied;
+            installed = () => Source == copied;
+            record = () => copied.Save(root);
+        }
+        var env = (await StoppedWorld("restoring its copy", token))!;
+        if (!installed()) await UpdateHeld(env, next, record, copy.Description, copyFirst: false, token);
+        var stack = Stack;
+        progress.Report("Starting the world's database…");
+        await commands.Checked(stack.StartDatabase(env), "Starting the world's database", token);
+        try { await new WorldCopy(commands, docker.Cli, stack, env, progress).Put(copy, token); }
+        finally { await commands.Run(stack.StopDatabase(env), CancellationToken.None); }
+        progress.Report("Restored the world copy from " + copy.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) +
+            ", with " + copy.Description + ".");
+        return copy;
     }
 
     // Where an update builds before it replaces the installed source and tools.
@@ -298,7 +404,7 @@ internal sealed class PlayerWorld
 
     // Puts each prepared folder in place of its target: the targets move aside first, and when one move fails every
     // folder goes back where it was.
-    static void ReplaceFolders(params (string Next, string Target)[] moves)
+    internal static void ReplaceFolders(params (string Next, string Target)[] moves)
     {
         var undo = new Stack<Action>();
         var old = new List<string>();
@@ -1331,7 +1437,8 @@ internal sealed class PlayerWorld
             if (LauncherFolder is not { } folder) return null;
             folder = Path.GetFullPath(folder);
             if (SharperZip.In(folder).Length == 0) return null;
-            if (SetupRemoval.Claimed(folder)) return SharperSource.Load(folder).Zip != null ? folder : null;
+            // An installation built from a zip there, also once it follows Sharper's main (an accepted update to main).
+            if (SetupRemoval.Claimed(folder)) return SharperSource.Load(folder) is { Zip: not null } or { IsMain: true } ? folder : null;
             return OtherFiles(folder).Length == 0 ? folder : null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { return null; }

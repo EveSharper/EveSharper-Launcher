@@ -18,8 +18,9 @@ internal static class Cli
                                     Sharper's main (the default): the commit this folder runs, checked after download
                                     a Sharper source zip (GitHub's Download ZIP) in a new install folder is built instead
           source update [--apply]           show whether Sharper's main has moved past this folder's commit, or whether a
-                                    folder built from a source zip now holds another one; --apply rebuilds the tools
-                                    (and a hosted world's image) from it
+                                    folder built from a source zip now holds another one or main has a newer commit;
+                                    --apply copies a hosted world's database first, then rebuilds the tools (and the
+                                    world's image) from it; a zip folder that takes main follows main from then on
           source set --github <owner/repo[@ref]> --unreviewed | set --folder <path> --unreviewed
                                     build your own choice of Sharper instead, not Sharper's main
           image build
@@ -32,6 +33,8 @@ internal static class Cli
                                     it is once Sharper checks it; removing the client later only forgets it
           world setup [world options] | start | stop | status | logs [--lines <n>]
           world remove [--data] --confirm REMOVE
+          world restore --confirm RESTORE   put back the copy of the world an accepted Sharper update took first, with
+                                    the Sharper it ran then; the world's newer database is dropped
           account list | create <login> | import <login> <snapshot.json>
                                     create reads the password from EVESHARPER_EVE_PASSWORD
           play [-- <client arguments>]
@@ -140,9 +143,9 @@ internal static class Cli
             if (rest.Count != 0) throw new UsageException("Unexpected argument: " + rest[0]);
         }
 
-        internal void Confirm()
+        internal void Confirm(string word = "REMOVE", string why = "Removal deletes files")
         {
-            if (Value("--confirm") != "REMOVE") throw new UsageException("Removal deletes files; add --confirm REMOVE.");
+            if (Value("--confirm") != word) throw new UsageException($"{why}; add --confirm {word}.");
         }
 
         internal WorldMode Mode()
@@ -308,7 +311,7 @@ internal static class Cli
                     default: options.End(); await world.RevokeClient(token); break;
                 }
                 return 0;
-            case "world": return await WorldCommand(world, Sub("setup", "start", "stop", "status", "logs", "remove"), options, token);
+            case "world": return await WorldCommand(world, Sub("setup", "start", "stop", "status", "logs", "remove", "restore"), options, token);
             case "account": return await AccountCommand(world, Sub("list", "create", "import"), options, token);
             case "play":
             {
@@ -386,6 +389,18 @@ internal static class Cli
                 if (world.Env is { } env) Console.WriteLine(env.Mode == "remote" ? "Players connect with " + env.Connection : "Published on " + env.Bind);
                 var shown = world.Shown;
                 Console.WriteLine("Sharper: " + (shown.IsMain ? world.InstalledSharper is { } installed ? "main at " + installed.Describe : "not installed" : shown.Describe));
+                if (world.LastCopy is { } copy)
+                    Console.WriteLine("World copy: taken " + copy.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) +
+                        " before a Sharper update, with " + copy.Description + "; world restore --confirm RESTORE puts it back.");
+                return 0;
+            }
+            case "restore":
+            {
+                options.Confirm("RESTORE", "Restoring replaces the world's database with its copy");
+                options.End();
+                var copy = await world.RestoreCopy(token);
+                Console.WriteLine("World restored from its copy of " + copy.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) +
+                    ", running " + copy.Description + ".");
                 return 0;
             }
             case "logs":

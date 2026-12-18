@@ -34,10 +34,12 @@ internal sealed record SharperCommit(string Commit, string Tree, DateTimeOffset?
 
 // Another Sharper than the one an install folder runs, offered to the player; nothing changes until they accept: a newer
 // commit of Sharper's main (Newest) for a folder that runs main, or another source zip the player put in a folder built
-// from one (Zip). Installed says what the folder runs.
-internal sealed record SharperUpdate(string Installed, SharperCommit? Newest, SharperZip? Zip)
+// from one (Zip). A folder built from a source zip is also offered main's newer commit (FromZip), and follows main once
+// the player accepts it. Installed says what the folder runs.
+internal sealed record SharperUpdate(string Installed, SharperCommit? Newest, SharperZip? Zip, bool FromZip = false)
 {
     internal static SharperUpdate OfMain(SharperCommit installed, SharperCommit newest) => new("Sharper's main at commit " + installed.Describe, newest, null);
+    internal static SharperUpdate OfZipToMain(SharperSource installed, SharperCommit newest) => new(installed.Describe, newest, null, FromZip: true);
 
     internal string Offered => Newest is { } newest ? "Sharper's main at commit " + newest.Describe : SharperSource.FromZip(Zip!).Describe;
 }

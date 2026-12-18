@@ -18,7 +18,8 @@ internal static partial class HostingChecks
         public Task<CommandResult> Run(Command command, CancellationToken token, Action<string>? line = null, Action<int>? started = null,
             Action<string>? error = null)
         {
-            Ran.Add(command);
+            // An update's steps run side by side, each with its own commands.
+            lock (Ran) Ran.Add(command);
             return Task.FromResult(reply(command));
         }
         public void Launch(Command command) => Launched.Add(command);
@@ -1167,6 +1168,7 @@ internal static partial class HostingChecks
         if (OperatingSystem.IsWindows()) await RemovalRevokes(Path.Combine(root, "revoke"), source);
         if (OperatingSystem.IsWindows()) await ToolsFollowSource(Path.Combine(root, "follow"), source);
         if (OperatingSystem.IsWindows()) await FollowsMain(Path.Combine(root, "main"));
+        if (OperatingSystem.IsWindows()) await UpdateCopiesWorld(Path.Combine(root, "update-copy"));
         if (OperatingSystem.IsWindows()) await SourceZip(Path.Combine(root, "zip"));
         if (OperatingSystem.IsWindows()) await ExistingClient(Path.Combine(root, "existing-client"));
         if (OperatingSystem.IsWindows()) await StatusAndDisk(Path.Combine(root, "status-and-disk"));
@@ -1352,6 +1354,240 @@ internal static partial class HostingChecks
             runner.Ran[image].Arguments[2].StartsWith(Path.Combine(install, PlayerWorld.UpdateFolder), StringComparison.OrdinalIgnoreCase),
             "An accepted update rebuilds the tools and the world's image at main's newest commit and records it.");
         Check(await world.CheckSharperUpdate(default) == null, "No update is offered once the folder runs main's newest commit.");
+    }
+
+    // An accepted update of a hosted world, against fakes: the world's database is copied (pg_dump) into world/before-update
+    // before anything is replaced, a failed copy stops the update and replaces nothing, and only the latest copy is kept;
+    // world restore installs the copy's Sharper again, restores into a new database, points player.store at it and only
+    // then drops the database it replaced, and refuses with a plain reason when the copy's source zip is gone. A folder
+    // built from a source zip is offered main's newer commit, follows main once the player accepts it, and a GitHub check
+    // that fails offers nothing and says nothing.
+    [SupportedOSPlatform("windows")]
+    internal static async Task UpdateCopiesWorld(string root)
+    {
+        const string compose = "services:\n  db:\n    image: postgres:17\n  sharper:\n    build: .\n", project = "sharper-throwaway-checks";
+        byte[] Archive(string top, string version, DateTimeOffset time, string? comment = null) =>
+            GitHubZip(top, comment, time, [.. Tree.Select(f => (f, f == "compose.yaml" ? compose : f, 0)), (version, "", 0)]);
+        var archives = new Dictionary<string, byte[]>();
+        string scratch = Directory.CreateDirectory(Path.Combine(root, "archives")).FullName;
+        // Publishes a commit of main whose tree holds a compose.yaml naming the database image and one file naming its version.
+        SharperCommit Commit(char id, string version, int day)
+        {
+            string commit = new(id, 40), zip = Path.Combine(scratch, "tree.zip");
+            var date = new DateTimeOffset(2026, 12, day, 9, 0, 0, TimeSpan.Zero);
+            archives[commit] = Archive($"EveSharper-{commit[..7]}", version, date);
+            File.WriteAllBytes(zip, archives[commit]);
+            string tree = SharperSource.TreeOf(zip);
+            File.Delete(zip);
+            return new(commit, tree, date);
+        }
+        SharperCommit main = Commit('4', "VERSION-1", 16);
+        bool githubDown = false, githubPrivate = false, dumpFails = false;
+        var github = new Archives(uri =>
+        {
+            if (githubDown) throw new HttpRequestException("No such host is known. (api.github.com:443)");
+            if (uri.Host == "api.github.com" && uri.AbsolutePath == "/repos/rrfarmer/EveSharper/commits/main" && !githubPrivate)
+                return new(HttpStatusCode.OK) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new {
+                    sha = main.Commit, commit = new { tree = new { sha = main.Tree }, committer = new { date = main.Date } } })) };
+            if (uri.Host == "codeload.github.com" && archives.TryGetValue(uri.Segments[^1], out var zip))
+                return new(HttpStatusCode.OK) { Content = new ByteArrayContent(zip) };
+            return new(HttpStatusCode.NotFound);
+        });
+        // What the fakes saw, in order: tools builds, database commands and their SQL, and the database start and stop.
+        var events = new List<string>();
+        void Saw(string what) { lock (events) events.Add(what); }
+        Command? dumpCommand = null;
+        string? sourceAtDump = null, storeAtDrop = null, restoring = null;
+        int dumps = 0;
+        string StoreOf(string install) => Path.Combine(install, "world", "player.store");
+        var runner = new FakeRunner(command =>
+        {
+            var arguments = command.Arguments.ToList();
+            if (arguments.FirstOrDefault() == "publish")
+            {
+                string tree = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(arguments[1])!, "..", ".."));
+                string to = arguments[arguments.IndexOf("-o") + 1];
+                Directory.CreateDirectory(to);
+                File.WriteAllText(Path.Combine(to, "EveSharper.Tools.dll"), Path.GetFileName(Directory.GetFiles(tree, "VERSION-*").Single()));
+                Saw("publish");
+                return Ok;
+            }
+            if (Is(command, "run") && arguments.Contains("pg_dump"))
+            {
+                string mount = arguments[arguments.IndexOf("--mount") + 1];
+                string folder = mount.Split(',').Single(part => part.StartsWith("source=", StringComparison.Ordinal))["source=".Length..];
+                string install = Path.GetDirectoryName(Path.GetDirectoryName(folder))!;
+                dumpCommand = command;
+                sourceAtDump = SharperSource.BuiltFrom(Path.Combine(install, SharperSource.FetchedFolder));
+                Saw("pg_dump");
+                if (dumpFails) return new(1, "pg_dump: error: connection to server at \"db\" failed");
+                File.WriteAllText(Path.Combine(folder, WorldCopy.DumpFile), "dump " + ++dumps);
+                return Ok;
+            }
+            if (Is(command, "run") && arguments.Contains("pg_restore")) { Saw("pg_restore " + arguments[arguments.IndexOf("-d") + 1]); return Ok; }
+            if (Is(command, "run") && arguments.Contains("psql"))
+            {
+                string sql = arguments[arguments.IndexOf("-c") + 1];
+                Saw(sql);
+                // The database player.store names when a restore drops a database.
+                if (sql.StartsWith("DROP DATABASE", StringComparison.Ordinal) && restoring != null) storeAtDrop = File.ReadAllLines(StoreOf(restoring))[1];
+                return Ok;
+            }
+            if (Is(command, "compose") && arguments.Contains("ps")) return new(0, "");
+            if (Is(command, "compose") && arguments.Contains("up") && arguments.Contains("db")) Saw("db up");
+            if (Is(command, "compose") && arguments.Contains("stop") && arguments.Contains("db")) Saw("db stop");
+            if (Is(command, "compose") && arguments.Contains("build")) { Saw("image"); return Ok; }
+            return DockerReplies()(command);
+        });
+        static string Sha256(string file) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file))).ToLowerInvariant();
+        // A world set up in the install: its sharper.env (its own Compose project) and a store naming its database.
+        string Hosted(string install)
+        {
+            string database = "es_" + Guid.NewGuid().ToString("N");
+            WriteEnv(Path.Combine(install, "world"), "local", project);
+            File.WriteAllText(StoreOf(install), "Host=db\n" + database + "\n");
+            return database;
+        }
+
+        // ----- A world hosted on Sharper's main -----
+        string install = Path.Combine(root, "main"), worldFolder = Path.Combine(install, "world"), copyFolder = WorldCopy.In(worldFolder);
+        string fetched = Path.Combine(install, SharperSource.FetchedFolder), tools = Path.Combine(install, NativeTools.Folder);
+        FakeInstall(install);
+        Directory.Delete(tools, true);
+        File.Delete(Path.Combine(install, SharperCommit.File));
+        var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner))
+            { SdkArchive = FakeSdk(install), Http = new HttpClient(github), RegistryRetry = TimeSpan.Zero };
+        bool Runs(PlayerWorld target, string folder, SharperSource source, string version) => target.Source == (source.Tree != null ? SharperSource.Main : source) &&
+            (source.Tree == null || target.InstalledSharper?.Commit == source.Ref) &&
+            File.Exists(Path.Combine(folder, SharperSource.FetchedFolder, version)) &&
+            SharperSource.BuiltFrom(Path.Combine(folder, NativeTools.Folder)) == source.Identity &&
+            File.ReadAllText(Path.Combine(folder, NativeTools.Folder, "EveSharper.Tools.dll")) == version &&
+            !Directory.Exists(Path.Combine(folder, PlayerWorld.UpdateFolder)) && !Directory.GetDirectories(folder).Any(d => d.Contains(".old-", StringComparison.Ordinal));
+        string[] CopyFolders(string target) => Directory.GetDirectories(target, WorldCopy.Folder + "*");
+        await world.BuildTools(default);
+        var first = main;
+        string database = Hosted(install);
+        Check(Runs(world, install, SharperSource.Main.At(first), "VERSION-1") && world.LastCopy == null, "The hosted world runs main's first commit and holds no copy yet.");
+
+        // A copy that fails stops the update before anything is replaced, with a plain reason.
+        var second = main = Commit('5', "VERSION-2", 17);
+        dumpFails = true;
+        await Throws<IOException>(() => world.UpdateSharper(second, default), "An update whose world copy fails is refused.", "The world could not be copied, so Sharper was not updated");
+        Check(Runs(world, install, SharperSource.Main.At(first), "VERSION-1") && CopyFolders(worldFolder).Length == 0 && events.Contains("pg_dump") &&
+            world.LastUpdate!.Single(row => row.Name == InstallPlan.WorldCopy).Failed,
+            "A failed world copy stops the update and replaces nothing: the installed commit, its source and tools stay, and no copy is left.");
+
+        // An accepted update copies the world's own database on its own Compose network first, then replaces the source.
+        dumpFails = false;
+        events.Clear();
+        await world.UpdateSharper(second, default);
+        var copy = world.LastCopy;
+        Check(Runs(world, install, SharperSource.Main.At(second), "VERSION-2") && sourceAtDump == SharperSource.Main.At(first).Identity &&
+            copy is { SharperSource.IsMain: true } && copy.Commit == first && copy.Description == "Sharper's main at commit " + first.Describe &&
+            copy.Sha256 == Sha256(Path.Combine(copyFolder, WorldCopy.DumpFile)) && File.ReadAllText(Path.Combine(copyFolder, WorldCopy.DumpFile)) == "dump 1",
+            "The world's database is copied while the installed source is still in place, recording the Sharper it ran and the dump's SHA-256.");
+        var dump = dumpCommand!.Arguments.ToList();
+        Check(dump[dump.IndexOf("--network") + 1] == project + "_default" && dump.Contains("postgres:17") && dump.Contains("--pull") &&
+            dump.SkipWhile(a => a != "pg_dump").SequenceEqual(["pg_dump", "-h", "db", "-U", "evesharper", "-d", database, "-Fc", "-f", "/copy/" + WorldCopy.DumpFile]) &&
+            dumpCommand.Environment["PGPASSWORD"] == "secret" && !dump.Contains("secret"),
+            "The copy dumps the database player.store names, on the network of the project sharper.env names, the password only in the environment.");
+        Check(events.IndexOf("db up") < events.IndexOf("pg_dump") && events.IndexOf("pg_dump") < events.LastIndexOf("db stop") &&
+            world.LastUpdate!.Select(row => row.Name).SequenceEqual([InstallPlan.WorldCopy, InstallPlan.Source, InstallPlan.Tools, InstallPlan.Image]) &&
+            world.LastUpdate!.All(row => row.State == StepState.Done && row.Start != null),
+            "The update starts the stopped world's database for the copy and stops it after, and shows its steps as rows with their times.");
+        Check(PrivateAccess.IsPrivate(copyFolder, own: true), "Only this user can open the world copy.");
+
+        // Only the latest copy is kept, and a later copy that fails keeps it as it was.
+        Directory.CreateDirectory(Path.Combine(worldFolder, WorldCopy.Folder + ".new-left-by-a-stopped-copy"));
+        var third = main = Commit('6', "VERSION-3", 18);
+        await world.UpdateSharper(third, default);
+        Check(world.LastCopy!.Commit == second && File.ReadAllText(Path.Combine(copyFolder, WorldCopy.DumpFile)) == "dump 2" &&
+            CopyFolders(worldFolder).SequenceEqual([copyFolder]), "Only the latest copy is kept: the one taken before the last update, and no staging folder.");
+        var kept = world.LastCopy;
+        main = Commit('7', "VERSION-4", 19);
+        dumpFails = true;
+        await Throws<IOException>(() => world.UpdateSharper(main, default), "A later update whose copy fails is refused.", "could not be copied");
+        dumpFails = false;
+        Check(world.LastCopy == kept && kept!.Sha256 == Sha256(Path.Combine(copyFolder, WorldCopy.DumpFile)) && CopyFolders(worldFolder).SequenceEqual([copyFolder]) &&
+            Runs(world, install, SharperSource.Main.At(third), "VERSION-3"), "A failed copy keeps the last copy as it was.");
+
+        // Restore: the copy's Sharper first, then a new database, then player.store names it, then the old one goes.
+        events.Clear();
+        restoring = install;
+        await world.RestoreCopy(default);
+        string restored = File.ReadAllLines(StoreOf(install))[1];
+        int reinstall = events.IndexOf("publish"), create = events.IndexOf($"CREATE DATABASE {restored}"), into = events.IndexOf("pg_restore " + restored),
+            drop = events.IndexOf($"DROP DATABASE IF EXISTS {database} WITH (FORCE)");
+        Check(reinstall >= 0 && reinstall < create && create < into && into < drop && storeAtDrop == restored && restored != database &&
+            restored.StartsWith("es_", StringComparison.Ordinal) && Runs(world, install, SharperSource.Main.At(second), "VERSION-2") && !events.Contains("pg_dump") &&
+            world.LastCopy == kept, "world restore installs the copy's Sharper again, restores into a new database, points player.store at it, then drops the old database.");
+
+        // ----- A world hosted from a source zip -----
+        string zipInstall = Path.Combine(root, "zip"), zipWorldFolder = Path.Combine(zipInstall, "world");
+        FakeInstall(zipInstall);
+        Directory.Delete(Path.Combine(zipInstall, NativeTools.Folder), true);
+        File.Delete(Path.Combine(zipInstall, SharperCommit.File));
+        var made = new DateTimeOffset(2026, 12, 20, 7, 0, 0, TimeSpan.Zero);
+        string zipCommit = new('8', 40), zip = Path.Combine(zipInstall, "EveSharper-main.zip");
+        File.WriteAllBytes(zip, Archive("EveSharper-main", "VERSION-Z", made, zipCommit));
+        var zipWorld = new PlayerWorld(zipInstall, new Progress<string>(), null, runner, Engine(runner))
+            { SdkArchive = FakeSdk(zipInstall), Http = new HttpClient(github), RegistryRetry = TimeSpan.Zero };
+        await zipWorld.BuildTools(default);
+        var zipSource = zipWorld.Source;
+        string zipDatabase = Hosted(zipInstall);
+        Check(zipSource.Zip == zip && Runs(zipWorld, zipInstall, zipSource, "VERSION-Z"), "The second install builds from its source zip.");
+
+        // GitHub that cannot be reached, or Sharper's repository still private, offers nothing and reports nothing.
+        main = Commit('9', "VERSION-M9", 21);
+        githubDown = true;
+        Check(await zipWorld.CheckSharperUpdate(default) == null, "A zip install whose GitHub check cannot reach GitHub is offered nothing, without an error.");
+        githubDown = false;
+        githubPrivate = true;
+        Check(await zipWorld.CheckSharperUpdate(default) == null, "A zip install whose GitHub check finds no public main is offered nothing, without an error.");
+        githubPrivate = false;
+
+        // Main is offered only when its newest commit is another than the zip's and dated after it; a newer zip is preferred.
+        var newest = main;
+        main = Commit('8', "VERSION-M8", 21);
+        Check(await zipWorld.CheckSharperUpdate(default) == null, "Main at the zip's own commit is not offered.");
+        main = Commit('3', "VERSION-M3", 19);
+        Check(await zipWorld.CheckSharperUpdate(default) == null, "Main's commit from before the zip is not offered.");
+        main = newest;
+        var offer = await zipWorld.CheckSharperUpdate(default);
+        Check(offer is { FromZip: true, Zip: null } && offer.Newest == newest && offer.Installed == zipSource.Describe &&
+            offer.Offered == "Sharper's main at commit " + newest.Describe, "A zip install is offered main's newer commit, naming the zip it runs.");
+        string newerZip = Path.Combine(zipInstall, "EveSharper-main (1).zip");
+        File.WriteAllBytes(newerZip, Archive("EveSharper-main", "VERSION-Z2", made.AddDays(1), new string('c', 40)));
+        Check(await zipWorld.CheckSharperUpdate(default) is { Zip.File: var offeredZip, Newest: null } && offeredZip == newerZip,
+            "A newer zip in the folder is offered before main.");
+        File.Delete(newerZip);
+
+        // Accepting main copies the world first, then switches the folder to main, and later checks follow main.
+        await zipWorld.UpdateSharper(offer!, default);
+        var zipCopy = zipWorld.LastCopy;
+        Check(Runs(zipWorld, zipInstall, SharperSource.Main.At(newest), "VERSION-M9") && zipCopy is { Commit: null } && zipCopy.SharperSource == zipSource &&
+            zipCopy.Description == zipSource.Describe, "Accepting main switches the zip install to main at that commit, after copying the world with the zip's Sharper.");
+        Check(await zipWorld.CheckSharperUpdate(default) == null, "Once it follows main, the folder is offered nothing while main stays at its commit.");
+        var moved = main = Commit('b', "VERSION-MB", 22);
+        Check(await zipWorld.CheckSharperUpdate(default) == SharperUpdate.OfMain(newest, moved), "Once it follows main, a moved main is offered as for any main install.");
+        main = newest;
+        Environment.SetEnvironmentVariable("EVESHARPER_LAUNCHER_FOLDER", zipInstall);
+        try { Check(PlayerWorld.ZipFolder() == zipInstall, "The launcher's folder stays the default install folder once its zip install follows main."); }
+        finally { Environment.SetEnvironmentVariable("EVESHARPER_LAUNCHER_FOLDER", null); }
+
+        // Restoring a copy taken with a zip needs that zip in the folder as it was; without it nothing changes.
+        string away = Path.Combine(scratch, "EveSharper-main.zip");
+        File.Move(zip, away);
+        events.Clear();
+        await Throws<FileNotFoundException>(() => zipWorld.RestoreCopy(default), "Restoring without the copy's zip is refused.", "that zip is no longer in this folder");
+        Check(events.Count == 0 && File.ReadAllLines(StoreOf(zipInstall))[1] == zipDatabase && Runs(zipWorld, zipInstall, SharperSource.Main.At(newest), "VERSION-M9"),
+            "A restore refused for its missing zip changes nothing: no build, no database command, the store and the installed Sharper as they were.");
+        File.Move(away, zip);
+        restoring = zipInstall;
+        await zipWorld.RestoreCopy(default);
+        Check(Runs(zipWorld, zipInstall, zipSource, "VERSION-Z") && File.ReadAllLines(StoreOf(zipInstall))[1] is var back && back != zipDatabase &&
+            storeAtDrop == back && events.Contains($"DROP DATABASE IF EXISTS {zipDatabase} WITH (FORCE)"),
+            "With its zip back, the restore builds from that zip again and puts the copy into a new database.");
     }
 
     // A small SDK archive in the install's downloads, pinned like the real one.

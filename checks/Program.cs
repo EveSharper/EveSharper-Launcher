@@ -57,6 +57,34 @@ if (args is ["live-download", var liveFolder, var liveConnections, var liveSecon
         string.Join(", ", perServer.OrderBy(server => server.Key).Select(server => Numbers.Text($"{server.Key} {server.Value / 1e6:F0} MB"))) + ".");
     return;
 }
+// Takes and restores a world copy with the launcher's own commands against a real PostgreSQL: live-world-copy <world
+// folder> <source folder>. The world folder holds sharper.env (its Compose project and database password) and
+// player.store (its database on line 2), the source folder a compose.yaml naming the database image, and a container of
+// that image answers as db on the project's network. The copy stays in the world folder's before-update.
+if (args is ["live-world-copy", var liveWorld, var liveSource])
+{
+    var env = SharperEnv.Read(liveWorld) ?? throw new Exception("No sharper.env in " + liveWorld);
+    var copy = new WorldCopy(SystemCommands.Instance, "docker", new ComposeStack("docker", liveSource, liveWorld), env, new HostingChecks.SyncProgress([]));
+    string old = WorldCopy.Database(liveWorld) ?? throw new Exception("No player.store in " + liveWorld);
+    var taken = await copy.Take(old, SharperSource.Main, null, "a throwaway live proof", default);
+    Console.WriteLine($"Copied {old} into {WorldCopy.In(liveWorld)}: {new FileInfo(Path.Combine(WorldCopy.In(liveWorld), WorldCopy.DumpFile)).Length} bytes, SHA-256 {taken.Sha256}.");
+    string fresh = await copy.Put(taken, default);
+    Console.WriteLine($"Restored the copy into {fresh}; player.store now names {File.ReadAllLines(Path.Combine(liveWorld, "player.store"))[1]}.");
+    return;
+}
+// Runs only the hosting checks: hosting; only the update's world copy and restore checks: world-copy.
+if (args is ["hosting" or "world-copy"])
+{
+    var only = Directory.CreateTempSubdirectory("evesharper-hosting-checks-");
+    try
+    {
+        if (args[0] == "hosting") await HostingChecks.Run(only.FullName);
+        else if (OperatingSystem.IsWindows()) await HostingChecks.UpdateCopiesWorld(only.FullName);
+    }
+    finally { only.Delete(recursive: true); }
+    Console.WriteLine(args[0] == "hosting" ? "Passed hosting checks." : "Passed world copy and restore checks.");
+    return;
+}
 // Runs only the install step checks: install-run.
 if (args is ["install-run"])
 {

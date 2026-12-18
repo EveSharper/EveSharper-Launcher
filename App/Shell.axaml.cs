@@ -195,7 +195,8 @@ public partial class Shell : Window
         catch (Exception ex) { SharperInstalled.Text = ex.Message; }
         sharperUpdates.TryGetValue(folder, out var update);
         SharperOffer.IsVisible = update != null || sharperCheckFailures.ContainsKey(folder);
-        SharperOffer.Text = update?.Newest is { } newest ? $"Sharper's main has moved on to commit {newest.Describe}."
+        SharperOffer.Text = update is { Newest: { } fromZip, FromZip: true } ? $"Sharper's main has a newer commit, {fromZip.Describe}."
+            : update?.Newest is { } newest ? $"Sharper's main has moved on to commit {newest.Describe}."
             : update != null ? $"This folder now also holds {update.Offered}."
             : sharperCheckFailures.TryGetValue(folder, out var failure) ? "Could not check for a Sharper update: " + failure : "";
         UpdateSharper.IsVisible = update != null;
@@ -267,9 +268,11 @@ public partial class Shell : Window
             string rebuilt = target.Env != null ? "Sharper's tools and your world's server image" : "Sharper's tools";
             string offer = update.Newest is { } newest
                 ? $"This installation runs {update.Installed}. Main is now at commit {newest.Describe}.\n\n" +
-                  $"Updating downloads that commit, checks it, and builds {rebuilt} again from it."
+                  $"Updating downloads that commit, checks it, and builds {rebuilt} again from it." +
+                  (update.FromZip ? " From then on this installation follows Sharper's main." : "")
                 : $"This installation runs {update.Installed}. The folder now also holds {update.Offered}.\n\n" +
                   $"Updating unpacks that zip, checks it is Sharper's source, and builds {rebuilt} again from it.";
+            if (target.Env != null) offer += " Your world's database is copied first; world restore puts that copy back.";
             if (!await Dialogs.Confirm(this, "Update Sharper?", offer + " If anything fails, the installed version stays as it is. " +
                 "Players and the host should run the same Sharper.", "Update")) return;
             await target.UpdateSharper(update, lifetime.Token);

@@ -50,7 +50,7 @@ internal static class InstallPlan
 {
     internal const string Docker = "Docker", Source = "Sharper's source", Runtime = ".NET runtime", StaticData = "Static data download",
         Client = "EVE client", Tools = "Sharper's tools", Image = "Sharper's image", GameData = "Game data", World = "World setup",
-        ClientSettings = "Client settings";
+        ClientSettings = "Client settings", WorldCopy = "World copy";
 
     // The first install's steps and what each truly needs: the client (download and unpack, the longest step), the .NET
     // SDK and Sharper's tools, and the image run side by side; the game data is built from the client with the tools;
