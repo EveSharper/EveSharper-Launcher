@@ -26,12 +26,16 @@ if (args is [HostingChecks.SleepArgument])
     Thread.Sleep(TimeSpan.FromMinutes(1));
     return;
 }
-// Measures the real client download from archive.org: live-download <empty folder> <connections> <seconds>. The partial file is deleted.
-if (args is ["live-download", var liveFolder, var liveConnections, var liveSeconds])
+// Measures the real client download from archive.org: live-download <empty folder> <connections per server> <seconds> [one-node],
+// naming the megabytes each server sent; one-node refuses the item's metadata, so the download stays on the one server
+// archive.org redirects to. The partial file is deleted.
+if (args is ["live-download", var liveFolder, var liveConnections, var liveSeconds, ..] && (args.Length == 4 || args is [_, _, _, _, "one-node"]))
 {
     var archive = PlayerAssets.Client;
     string target = Path.Combine(Directory.CreateDirectory(liveFolder).FullName, archive.Name);
-    var download = new ArchiveDownload(new HttpClient { Timeout = Timeout.InfiniteTimeSpan }) { Connections = int.Parse(liveConnections), Chunks = archive.Chunks };
+    var perServer = new System.Collections.Concurrent.ConcurrentDictionary<string, long>();
+    var counting = new LiveCounter(perServer, refuseMetadata: args.Length == 5) { InnerHandler = new HttpClientHandler() };
+    var download = new ArchiveDownload(new HttpClient(counting) { Timeout = Timeout.InfiniteTimeSpan }) { Connections = int.Parse(liveConnections), Chunks = archive.Chunks };
     using var stopLive = new CancellationTokenSource(TimeSpan.FromSeconds(int.Parse(liveSeconds)));
     var started = System.Diagnostics.Stopwatch.StartNew();
     DownloadProgress last = default;
@@ -46,7 +50,8 @@ if (args is ["live-download", var liveFolder, var liveConnections, var liveSecon
         File.Delete(ArchiveDownload.PartialPath(target));
         File.Delete(ArchiveDownload.StatePath(target));
     }
-    Console.WriteLine($"{liveConnections} connections: {last.Done / 1e6:F0} MB in {started.Elapsed.TotalSeconds:F0} s, {last.Done / started.Elapsed.TotalSeconds / 1e6:F1} MB/s on average, {last.BytesPerSecond / 1e6:F1} MB/s over the last 10 s.");
+    Console.WriteLine($"{liveConnections} connections per server{(args.Length == 5 ? ", one node" : "")}: {last.Done / 1e6:F0} MB in {started.Elapsed.TotalSeconds:F0} s, {last.Done / started.Elapsed.TotalSeconds / 1e6:F1} MB/s on average, {last.BytesPerSecond / 1e6:F1} MB/s over the last 10 s; " +
+        string.Join(", ", perServer.OrderBy(server => server.Key).Select(server => $"{server.Key} {server.Value / 1e6:F0} MB")) + ".");
     return;
 }
 // Runs only the install step checks: install-run.
@@ -114,6 +119,44 @@ finally
     catch (IOException) when (!passed) { }
 }
 Console.WriteLine("Passed launcher update, archive download, asset catalog, hosting, start-client, old-install conversion, old-world move and removal checks.");
+
+// Counts the bytes each server sends in parts for live-download; with refuseMetadata, the item's metadata is answered 404.
+sealed class LiveCounter(System.Collections.Concurrent.ConcurrentDictionary<string, long> perServer, bool refuseMetadata) : DelegatingHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        if (refuseMetadata && request.RequestUri!.AbsolutePath.StartsWith("/metadata/"))
+            return new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request };
+        var response = await base.SendAsync(request, token);
+        if (response.StatusCode != HttpStatusCode.PartialContent) return response;
+        string host = response.RequestMessage!.RequestUri!.Host;
+        var counted = new StreamContent(new Counted(await response.Content.ReadAsStreamAsync(token), count => perServer.AddOrUpdate(host, count, (_, total) => total + count)));
+        foreach (var header in response.Content.Headers) counted.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        response.Content = counted;
+        return response;
+    }
+
+    sealed class Counted(Stream inner, Action<long> add) : Stream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            int count = await inner.ReadAsync(buffer, token);
+            add(count);
+            return count;
+        }
+        public override int Read(byte[] buffer, int offset, int count) { int read = inner.Read(buffer, offset, count); add(read); return read; }
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}
 
 sealed class Fixture(Dictionary<string, byte[]> files) : HttpMessageHandler
 {
