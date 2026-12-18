@@ -35,8 +35,10 @@ internal sealed record ChunkList(long ChunkBytes, IReadOnlyList<string> Sha256);
 // when it is needed, and one that fails a part Attempts times is left for the next. An archive.org source is downloaded
 // from all the item's data nodes at once, as its metadata names them, each over its own connections; a connection takes
 // the next part when it has finished one, so a faster node sends more parts, and a node that fails a part Attempts
-// times is left for the others. With pinned Chunks each chunk is checked as soon as its parts are in, and a damaged
-// chunk is downloaded again, from the next source.
+// times is left for the others. ExtraNodes, data nodes the metadata does not name, join them only when their probe
+// reports the size and ETag the named nodes report, and are left like any failing node, or at once when a chunk with
+// a part from one does not match its checksum. With pinned Chunks each chunk is checked as soon as its parts are in,
+// and a damaged chunk is downloaded again, from the next source.
 // The finished file must match the archive's pinned SHA-256; a mismatch is traced to the parts that changed on disk.
 internal sealed class ArchiveDownload(HttpClient http)
 {
@@ -48,6 +50,11 @@ internal sealed class ArchiveDownload(HttpClient http)
     internal int? PartBytes { get; init; }
     // The archive's pinned per-chunk SHA-256 list; null or empty checks the whole file only.
     internal ChunkList? Chunks { get; init; }
+    // More data nodes for an archive.org source than its metadata names, each used only when it is healthy and sends
+    // the same file as the named nodes.
+    internal IReadOnlyList<Uri> ExtraNodes { get; init; } = [];
+    // How much longer than the named nodes an extra node's probe may take before the download starts without it.
+    internal TimeSpan ExtraProbeWait { get; init; } = TimeSpan.FromSeconds(5);
     internal TimeSpan ReportEvery { get; init; } = TimeSpan.FromSeconds(1);
     // A connection that delivers nothing for this long is dropped and its part retried.
     internal TimeSpan Stall { get; init; } = TimeSpan.FromSeconds(60);
@@ -197,11 +204,13 @@ internal sealed class ArchiveDownload(HttpClient http)
     }
 
     // One server a source's parts go to: a data node its metadata names, or the source's own URL. At: where its parts go,
-    // the server its URL redirected to.
-    sealed class Node(Uri url)
+    // the server its URL redirected to. Extra: a node from ExtraNodes, not named by the metadata. ETag: what its probe reported.
+    sealed class Node(Uri url, bool extra = false)
     {
         internal Uri Url { get; } = url;
+        internal bool Extra { get; } = extra;
         internal Uri At = url;
+        internal string? ETag;
         internal bool Dead;
         internal string Host => Url.IsFile ? Url.LocalPath : Url.Authority;
     }
@@ -232,9 +241,10 @@ internal sealed class ArchiveDownload(HttpClient http)
         readonly Action<DownloadProgress> progress;
         readonly Action<string> status;
         readonly object stateLock = new();
-        // Per part: the source to try first and the source that sent the bytes on disk. Per chunk: checked since its
-        // parts came in, and how often it came in damaged.
+        // Per part: the source to try first, and the source and node that sent the bytes on disk. Per chunk: checked since
+        // its parts came in, and how often it came in damaged.
         readonly int[] preferred, servedBy;
+        readonly Node?[] servedNode;
         readonly bool[] chunkChecked;
         readonly int[] chunkFailures;
         long done;
@@ -251,6 +261,7 @@ internal sealed class ArchiveDownload(HttpClient http)
             this.sources = sources.Select((url, index) => new Source(url, index)).ToList();
             preferred = new int[state.Blocks.Length];
             servedBy = new int[state.Blocks.Length];
+            servedNode = new Node?[state.Blocks.Length];
             chunkChecked = new bool[chunks?.Sha256.Count ?? 0];
             chunkFailures = new int[chunkChecked.Length];
             file = File.OpenHandle(partial, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
@@ -377,17 +388,28 @@ internal sealed class ArchiveDownload(HttpClient http)
                 return Math.Max(1, sources.FirstOrDefault(source => source is { Dead: false, Probed: true, Ranged: true })?.Nodes.Count(node => !node.Dead) ?? 1);
         }
 
-        // An archive.org source is probed at each of the data nodes its metadata names, at once, and goes on with those
-        // that honour Range; when the metadata cannot be read or no node answers, the source's own URL is probed.
+        // An archive.org source is probed at each of the data nodes its metadata names and at the extra nodes, at once,
+        // and goes on with the named nodes that honour Range; an extra node joins them only when the named nodes agree on
+        // an ETag and it reports that ETag for the pinned size, by ExtraProbeWait after the named nodes have answered, so
+        // an extra node that does not answer does not hold the start. When the metadata cannot be read or no named node
+        // answers, the source's own URL is probed.
         async Task Probe(Source source, CancellationToken token)
         {
             if (await owner.DataNodes(source.Url, token) is { } urls)
             {
-                var nodes = urls.Select(url => new Node(url)).ToList();
-                var answered = await Task.WhenAll(nodes.Select(node => ProbeNode(node, token)));
-                if (answered.Any(ok => ok))
+                var nodes = urls.Select(url => new Node(url))
+                    .Concat(owner.ExtraNodes.Where(url => !urls.Contains(url)).Select(url => new Node(url, extra: true))).ToList();
+                var probes = nodes.Select(node => ProbeNode(node, token)).ToList();
+                await Task.WhenAll(probes.Where((_, i) => !nodes[i].Extra));
+                await Task.WhenAny(Task.WhenAll(probes.Where((_, i) => nodes[i].Extra)), Task.Delay(owner.ExtraProbeWait, token));
+                token.ThrowIfCancellationRequested();
+                var answered = probes.Select(probe => probe.IsCompletedSuccessfully && probe.Result).ToList();
+                var named = nodes.Where((node, i) => answered[i] && !node.Extra).ToList();
+                if (named.Count > 0)
                 {
-                    lock (stateLock) source.Nodes = nodes.Where((_, i) => answered[i]).ToList();
+                    if (named.Select(node => node.ETag).Distinct().ToList() is [{ } etag])
+                        named.AddRange(nodes.Where((node, i) => answered[i] && node.Extra && node.ETag == etag));
+                    lock (stateLock) source.Nodes = named;
                     (source.Probed, source.Ranged) = (true, true);
                     return;
                 }
@@ -396,7 +418,8 @@ internal sealed class ArchiveDownload(HttpClient http)
             await ProbeUrl(source, token);
         }
 
-        // Asks a data node once for the first byte: whether it sends the pinned file's bytes in ranges, within Stall.
+        // Asks a data node once for the first byte: whether it sends the pinned file's bytes in ranges, within Stall, and
+        // which ETag it gives them.
         async Task<bool> ProbeNode(Node node, CancellationToken token)
         {
             using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -409,6 +432,7 @@ internal sealed class ArchiveDownload(HttpClient http)
                 if (response.StatusCode != HttpStatusCode.PartialContent || response.Content.Headers.ContentRange is not { Unit: "bytes", Length: var total } || total != Bytes)
                     return false;
                 node.At = response.RequestMessage?.RequestUri ?? node.Url;
+                node.ETag = response.Headers.ETag?.ToString();
                 return true;
             }
             catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or IOException or OperationCanceledException) { return false; }
@@ -473,7 +497,7 @@ internal sealed class ArchiveDownload(HttpClient http)
                     using var input = await response.Content.ReadAsStreamAsync(attempt.Token);
                     for (int part = 0; part < state.Blocks.Length; part++)
                     {
-                        servedBy[part] = source.Index;
+                        (servedBy[part], servedNode[part]) = (source.Index, null);
                         Record(part, await Receive(input, part, compare: false, attempt.Token, attempt));
                     }
                     if (await input.ReadAsync(new byte[1], attempt.Token) != 0) throw new InvalidDataException($"The server's {Name} is longer than the pinned file.");
@@ -579,7 +603,7 @@ internal sealed class ArchiveDownload(HttpClient http)
                     using var input = await response.Content.ReadAsStreamAsync(attempt.Token);
                     var same = new StrongBox<bool>(true);
                     string hash = await Receive(input, part, compare, attempt.Token, attempt, same);
-                    servedBy[part] = source.Index;
+                    (servedBy[part], servedNode[part]) = (source.Index, node);
                     Record(part, hash);
                     return same.Value;
                 }
@@ -623,6 +647,16 @@ internal sealed class ArchiveDownload(HttpClient http)
                 at += count;
             }
             if (Convert.ToHexString(hash.GetHashAndReset()).Equals(chunks.Sha256[chunk], StringComparison.OrdinalIgnoreCase)) return [];
+            // An extra node that sent a part of the damaged chunk is left at once, and the chunk comes again from the nodes
+            // the metadata names, without counting against the chunk.
+            var extra = parts.Select(p => (Source: sources[servedBy[p]], Node: servedNode[p])).Where(sent => sent.Node is { Extra: true }).Distinct().ToList();
+            if (extra.Count > 0)
+            {
+                foreach (var (source, node) in extra)
+                    Drop(source, node!, new InvalidDataException($"Chunk {chunk + 1} of {Name} with a part from it does not match its pinned checksum."));
+                lock (stateLock) { Requeue(parts, nextSource: false); Save(); }
+                return parts;
+            }
             string from = sources[servedBy[part]].Host;
             lock (stateLock)
             {
@@ -635,14 +669,15 @@ internal sealed class ArchiveDownload(HttpClient http)
             return parts;
         }
 
-        // Marks a damaged chunk's parts missing, to be downloaded from the source after the one that sent each. Callers hold stateLock.
-        void Requeue(IEnumerable<int> parts)
+        // Marks a damaged chunk's parts missing, to be downloaded again; with nextSource from the source after the one that
+        // sent each. Callers hold stateLock.
+        void Requeue(IEnumerable<int> parts, bool nextSource = true)
         {
             foreach (int part in parts)
             {
                 if (state.Blocks[part] != null) Interlocked.Add(ref done, -Length(part));
                 state.Blocks[part] = null;
-                preferred[part] = (servedBy[part] + 1) % sources.Count;
+                if (nextSource) preferred[part] = (servedBy[part] + 1) % sources.Count;
                 chunkChecked[ChunkOf(part)] = false;
             }
         }

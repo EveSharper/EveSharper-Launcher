@@ -15,7 +15,9 @@ using EveSharper.Launcher;
 // chunks a damaged chunk is downloaded again as soon as it is found, from the next source when one keeps sending it
 // damaged, dead sources are left, and the whole-file check finds a damaged chunk among reused parts. An archive.org-shaped
 // source downloads from both data nodes its metadata names at once, the faster node sends more parts, a failing node is
-// left for the other, and metadata that cannot be read leaves the download on the source's own URL.
+// left for the other, and metadata that cannot be read leaves the download on the source's own URL. An extra data node
+// joins the named ones only when its size and ETag match theirs, and is left for them when it fails or sends a part of a
+// damaged chunk, with the download completing.
 internal static class ArchiveDownloadChecks
 {
     const int Part = 1 << 20;
@@ -46,17 +48,24 @@ internal static class ArchiveDownloadChecks
         await FasterNode(Folder(root, "faster-node"));
         await FailingNode(Folder(root, "failing-node"));
         await NoMetadata(Folder(root, "no-metadata"));
+        await ExtraNode(Folder(root, "extra-node"));
+        await ExtraNodeFails(Folder(root, "extra-node-fails"));
+        await ExtraNodeDamaged(Folder(root, "extra-node-damaged"));
         if (PlayerAssets.Client.Sources is not [{ Host: "archive.org" }, ..] || PlayerAssets.Client.Chunks is { ChunkBytes: not 268435456 })
             throw new Exception("The embedded client-archive.json did not give the client its archive.org source.");
+        if (PlayerAssets.Client.ExtraNodes is not [{ Scheme: "https", Host: "dn711207.ca.archive.org" }])
+            throw new Exception("The embedded client-archive.json did not give the client archive.org's extra data node.");
     }
 
     static string Folder(string root, string name) => Directory.CreateDirectory(Path.Combine(root, "download-" + name)).FullName;
 
-    static ArchiveDownload Downloader(int connections = 4, ChunkList? chunks = null, HttpClient? http = null) => new(http ?? new HttpClient { Timeout = Timeout.InfiniteTimeSpan })
-    {
-        Connections = connections, PartBytes = Part, ReportEvery = TimeSpan.FromMilliseconds(50),
-        Stall = TimeSpan.FromSeconds(10), Backoff = _ => TimeSpan.FromMilliseconds(10), Chunks = chunks
-    };
+    static ArchiveDownload Downloader(int connections = 4, ChunkList? chunks = null, HttpClient? http = null, IReadOnlyList<Uri>? extraNodes = null) =>
+        new(http ?? new HttpClient { Timeout = Timeout.InfiniteTimeSpan })
+        {
+            Connections = connections, PartBytes = Part, ReportEvery = TimeSpan.FromMilliseconds(50),
+            Stall = TimeSpan.FromSeconds(10), Backoff = _ => TimeSpan.FromMilliseconds(10), Chunks = chunks, ExtraNodes = extraNodes ?? [],
+            ExtraProbeWait = TimeSpan.FromMilliseconds(500)
+        };
 
     // The served file's pinned chunks: two parts each, the last one shorter.
     const int ChunkBytes = 2 * Part;
@@ -146,19 +155,25 @@ internal static class ArchiveDownloadChecks
             throw new Exception($"Repairing the damaged reused chunk fetched {server.Served} bytes; {expected} were needed.");
     }
 
-    // An archive.org-shaped source: the item's metadata on the main server names two data nodes, each its own server.
+    // An archive.org-shaped source: the item's metadata on the main server names two data nodes, each its own server and
+    // giving the file the same ETag. Extra: a third data node the metadata does not name, serving extraData (the file by
+    // default) with that ETag; the download uses it only when it is given ExtraUrl.
     sealed class Item : IDisposable
     {
-        internal readonly RangeServer Main = new(Data), D1 = new(Data), D2 = new(Data);
+        internal const string ETag = "\"6b106890-7ba6d6649\"";
+        internal readonly RangeServer Main = new(Data), D1 = new(Data), D2 = new(Data), Extra;
         internal Uri Url => new($"http://127.0.0.1:{Main.Port}/download/item/file.zip");
+        internal Uri ExtraUrl => new($"http://127.0.0.1:{Extra.Port}{RangeServer.Node}");
 
-        internal Item(bool metadata = true)
+        internal Item(bool metadata = true, byte[]? extraData = null)
         {
+            Extra = new(extraData ?? Data);
             if (metadata) Main.Metadata = $$"""{"d1":"127.0.0.1:{{D1.Port}}","d2":"127.0.0.1:{{D2.Port}}","dir":"/node"}""";
             D1.Together = D2.Together = new RangeServer.Concurrency();
+            D1.ETag = D2.ETag = Extra.ETag = ETag;
         }
 
-        public void Dispose() { Main.Dispose(); D1.Dispose(); D2.Dispose(); }
+        public void Dispose() { Main.Dispose(); D1.Dispose(); D2.Dispose(); Extra.Dispose(); }
     }
 
     static int Parts(RangeServer server) => server.Requests.Count(r => r.Status == 206 && r.To > r.From);
@@ -215,6 +230,73 @@ internal static class ArchiveDownloadChecks
             throw new Exception($"Without metadata the source's URL sent {item.Main.Served} bytes and the nodes {item.D1.Served} and {item.D2.Served}.");
         if (!item.Main.Requests.Any(r => r.Path == "/metadata/item" && r.Status == 503))
             throw new Exception("The download did not ask for the item's metadata.");
+    }
+
+    // An extra node is probed and used only when it reports the named nodes' size and ETag: one with another size or
+    // another ETag, or one that does not answer its probe, sends no part and is not mentioned to the player, and one that
+    // matches sends parts beside them. One that does not answer holds the start for ExtraProbeWait (0.5 s), not Stall (10 s).
+    static async Task ExtraNode(string folder)
+    {
+        var cases = new (string What, byte[] Served, string ETag, bool Hang, bool Used)[] {
+            ("another size", Fill(Data.Length + 1), Item.ETag, false, false), ("another ETag", Data, "\"6b106890-0\"", false, false),
+            ("no answer", Data, Item.ETag, true, false), ("the same file", Data, Item.ETag, false, true) };
+        for (int i = 0; i < cases.Length; i++)
+        {
+            var (what, served, etag, hang, used) = cases[i];
+            using var item = new Item(extraData: served);
+            (item.Extra.ETag, item.Extra.Hang) = (etag, hang);
+            item.D1.ChunkDelay = item.D2.ChunkDelay = item.Extra.ChunkDelay = TimeSpan.FromMilliseconds(5);
+            string target = Path.Combine(folder, $"file{i}.zip");
+            var status = new List<string>();
+            var clock = Stopwatch.StartNew();
+            await Fetch(Downloader(connections: 2, chunks: Chunks, extraNodes: [item.ExtraUrl]), [item.Url], target, status: status);
+            Same(target, $"Download beside an extra node with {what}");
+            if (clock.Elapsed > TimeSpan.FromSeconds(5))
+                throw new Exception($"The download beside an extra node with {what} took " + Numbers.Text($"{clock.Elapsed.TotalSeconds:F1} s."));
+            if (!item.Extra.Requests.Any(r => r.From == 0 && r.To == 0 && r.Status == (hang ? 0 : 206)))
+                throw new Exception($"The extra node with {what} was not probed.");
+            if (Parts(item.Extra) > 0 != used || Parts(item.D1) == 0 || Parts(item.D2) == 0)
+                throw new Exception($"The extra node with {what} sent {Parts(item.Extra)} parts and the named nodes {Parts(item.D1)} and {Parts(item.D2)}; the extra node should {(used ? "" : "not ")}send parts.");
+            if (status.Any(s => s.Contains($"127.0.0.1:{item.Extra.Port}")))
+                throw new Exception($"The extra node with {what} was mentioned to the player: " + string.Join(" | ", status));
+        }
+    }
+
+    // An extra node that sends its first two parts and then fails every part is left for the named nodes, and the download
+    // completes. The named nodes take a second or more per part, so the extra node's connections are back for more parts
+    // while the named nodes still send their first.
+    static async Task ExtraNodeFails(string folder)
+    {
+        using var item = new Item();
+        item.D1.ChunkDelay = item.D2.ChunkDelay = TimeSpan.FromMilliseconds(50);
+        item.Extra.FailPartsAfter = 2;
+        string target = Path.Combine(folder, "file.zip");
+        var status = new List<string>();
+        await Fetch(Downloader(connections: 2, chunks: Chunks, extraNodes: [item.ExtraUrl]), [item.Url], target, status: status);
+        Same(target, "Download past an extra node that failed midway");
+        if (Parts(item.Extra) != 2 || !item.Extra.Requests.Any(r => r.Status == 503))
+            throw new Exception($"The extra node sent {Parts(item.Extra)} parts before failing and failed {item.Extra.Requests.Count(r => r.Status == 503)} times.");
+        if (!status.Any(s => s.StartsWith($"Stopped downloading file.zip from 127.0.0.1:{item.Extra.Port}: ") &&
+                s.EndsWith($"Going on from 127.0.0.1:{item.D1.Port} and 127.0.0.1:{item.D2.Port}.")))
+            throw new Exception("Leaving the failing extra node for the named nodes was not reported: " + string.Join(" | ", status));
+    }
+
+    // An extra node that sends a damaged part is left at once when its chunk does not match the pinned checksum, and the
+    // chunk comes again from the named nodes; the download completes although the extra node damages every part it sends.
+    static async Task ExtraNodeDamaged(string folder)
+    {
+        using var item = new Item();
+        for (int part = 0; part * Part < Data.Length; part++) item.Extra.Corrupt[(long)part * Part] = int.MaxValue;
+        item.D1.ChunkDelay = item.D2.ChunkDelay = item.Extra.ChunkDelay = TimeSpan.FromMilliseconds(5);
+        string target = Path.Combine(folder, "file.zip");
+        var status = new List<string>();
+        await Fetch(Downloader(connections: 2, chunks: Chunks, extraNodes: [item.ExtraUrl]), [item.Url], target, status: status);
+        Same(target, "Download past an extra node that sends damaged parts");
+        if (Parts(item.Extra) == 0)
+            throw new Exception("The extra node sent no part.");
+        if (!status.Any(s => s.StartsWith($"Stopped downloading file.zip from 127.0.0.1:{item.Extra.Port}: Chunk ") &&
+                s.Contains("with a part from it does not match its pinned checksum.") && s.EndsWith($"Going on from 127.0.0.1:{item.D1.Port} and 127.0.0.1:{item.D2.Port}.")))
+            throw new Exception("Leaving the extra node that sent a damaged chunk was not reported: " + string.Join(" | ", status));
     }
 
     static void Same(string path, string what)
@@ -401,10 +483,15 @@ internal static class ArchiveDownloadChecks
         internal bool HonourRange = true;
         internal TimeSpan ChunkDelay = TimeSpan.Zero;
         internal readonly ConcurrentDictionary<long, int> Fail = new(), Drop = new(), Corrupt = new();
-        // Every part (not the one-byte probe) is answered 503.
+        // Every part (not the one-byte probe) is answered 503; with FailPartsAfter, every part after the first that many.
         internal bool FailParts;
+        internal int FailPartsAfter = int.MaxValue;
+        int partsAsked;
         // The JSON answered for /metadata/<item>; null answers 503.
         internal string? Metadata;
+        // The ETag the file's answers carry; null sends none. Hang: a request for the file is never answered (logged with status 0).
+        internal string? ETag;
+        internal bool Hang;
         // Counts the parts being sent at once over every server that shares it.
         internal Concurrency? Together;
         internal sealed class Concurrency { internal int Active, Most; }
@@ -499,16 +586,24 @@ internal static class ArchiveDownloadChecks
                 long from = 0, to = data.Length - 1;
                 bool partial = range != null && HonourRange;
                 if (partial) { var ends = range!.Split('-'); from = long.Parse(ends[0]); to = long.Parse(ends[1]); }
-                if (Fail.TryGetValue(from, out int fails) && fails > 0 || FailParts && partial && to > from)
+                if (Hang)
                 {
-                    if (!(FailParts && partial && to > from)) Fail[from] = fails - 1;
+                    Requests.Enqueue((path, from, to, 0));
+                    await Task.Delay(Timeout.Infinite, stop.Token);
+                }
+                int fails = 0;
+                bool failPart = partial && to > from && (FailParts || Interlocked.Increment(ref partsAsked) > FailPartsAfter);
+                if (failPart || Fail.TryGetValue(from, out fails) && fails > 0)
+                {
+                    if (!failPart) Fail[from] = fails - 1;
                     Requests.Enqueue((path, from, to, 503));
                     await Head("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n");
                     return;
                 }
                 Requests.Enqueue((path, from, to, partial ? 206 : 200));
-                await Head(partial ? $"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{data.Length}\r\nContent-Length: {to - from + 1}\r\n"
-                    : $"HTTP/1.1 200 OK\r\nContent-Length: {data.Length}\r\n");
+                string etag = ETag == null ? "" : $"ETag: {ETag}\r\n";
+                await Head(partial ? $"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{data.Length}\r\nContent-Length: {to - from + 1}\r\n{etag}"
+                    : $"HTTP/1.1 200 OK\r\nContent-Length: {data.Length}\r\n{etag}");
                 bool drop = Drop.TryGetValue(from, out int drops) && drops > 0;
                 if (drop) Drop[from] = drops - 1;
                 int corrupts = 0;

@@ -13,6 +13,8 @@ internal static class PlayerAssets
     {
         // Where the archive may be downloaded from, in the order tried; the pinned SHA-256 decides, not the source.
         internal IReadOnlyList<Uri> Sources { get; init; } = [];
+        // Data nodes of an archive.org source that its metadata does not name, used only when they send the same file.
+        internal IReadOnlyList<Uri> ExtraNodes { get; init; } = [];
         // The bytes its files take once unpacked, where an install unpacks it beside other steps; 0 when not counted.
         internal long UnpackedBytes { get; init; }
         internal ChunkList? Chunks { get; init; }
@@ -22,9 +24,10 @@ internal static class PlayerAssets
         "35A43638C29C46BED76B0B15F46838F889D0A6A23074E8D2159DD6B6EA80D077"), "client-archive.json");
     internal const string ArchiveBase = "https://archive.org/download/eve-online-3724492/";
 
-    sealed record SourcesFile(string Name, long Bytes, string Sha256, List<string> Sources, long ChunkBytes, List<string> Chunks);
+    sealed record SourcesFile(string Name, long Bytes, string Sha256, List<string> Sources, List<string>? ExtraNodes, long ChunkBytes, List<string> Chunks);
 
-    // The archive with the sources and per-chunk SHA-256 list of the embedded file, which must name the same archive.
+    // The archive with the sources, extra data nodes and per-chunk SHA-256 list of the embedded file, which must name the
+    // same archive.
     // tools/client-chunks.py fills the chunk list from a verified copy of the archive.
     static Archive WithSources(Archive archive, string resource)
     {
@@ -38,9 +41,12 @@ internal static class PlayerAssets
             file.Chunks.Count != 0 && (file.Chunks.Count != (file.Bytes + file.ChunkBytes - 1) / file.ChunkBytes ||
                 file.Chunks.Any(hash => hash.Length != 64 || !hash.All(Uri.IsHexDigit))))
             throw new InvalidDataException($"{resource} needs sources, a chunk size and one SHA-256 per chunk (or none).");
+        var extraNodes = (file.ExtraNodes ?? []).Select(url => Uri.TryCreate(url, UriKind.Absolute, out var node) && node.Scheme == Uri.UriSchemeHttps ? node
+            : throw new InvalidDataException($"{resource} names an extra node that is not an https URL: {url}")).ToList();
         return archive with
         {
             Sources = file.Sources.Select(url => new Uri(url, UriKind.Absolute)).ToList(),
+            ExtraNodes = extraNodes,
             Chunks = file.Chunks.Count == 0 ? null : new ChunkList(file.ChunkBytes, file.Chunks)
         };
     }
@@ -94,7 +100,7 @@ internal static class PlayerAssets
         }
         RequireSpace(downloads, archive.Bytes - ArchiveDownload.OnDisk(cached));
         IReadOnlyList<Uri> pinned = archive.Sources.Count > 0 ? archive.Sources : [new Uri(archive.Url ?? ArchiveBase + Uri.EscapeDataString(archive.Name))];
-        await new ArchiveDownload(Http) { Chunks = archive.Chunks }.Fetch(playerSource == null ? pinned : [playerSource, .. pinned], cached,
+        await new ArchiveDownload(Http) { Chunks = archive.Chunks, ExtraNodes = archive.ExtraNodes }.Fetch(playerSource == null ? pinned : [playerSource, .. pinned], cached,
             archive.Bytes, archive.Sha256, done => progress.Report(done.Describe(archive.Name)), progress.Report, token);
         File.WriteAllText(DownloadedMark(cached), archive.Sha256);
         return cached;

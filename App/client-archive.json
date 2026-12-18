@@ -5,6 +5,9 @@
   "sources": [
     "https://archive.org/download/eve-online-3724492/EVE%20Online%20-%203724492.zip"
   ],
+  "extraNodes": [
+    "https://dn711207.ca.archive.org/0/items/eve-online-3724492/EVE%20Online%20-%203724492.zip"
+  ],
   "chunkBytes": 268435456,
   "chunks": [
     "CA11CDD4B9D5DD425C3F36022911B03CB5B6E6E32497759A5F18D778369569FA",

@@ -26,16 +26,19 @@ if (args is [HostingChecks.SleepArgument])
     Thread.Sleep(TimeSpan.FromMinutes(1));
     return;
 }
-// Measures the real client download from archive.org: live-download <empty folder> <connections per server> <seconds> [one-node],
-// naming the megabytes each server sent; one-node refuses the item's metadata, so the download stays on the one server
-// archive.org redirects to. The partial file is deleted.
-if (args is ["live-download", var liveFolder, var liveConnections, var liveSeconds, ..] && (args.Length == 4 || args is [_, _, _, _, "one-node"]))
+// Measures the real client download from archive.org: live-download <empty folder> <connections per server> <seconds>
+// [one-node|named-nodes], naming the megabytes each server sent; one-node refuses the item's metadata, so the download
+// stays on the one server archive.org redirects to, and named-nodes leaves out the extra nodes of client-archive.json.
+// The partial file is deleted.
+if (args is ["live-download", var liveFolder, var liveConnections, var liveSeconds, ..] && (args.Length == 4 || args is [_, _, _, _, "one-node" or "named-nodes"]))
 {
     var archive = PlayerAssets.Client;
+    string? only = args.Length == 5 ? args[4] : null;
     string target = Path.Combine(Directory.CreateDirectory(liveFolder).FullName, archive.Name);
     var perServer = new System.Collections.Concurrent.ConcurrentDictionary<string, long>();
-    var counting = new LiveCounter(perServer, refuseMetadata: args.Length == 5) { InnerHandler = new HttpClientHandler() };
-    var download = new ArchiveDownload(new HttpClient(counting) { Timeout = Timeout.InfiniteTimeSpan }) { Connections = int.Parse(liveConnections), Chunks = archive.Chunks };
+    var counting = new LiveCounter(perServer, refuseMetadata: only == "one-node") { InnerHandler = new HttpClientHandler() };
+    var download = new ArchiveDownload(new HttpClient(counting) { Timeout = Timeout.InfiniteTimeSpan })
+        { Connections = int.Parse(liveConnections), Chunks = archive.Chunks, ExtraNodes = only == null ? archive.ExtraNodes : [] };
     using var stopLive = new CancellationTokenSource(TimeSpan.FromSeconds(int.Parse(liveSeconds)));
     var started = System.Diagnostics.Stopwatch.StartNew();
     DownloadProgress last = default;
@@ -50,7 +53,7 @@ if (args is ["live-download", var liveFolder, var liveConnections, var liveSecon
         File.Delete(ArchiveDownload.PartialPath(target));
         File.Delete(ArchiveDownload.StatePath(target));
     }
-    Console.WriteLine(Numbers.Text($"{liveConnections} connections per server{(args.Length == 5 ? ", one node" : "")}: {last.Done / 1e6:F0} MB in {started.Elapsed.TotalSeconds:F0} s, {last.Done / started.Elapsed.TotalSeconds / 1e6:F1} MB/s on average, {last.BytesPerSecond / 1e6:F1} MB/s over the last 10 s; ") +
+    Console.WriteLine(Numbers.Text($"{liveConnections} connections per server{(only == null ? "" : ", " + only)}: {last.Done / 1e6:F0} MB in {started.Elapsed.TotalSeconds:F0} s, {last.Done / started.Elapsed.TotalSeconds / 1e6:F1} MB/s on average, {last.BytesPerSecond / 1e6:F1} MB/s over the last 10 s; ") +
         string.Join(", ", perServer.OrderBy(server => server.Key).Select(server => Numbers.Text($"{server.Key} {server.Value / 1e6:F0} MB"))) + ".");
     return;
 }
