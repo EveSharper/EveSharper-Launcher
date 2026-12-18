@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.Runtime.ExceptionServices;
 
 namespace EveSharper.Launcher;
@@ -177,17 +176,16 @@ internal sealed class InstallRun
         var started = times.Where(time => time.Start != null).ToList();
         yield return $"{"Step".PadRight(width)}  Start     Duration  Outcome";
         foreach (var time in times)
-            yield return $"{time.Name.PadRight(width)}  {(time.Start is { } at ? at.ToString("HH:mm:ss", CultureInfo.InvariantCulture) : "-"),-8}  " +
+            yield return $"{time.Name.PadRight(width)}  {(time.Start is { } at ? Numbers.Text($"{at:HH:mm:ss}") : "-"),-8}  " +
                 $"{(time.Start == null ? "-" : Duration(time.Duration)),8}  {Outcome(time.State)}";
         if (started.Count == 0) yield break;
         var first = started.Min(time => time.Start!.Value);
         var last = started.Max(time => time.Start!.Value + time.Duration);
-        yield return $"{"Total".PadRight(width)}  {first.ToString("HH:mm:ss", CultureInfo.InvariantCulture),-8}  {Duration(last - first),8}";
+        yield return $"{"Total".PadRight(width)}  {Numbers.Text($"{first:HH:mm:ss}"),-8}  {Duration(last - first),8}";
     }
 
     internal static string Duration(TimeSpan time) => time.TotalHours >= 1
-        ? string.Create(CultureInfo.InvariantCulture, $"{(int)time.TotalHours}:{time.Minutes:00}:{time.Seconds:00}")
-        : string.Create(CultureInfo.InvariantCulture, $"{time.Minutes}:{time.Seconds:00}");
+        ? Numbers.Text($"{(int)time.TotalHours}:{time.Minutes:00}:{time.Seconds:00}") : Numbers.Text($"{time.Minutes}:{time.Seconds:00}");
 
     static string Outcome(StepState state) => state switch
     {

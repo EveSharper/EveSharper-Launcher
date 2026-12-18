@@ -42,7 +42,7 @@ if (args is ["live-download", var liveFolder, var liveConnections, var liveSecon
     try
     {
         await download.Fetch(archive.Sources, target, archive.Bytes, archive.Sha256,
-            done => { last = done; Console.WriteLine($"{started.Elapsed.TotalSeconds,5:F1} s  {done.Describe(archive.Name)}"); }, Console.WriteLine, stopLive.Token);
+            done => { last = done; Console.WriteLine(Numbers.Text($"{started.Elapsed.TotalSeconds,5:F1} s  {done.Describe(archive.Name)}")); }, Console.WriteLine, stopLive.Token);
     }
     catch (OperationCanceledException) { }
     finally
@@ -50,8 +50,8 @@ if (args is ["live-download", var liveFolder, var liveConnections, var liveSecon
         File.Delete(ArchiveDownload.PartialPath(target));
         File.Delete(ArchiveDownload.StatePath(target));
     }
-    Console.WriteLine($"{liveConnections} connections per server{(args.Length == 5 ? ", one node" : "")}: {last.Done / 1e6:F0} MB in {started.Elapsed.TotalSeconds:F0} s, {last.Done / started.Elapsed.TotalSeconds / 1e6:F1} MB/s on average, {last.BytesPerSecond / 1e6:F1} MB/s over the last 10 s; " +
-        string.Join(", ", perServer.OrderBy(server => server.Key).Select(server => $"{server.Key} {server.Value / 1e6:F0} MB")) + ".");
+    Console.WriteLine(Numbers.Text($"{liveConnections} connections per server{(args.Length == 5 ? ", one node" : "")}: {last.Done / 1e6:F0} MB in {started.Elapsed.TotalSeconds:F0} s, {last.Done / started.Elapsed.TotalSeconds / 1e6:F1} MB/s on average, {last.BytesPerSecond / 1e6:F1} MB/s over the last 10 s; ") +
+        string.Join(", ", perServer.OrderBy(server => server.Key).Select(server => Numbers.Text($"{server.Key} {server.Value / 1e6:F0} MB"))) + ".");
     return;
 }
 // Runs only the install step checks: install-run.
@@ -59,6 +59,13 @@ if (args is ["install-run"])
 {
     await InstallRunChecks.Run();
     Console.WriteLine("Passed install step checks.");
+    return;
+}
+// Runs only the number formatting checks: numbers.
+if (args is ["numbers"])
+{
+    NumberFormatChecks.Run();
+    Console.WriteLine("Passed number formatting checks.");
     return;
 }
 // Runs only the archive download checks: archive-download.
@@ -87,6 +94,7 @@ try
     await WorldAssetCatalogChecks.Run(directory.FullName);
     await HostingChecks.Run(directory.FullName);
     await InstallRunChecks.Run();
+    NumberFormatChecks.Run();
     if (OperatingSystem.IsWindows()) SetupRemovalChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) OldInstallChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) await OldWorldMoveChecks.Run(directory.FullName);

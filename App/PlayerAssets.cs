@@ -200,7 +200,7 @@ internal static class PlayerAssets
 
     // The unpacked size of the pinned client archive.
     internal const long ClientUnpackedBytes = 52_452_111_953;
-    static string Gigabytes(long bytes) => $"{bytes / 1e9:F1} GB";
+    internal static string Gigabytes(long bytes) => Numbers.Text($"{bytes / 1e9:F1} GB");
 
     static void RequireSpace(string folder, long bytes, string? why = null)
     {

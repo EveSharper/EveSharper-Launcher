@@ -14,13 +14,13 @@ internal readonly record struct DownloadProgress(long Done, long Total, double B
 {
     internal string Describe(string name)
     {
-        string speed = BytesPerSecond > 0 ? $"{BytesPerSecond / 1e6:F1} MB/s" : "starting";
+        string speed = BytesPerSecond > 0 ? Numbers.Text($"{BytesPerSecond / 1e6:F1} MB/s") : "starting";
         string left = Left is { } time && Done < Total ? " · " + TimeLeft(time) : "";
         return $"Downloading {name} · {Size(Done, Total)} · {speed}{left}";
     }
 
     internal static string Size(long done, long total) => total >= 1_000_000_000
-        ? $"{done / 1e9:F2} of {total / 1e9:F2} GB" : $"{done / 1e6:F1} of {total / 1e6:F1} MB";
+        ? Numbers.Text($"{done / 1e9:F2} of {total / 1e9:F2} GB") : Numbers.Text($"{done / 1e6:F1} of {total / 1e6:F1} MB");
 
     static string TimeLeft(TimeSpan time) => time.TotalHours >= 1 ? $"{(int)time.TotalHours} h {time.Minutes} min left"
         : time.TotalMinutes >= 1 ? $"{(int)time.TotalMinutes} min left" : $"{Math.Max(1, (int)time.TotalSeconds)} s left";
@@ -699,7 +699,7 @@ internal sealed class ArchiveDownload(HttpClient http)
             if (failures + 1 >= owner.Attempts)
                 throw new IOException($"Could not {what} {Name} after {owner.Attempts} tries: {ex.Message}", ex);
             var wait = owner.Backoff(failures);
-            status($"Could not {what} {Name} ({ex.Message}); trying again in {wait.TotalSeconds:F0} s.");
+            status(Numbers.Text($"Could not {what} {Name} ({ex.Message}); trying again in {wait.TotalSeconds:F0} s."));
             await Task.Delay(wait, token);
         }
 

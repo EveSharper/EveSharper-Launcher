@@ -380,9 +380,9 @@ internal static class ArchiveDownloadChecks
         var gaps = shown.Zip(shown.Skip(1), (a, b) => b.Seconds - a.Seconds).ToList();
         if (shown.Count < 3 || gaps.Max() > 1.3)
             throw new Exception($"Progress was shown {shown.Count} times, at most {gaps.DefaultIfEmpty(99).Max():F1} s apart.");
-        if (!shown.Any(l => l.Line.Contains($" of {Data.Length / 1e6:F1} MB · ") && l.Line.Contains(" MB/s · ") && l.Line.EndsWith(" s left")))
+        if (!shown.Any(l => l.Line.Contains(Numbers.Text($" of {Data.Length / 1e6:F1} MB · ")) && l.Line.Contains(" MB/s · ") && l.Line.EndsWith(" s left")))
             throw new Exception("No progress line named the bytes done of the total, the speed and the time left: " + shown[^1].Line);
-        if (!shown[^1].Line.Contains($"{Data.Length / 1e6:F1} of {Data.Length / 1e6:F1} MB") || shown[^1].Line.EndsWith(" left")) throw new Exception("The last progress line was not the whole file: " + shown[^1].Line);
+        if (!shown[^1].Line.Contains(Numbers.Text($"{Data.Length / 1e6:F1} of {Data.Length / 1e6:F1} MB")) || shown[^1].Line.EndsWith(" left")) throw new Exception("The last progress line was not the whole file: " + shown[^1].Line);
     }
 
     sealed class Lines(Action<string> add) : IProgress<string>

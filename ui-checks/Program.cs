@@ -222,7 +222,7 @@ internal static class Program
     // shown off every screen and never activated, so it takes no focus. With a folder, PrintWindow captures go there.
     static void InstallRows(Shell win, string? captures, Action<Func<bool>> pump, Action<bool, string> must)
     {
-        const string Download = "Downloading EVE Online - 3724492.zip · 0,15 of 33,19 GB · 9,5 MB/s · 57 min left";
+        const string Download = "Downloading EVE Online - 3724492.zip · 0.15 of 33.19 GB · 9.5 MB/s · 57 min left";
         const string Reason = "Building Sharper's image failed (exit 1). ERROR: failed to solve: process \"/bin/sh -c dotnet publish src/Sharper.Server " +
             "-c Release -o /app\" did not complete successfully: exit code: 1. Everything it printed is in C:\\Users\\player\\EveSharper\\World\\logs\\tools.log.";
         var talks = new Dictionary<string, string> { [InstallPlan.Client] = Download, [InstallPlan.Tools] = "Building Sharper's tools…",

@@ -129,9 +129,8 @@ internal sealed class ClientSession
         }
     }
 
-    static string Describe(TimeSpan limit) => limit.TotalMinutes >= 1
-        ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{limit.TotalMinutes:0} minutes")
-        : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{limit.TotalSeconds:0.#} seconds");
+    internal static string Describe(TimeSpan limit) => limit.TotalMinutes >= 1
+        ? Numbers.Text($"{limit.TotalMinutes:0} minutes") : Numbers.Text($"{limit.TotalSeconds:0.#} seconds");
 
     // Asks this session's client window to close, so the client saves its settings and start-client ends by itself. EVE
     // ignores that while its window is minimized, so a minimized client, or a start-client still running after the limit,

@@ -111,6 +111,6 @@ internal sealed class DockerEngine(ICommandRunner commands, Func<string, bool> f
                 return;
             }
         }
-        throw new TimeoutException($"Docker Desktop did not answer within {end.TotalMinutes:0} minutes. Open Docker Desktop, finish its setup, then try again.");
+        throw new TimeoutException(Numbers.Text($"Docker Desktop did not answer within {end.TotalMinutes:0} minutes. Open Docker Desktop, finish its setup, then try again."));
     }
 }
