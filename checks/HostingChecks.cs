@@ -46,7 +46,8 @@ internal static partial class HostingChecks
         Compose(Directory.CreateDirectory(Path.Combine(root, "compose-checks")).FullName);
         await Launch(Directory.CreateDirectory(Path.Combine(root, "launch-checks")).FullName);
         await World(Directory.CreateDirectory(Path.Combine(root, "world-checks")).FullName);
-        Console.WriteLine("Passed Docker, source, Sharper main update, source zip, Compose, tools, start-client, client set and world command checks.");
+        if (OperatingSystem.IsWindows()) await WorldProjects(Directory.CreateDirectory(Path.Combine(root, "project-checks")).FullName);
+        Console.WriteLine("Passed Docker, source, Sharper main update, source zip, Compose, tools, start-client, client set and world command checks, and the world's own Compose project.");
     }
 
     // ----- Docker -----
@@ -1450,7 +1451,7 @@ internal static partial class HostingChecks
         CopyTree(install, copy);
         var runner = new FakeRunner(command => Is(command, "compose") && command.Arguments.Contains("ps") ? new(0, "") : DockerReplies()(command));
         var copied = new PlayerWorld(copy, new Progress<string>(), null, runner, Engine(runner));
-        Check(copied.Env is { } env && env.Project == ComposeStack.ProjectFor(copyWorld) && env.Project != own && env.World == copyWorld,
+        Check(copied.Env is { } env && env.Project != own && WorldProject.Read(copyWorld) == new WorldProject(env.Project, copyWorld) && env.World == copyWorld,
             "A copied install gets a Compose project of its own and mounts its own world folder.");
         Check(!copied.Configured && File.ReadAllText(Path.Combine(install, "world", "sharper.env")) == original,
             "The copy is set up again before it runs; the original's sharper.env is unchanged.");
@@ -1458,9 +1459,11 @@ internal static partial class HostingChecks
         Check(!runner.Ran.Any(c => c.Arguments.Contains(own)) && runner.Ran.Count(c => c.Arguments.Contains("--volumes")) == 1 &&
             File.Exists(Path.Combine(install, "world", "sharper.env")), "Removing the copy's data never runs a command on the original's project.");
 
-        // Moved: the folder its sharper.env names is gone. It keeps its project, and its database stays.
+        // Moved before the launcher recorded projects: the folder its sharper.env names is gone. It keeps its project, and its
+        // database stays.
         string moved = Path.Combine(root, "install-moved"), movedWorld = Path.Combine(moved, "world"), gone = Path.Combine(root, "gone", "world");
         CopyTree(install, moved);
+        File.Delete(Path.Combine(movedWorld, WorldProject.FileName));
         string kept = ComposeStack.ProjectFor(gone);
         WriteEnv(movedWorld, "local", kept, gone);
         var movedRunner = new FakeRunner(command => Is(command, "compose") && command.Arguments.Contains("ps") ? new(0, "") : DockerReplies()(command));
@@ -1538,5 +1541,164 @@ internal static partial class HostingChecks
         Check(!world.HasPassword("miner") && world.RevealPassword("pilot") == "Pilot-1!" && world.RevealPassword("trader") == "Trader-1!",
             "An unreadable account list keeps every saved password.");
         unreadable = false;
+    }
+
+    // ----- The world's Compose project -----
+
+    // Docker as the world's database meets it: a volume per Compose project, holding the password the database was first
+    // made with. world-setup acts as Sharper's: a sharper.env already there keeps its COMPOSE_PROJECT_NAME and password
+    // and refuses another --project; a new one gets --project and a password of its own.
+    sealed class Volumes
+    {
+        internal readonly Dictionary<string, string> Passwords = [];
+        // The record each world-setup found in the world folder when it ran.
+        internal readonly List<WorldProject?> RecordAtSetup = [];
+        internal FakeRunner Runner() => new(command =>
+        {
+            if (Is(command, "compose") && command.Arguments.Contains("ps")) return new(0, "");
+            if (Is(command, "compose") && command.Arguments.Contains("world-setup"))
+            {
+                string world = command.Environment["SHARPER_WORLD"]!, asked = After(command, "--project");
+                RecordAtSetup.Add(WorldProject.Read(world));
+                var previous = Values(Path.Combine(world, "sharper.env"));
+                string project = previous.GetValueOrDefault("COMPOSE_PROJECT_NAME") ?? asked;
+                if (asked != project) return new(1, $"This world belongs to the Compose project {project}. Keep that name.");
+                WriteEnv(world, "local", project);
+                string password = previous.GetValueOrDefault("SHARPER_DB_PASSWORD") ?? Guid.NewGuid().ToString("N");
+                SharperEnv.Rewrite(world, new Dictionary<string, string> { ["SHARPER_DB_PASSWORD"] = password });
+                return Ok;
+            }
+            if (Is(command, "compose") && command.Arguments.Contains("prepare-store"))
+            {
+                string project = After(command, "-p"), password = Values(After(command, "--env-file"))["SHARPER_DB_PASSWORD"];
+                if (Passwords.TryGetValue(project, out var made) && made != password)
+                    return new(1, "FATAL: password authentication failed for user \"evesharper\"");
+                Passwords[project] = password;
+                return Ok;
+            }
+            if (Is(command, "compose") && command.Arguments.Contains("down") && command.Arguments.Contains("--volumes")) Passwords.Remove(After(command, "-p"));
+            return DockerReplies()(command);
+        });
+        static string After(Command command, string option) => command.Arguments[command.Arguments.ToList().IndexOf(option) + 1];
+        static Dictionary<string, string> Values(string env) => File.Exists(env)
+            ? File.ReadAllLines(env).Where(l => l.Contains('=') && !l.StartsWith('#')).ToDictionary(l => l[..l.IndexOf('=')], l => l[(l.IndexOf('=') + 1)..].Trim('\''))
+            : [];
+    }
+
+    // The project a Compose command runs under.
+    static string ProjectOf(Command command) => command.Arguments.ToList().IndexOf("-p") is int at and >= 0 ? command.Arguments[at + 1] : "";
+
+    [SupportedOSPlatform("windows")]
+    static (PlayerWorld World, FakeRunner Runner, string WorldFolder) ProjectWorld(string install, string source, Volumes volumes)
+    {
+        PlayerWorld.Claim(install);
+        string world = Directory.CreateDirectory(Path.Combine(install, "world")).FullName;
+        File.WriteAllBytes(Path.Combine(world, "static.evescache"), [7]);
+        var runner = volumes.Runner();
+        var player = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner));
+        player.SetSource(SharperSource.Local(source));
+        return (player, runner, world);
+    }
+
+    // A world's database is its own: a new world gets a Compose project name of its own, recorded before world-setup runs,
+    // so it never meets a leftover database volume of an earlier install at the same path. The leftover is not deleted.
+    [SupportedOSPlatform("windows")]
+    internal static async Task WorldProjects(string root)
+    {
+        string source = Path.Combine(root, "source");
+        foreach (var file in Tree) { Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(source, file))!); File.WriteAllText(Path.Combine(source, file), ""); }
+        var unique = new System.Text.RegularExpressions.Regex("^sharper-world-[0-9a-f]{8}$");
+
+        // A fresh install where an earlier, deleted install left its database volume under the path's name.
+        var volumes = new Volumes();
+        string fresh = Path.Combine(root, "fresh"), leftover = ComposeStack.ProjectFor(Path.Combine(fresh, "world"));
+        volumes.Passwords[leftover] = "the deleted install's password";
+        var (world, runner, folder) = ProjectWorld(fresh, source, volumes);
+        await world.SetupWorld(WorldMode.Local("127.0.0.3"), default);
+        var record = WorldProject.Read(folder);
+        Check(record is { } made && unique.IsMatch(made.Project) && made.Project != leftover && made.MadeIn == folder && world.Env?.Project == made.Project &&
+            volumes.Passwords.ContainsKey(made.Project), "A fresh install gets a database of its own, under a new name, not the leftover one of its path.");
+        Check(volumes.RecordAtSetup is [{ } atSetup] && atSetup == record && runner.Ran.Where(c => Is(c, "compose") && !c.Arguments.Contains("version")).All(c => ProjectOf(c) == record!.Project),
+            "The name is recorded before world-setup runs, and every Compose command uses it.");
+        Check(volumes.Passwords[leftover] == "the deleted install's password", "The leftover database is not deleted.");
+
+        // Removing the uniquely named world's server alone takes its containers down; removing its data removes its volume.
+        runner.Ran.Clear();
+        await world.Remove(SetupRemoval.Parts.Server, default);
+        int down = runner.Ran.FindIndex(c => Is(c, "compose") && c.Arguments.Contains("down"));
+        Check(down >= 0 && !runner.Ran[down].Arguments.Contains("--volumes") && ProjectOf(runner.Ran[down]) == record!.Project &&
+            runner.Ran.FindIndex(c => Line(c) == "image rm evesharper/sharper:local") > down && volumes.Passwords.ContainsKey(record.Project),
+            "Removing the server alone takes the world's containers down before its image and keeps the database volume.");
+        await world.Remove(SetupRemoval.Parts.Database, default);
+        Check(!volumes.Passwords.ContainsKey(record!.Project) && volumes.Passwords.ContainsKey(leftover) && !Directory.Exists(folder),
+            "Removing a uniquely named world's data removes its own volume and only that.");
+
+        // A world set up to the end before the record keeps its name and its database.
+        volumes = new Volumes();
+        string done = Path.Combine(root, "done"), doneWorld = Path.Combine(done, "world"), kept = ComposeStack.ProjectFor(doneWorld);
+        PlayerWorld.Claim(done);
+        WriteEnv(doneWorld, "local", kept);
+        File.WriteAllText(Path.Combine(done, SetupRemoval.ReadyFile), kept);
+        volumes.Passwords[kept] = "secret";
+        (world, runner, folder) = ProjectWorld(done, source, volumes);
+        Check(world.Env?.Project == kept && WorldProject.Read(folder) == new WorldProject(kept, folder),
+            "A world set up before the record keeps its name, recorded as made in its folder.");
+        await world.SetupWorld(WorldMode.Local("127.0.0.3"), default);
+        Check(volumes.Passwords.Count == 1 && volumes.Passwords[kept] == "secret" && world.Env?.Project == kept,
+            "Setting it up again uses its own database.");
+
+        // A world whose setup never finished (the owner's folder: world-setup wrote a new password, the leftover volume
+        // refused it) gets a new name on the next try, keeps its password and never touches the leftover.
+        volumes = new Volumes();
+        string unfinished = Path.Combine(root, "unfinished"), unfinishedWorld = Path.Combine(unfinished, "world");
+        leftover = ComposeStack.ProjectFor(unfinishedWorld);
+        PlayerWorld.Claim(unfinished);
+        WriteEnv(unfinishedWorld, "local", leftover);
+        volumes.Passwords[leftover] = "the deleted install's password";
+        (world, runner, folder) = ProjectWorld(unfinished, source, volumes);
+        await world.SetupWorld(WorldMode.Local("127.0.0.3"), default);
+        Check(WorldProject.Read(folder) is { } renamed && unique.IsMatch(renamed.Project) && world.Env?.Project == renamed.Project &&
+            volumes.Passwords.GetValueOrDefault(renamed.Project) == "secret" && File.Exists(Path.Combine(unfinished, SetupRemoval.ReadyFile)),
+            "An unfinished world is set up under a new name with the password its sharper.env holds.");
+        Check(volumes.Passwords[leftover] == "the deleted install's password" && !runner.Ran.Any(c => c.Arguments.Contains(leftover)),
+            "No command runs on the leftover database's project.");
+
+        // Copied: the original still holds the world. The copy gets a name of its own and is set up again.
+        volumes = new Volumes();
+        string original = Path.Combine(root, "original"), copy = Path.Combine(root, "copy"), moved = Path.Combine(root, "moved");
+        (world, _, folder) = ProjectWorld(original, source, volumes);
+        await world.SetupWorld(WorldMode.Local("127.0.0.3"), default);
+        string first = WorldProject.Read(folder)!.Project;
+        CopyFolder(original, copy);
+        var (copied, copyRunner, copyFolder) = ProjectWorld(copy, source, volumes);
+        Check(copied.Env is { } copyEnv && unique.IsMatch(copyEnv.Project) && copyEnv.Project != first && copyEnv.World == copyFolder &&
+            WorldProject.Read(copyFolder) == new WorldProject(copyEnv.Project, copyFolder) && !copied.Configured && world.Env?.Project == first,
+            "A copied world gets a name of its own and is set up again; the original keeps its own.");
+        await copied.Remove(SetupRemoval.Parts.Database, default);
+        Check(volumes.Passwords.ContainsKey(first) && !copyRunner.Ran.Any(c => c.Arguments.Contains(first)), "Removing the copy's data never touches the original's database.");
+
+        // Moved: the original folder is gone, then holds a new install of its own. The moved world keeps its name and its
+        // database, which is not deleted from here.
+        Directory.Move(original, moved);
+        var (movedWorld, movedRunner, movedFolder) = ProjectWorld(moved, source, volumes);
+        Check(movedWorld.Env is { } movedEnv && movedEnv.Project == first && movedEnv.World == movedFolder && movedWorld.Configured,
+            "A moved world keeps its name and stays set up, now mounting the folder it is in.");
+        (world, _, _) = ProjectWorld(original, source, volumes);
+        await world.SetupWorld(WorldMode.Local("127.0.0.3"), default);
+        Check(WorldProject.Read(Path.Combine(original, "world"))?.Project is { } again && again != first &&
+            new PlayerWorld(moved, new Progress<string>(), null, movedRunner, Engine(movedRunner)).Env?.Project == first,
+            "A new install where the moved world was made gets its own name and leaves the moved world its name.");
+        await Throws<InvalidOperationException>(() => movedWorld.Remove(SetupRemoval.Parts.Database, default), "A moved world's database is not deleted from here.", "moved here");
+        Check(volumes.Passwords.ContainsKey(first) && !movedRunner.Ran.Any(c => c.Arguments.Contains("down")), "The refusal comes before anything is removed.");
+    }
+
+    static void CopyFolder(string from, string to)
+    {
+        foreach (string file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        {
+            string target = Path.Combine(to, Path.GetRelativePath(from, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target);
+        }
     }
 }

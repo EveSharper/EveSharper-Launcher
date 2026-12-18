@@ -224,7 +224,7 @@ internal static class OldWorldMoveChecks
             !Ran(runner, "DROP DATABASE"), "The old world is restored into a new database of the move's own; no database is dropped.");
         var restore = ran.Single(c => Tool(c).StartsWith("pg_restore", StringComparison.Ordinal));
         Check(Tool(restore) == $"pg_restore -h db -U evesharper -d {restored} --no-owner --no-acl --exit-on-error --single-transaction /move/old-world.dump" &&
-            restore.Arguments.Contains("--network") && restore.Arguments.Contains(Project + "_default") && restore.Environment["PGPASSWORD"] == "secret" &&
+            restore.Arguments.Contains("--network") && restore.Arguments.Contains(SharperEnv.Read(Path.Combine(install, "world"))!.Project + "_default") && restore.Environment["PGPASSWORD"] == "secret" &&
             restore.Arguments.Any(a => a.EndsWith(",readonly", StringComparison.Ordinal)), "pg_restore restores into the new world's database on its Compose network.");
         Check(ran.Where(c => Is(c, "run")).All(c => c.File == "docker" && c.Arguments.Take(4).SequenceEqual(["run", "--rm", "--pull", "never"]) && c.Arguments.Contains(Image)),
             "Every copy step runs in a one-off container of compose.yaml's database image, never pulling a new one.");

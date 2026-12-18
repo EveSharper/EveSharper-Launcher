@@ -80,6 +80,21 @@ if (args is ["server-save"])
     Console.WriteLine("Passed server save import checks.");
     return;
 }
+// Runs only the hosting checks (Docker, source, Compose, tools, start-client, world commands, the world's Compose
+// project): hosting; or only the world's Compose project: hosting world-project.
+if (args is ["hosting"] or ["hosting", "world-project"])
+{
+    var only = Directory.CreateTempSubdirectory("evesharper-hosting-checks-");
+    try
+    {
+        if (args.Length == 1) await HostingChecks.Run(only.FullName);
+        else if (OperatingSystem.IsWindows()) await HostingChecks.WorldProjects(only.FullName);
+        else throw new PlatformNotSupportedException("The world's Compose project checks run on Windows.");
+    }
+    finally { only.Delete(recursive: true); }
+    Console.WriteLine("Passed hosting checks.");
+    return;
+}
 // Runs only the archive download checks: archive-download.
 if (args is ["archive-download"])
 {

@@ -144,8 +144,8 @@ internal sealed class PlayerWorld
     // The source shown to the player (source show, world status, Settings): before anything is installed, the Sharper zip
     // in the folder, which the install builds, else the folder's source.
     internal SharperSource Shown => Source.IsMain && InstalledSharper == null && SharperZip.Find(root) is { } zip ? SharperSource.FromZip(zip) : Source;
-    // The world's sharper.env, made this folder's own first: every Compose command reads it through here.
-    internal SharperEnv? Env => OwnEnv();
+    // The world's sharper.env, made this folder's own first (Own): every Compose command reads it through here.
+    internal SharperEnv? Env => Own(make: false).Env;
     NativeTools Tools => new(commands, Dotnet, Path.Combine(root, NativeTools.Folder));
 
     string SdkDotnet => Path.Combine(root, NativeTools.SdkFolder, "dotnet.exe");
@@ -325,31 +325,70 @@ internal sealed class PlayerWorld
         foreach (var aside in old) Directory.Delete(aside, true);
     }
     ComposeStack Stack => new(docker.Cli, SourceFolder, WorldFolder);
-    string Project => Env?.Project ?? ComposeStack.ProjectFor(WorldFolder);
+    // The world's Compose project, recorded the first time it is needed for setup, before world-setup runs.
+    string Project => Own(make: true).Record!.Project;
 
-    // A sharper.env names the world folder it was written for (SHARPER_WORLD, which Compose mounts) and its Compose
-    // project, whose volume holds the world's database. In a copied folder both still name the original world, so every
-    // command would mount the original's files and reach its database, and removing the copy's data would delete the
-    // original's. A copy (the named folder still holds its sharper.env) gets a project of its own and is set up again;
-    // a moved folder (the named folder is gone) keeps its project, so its database stays with it.
-    SharperEnv? OwnEnv()
+    // The world's Compose project record and its sharper.env, made this folder's own: every Compose command reads them
+    // through here. The record is made for a new world (make) and for a world from before it, and sharper.env is
+    // rewritten to name the record's project and this folder (SHARPER_WORLD, which Compose mounts).
+    // - A world from before the record that was set up to the end, or whose server alone was removed, keeps the database
+    //   its sharper.env names. A world whose setup never finished holds no player data yet: it gets a new database, so it
+    //   never meets a leftover database of its folder's earlier name, made by a deleted install with another password.
+    // - A copied folder (the folder its sharper.env names still holds this world's project) gets a project of its own and
+    //   is set up again, so removing the copy's data never deletes the original's. A moved folder (that folder is gone,
+    //   or holds another world) keeps its project, so its database stays with it.
+    (WorldProject? Record, SharperEnv? Env) Own(bool make)
     {
         var env = SharperEnv.Read(WorldFolder);
-        if (env?.World is not { } named) return env;
-        string here = Path.TrimEndingDirectorySeparator(Path.GetFullPath(WorldFolder)), there;
-        try { there = Path.TrimEndingDirectorySeparator(Path.GetFullPath(named)); }
-        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException) { there = ""; }
-        if (there.Equals(here, StringComparison.OrdinalIgnoreCase) || SameFolder(here, there)) return env;
-        var changes = new Dictionary<string, string> { ["SHARPER_WORLD"] = here };
-        if (there.Length > 0 && File.Exists(Path.Combine(there, "sharper.env")))
+        var record = WorldProject.Read(WorldFolder);
+        var read = record;
+        if (record == null)
         {
-            // Not set up until world setup has run for the new project; the marker goes first, so a rewrite that
-            // fails leaves the copy unready and found again.
-            File.Delete(ReadyMarker);
-            changes["COMPOSE_PROJECT_NAME"] = ComposeStack.ProjectFor(WorldFolder);
+            if (env == null && !make) return (null, null);
+            record = env != null && (File.Exists(ReadyMarker) || SetupRemoval.Removed(root, true))
+                ? new(env.Project, env.Project == ComposeStack.ProjectFor(WorldFolder) ? ComposeStack.FullFolder(WorldFolder)
+                    : env.World is { } named && !IsHere(named) ? Full(named) : "")
+                : WorldProject.New(WorldFolder);
         }
+        if ((env != null ? env.World : record.MadeIn) is { Length: > 0 } last && !IsHere(last) && Holds(last, record.Project))
+        {
+            // Not set up until world setup has run for the new project; the marker goes first, so a rewrite that fails
+            // leaves the copy unready and found again.
+            File.Delete(ReadyMarker);
+            record = WorldProject.New(WorldFolder);
+        }
+        if (record != read) record.Write(WorldFolder);
+        if (env == null) return (record, null);
+        var changes = new Dictionary<string, string>();
+        if (env.World is { } world && !IsHere(world)) changes["SHARPER_WORLD"] = ComposeStack.FullFolder(WorldFolder);
+        if (env.Project != record.Project) changes["COMPOSE_PROJECT_NAME"] = record.Project;
+        if (changes.Count == 0) return (record, env);
         SharperEnv.Rewrite(WorldFolder, changes);
-        return SharperEnv.Read(WorldFolder);
+        return (record, SharperEnv.Read(WorldFolder));
+    }
+
+    // A path in full, or empty when it is no path.
+    static string Full(string path)
+    {
+        try { return ComposeStack.FullFolder(path); }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException) { return ""; }
+    }
+
+    // Whether a path names this world folder (also through a link or another drive letter for it).
+    bool IsHere(string path)
+    {
+        string here = ComposeStack.FullFolder(WorldFolder), there = Full(path);
+        return there.Equals(here, StringComparison.OrdinalIgnoreCase) || SameFolder(here, there);
+    }
+
+    // Whether another world folder holds the world of this project: its record names it, or, with no record yet, its
+    // sharper.env does.
+    static bool Holds(string world, string project)
+    {
+        string folder = Full(world);
+        if (folder.Length == 0) return false;
+        try { return (WorldProject.Read(folder)?.Project ?? SharperEnv.Read(folder)?.Project) == project; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException) { return false; }
     }
 
     // Whether two paths reach one folder (a link or another drive letter for it): a file made in one shows in the other.
@@ -802,6 +841,8 @@ internal sealed class PlayerWorld
         options.Mode.Validate();
         Claim(root);
         using var operation = Lock();
+        // The world's Compose project is recorded before any step runs, so the steps side by side all use the one name.
+        _ = Project;
         var work = new PrepareWork(this, options);
         // The steps write beside each other, so the space all of them need is checked before any starts: the client's
         // download and unpacked files, the static data export when the game data is built here, and the .NET SDK.
@@ -1365,8 +1406,8 @@ internal sealed class PlayerWorld
     {
         if (parts.HasFlag(SetupRemoval.Parts.Database) && Env != null && Source.Current(root) == null)
             throw new InvalidOperationException("Removing the world's database needs Sharper's source. Fetch it again first (source fetch).");
-        // The database volume is deleted only under this folder's own project; a moved world keeps the one it had.
-        if (parts.HasFlag(SetupRemoval.Parts.Database) && Env is { } own && own.Project != ComposeStack.ProjectFor(WorldFolder))
+        // The database volume is deleted only when it was made in this folder; a moved world keeps the one it had.
+        if (parts.HasFlag(SetupRemoval.Parts.Database) && Own(make: false) is { Env: { } own, Record: { } record } && !IsHere(record.MadeIn))
             throw new InvalidOperationException($"This world was moved here from another folder, and its database is kept under the name it had there ({own.Project}). " +
                 "The launcher deletes only a database it set up in this folder, so nothing was removed.");
         bool client = parts.HasFlag(SetupRemoval.Parts.Client) && SupportsLocalPlay && SetupRemoval.Claimed(root);
@@ -1377,9 +1418,11 @@ internal sealed class PlayerWorld
         {
             await docker.Ensure(false, token);
             if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before removing it.");
-            // The database lives in a Docker volume; only removing the world's data deletes it.
+            // The database lives in a Docker volume; only removing the world's data deletes it. Removing the server alone
+            // removes the world's containers and keeps the volume.
             if (parts.HasFlag(SetupRemoval.Parts.Database))
                 await commands.Checked(Stack.Down(env, removeData: true), "Removing the world's database volume", token);
+            else await commands.Checked(Stack.Down(env), "Removing the world's containers", token);
             if (parts.HasFlag(SetupRemoval.Parts.Server)) await commands.Run(ComposeStack.RemoveImage(docker.Cli), token);
         }
         // start-client keeps its container's read permission on the client folder, and a record of it, until --revoke,

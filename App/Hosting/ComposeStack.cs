@@ -55,6 +55,36 @@ internal sealed record SharperEnv(string Project, string Mode, string? Bind, str
     }
 }
 
+// The world's Compose project as the launcher records it in the world folder (compose-project.json): the name its
+// database volume lives under, and the world folder it was made in (empty when that is not known). A new world gets a
+// name of its own, never one taken from its path, so a world set up where an earlier install was deleted never meets
+// that install's leftover database. The record wins over sharper.env's COMPOSE_PROJECT_NAME.
+internal sealed record WorldProject(string Project, string MadeIn)
+{
+    internal const string FileName = "compose-project.json";
+
+    internal static WorldProject? Read(string world)
+    {
+        string path = Path.Combine(world, FileName);
+        if (!File.Exists(path)) return null;
+        WorldProject? record;
+        try { record = JsonSerializer.Deserialize<WorldProject>(File.ReadAllBytes(path)); }
+        catch (JsonException) { record = null; }
+        return record is { Project.Length: > 0, MadeIn: not null } ? record
+            : throw new InvalidDataException($"The world's {FileName} is damaged. Restore it, or remove the world's database and set it up again.");
+    }
+
+    internal void Write(string world)
+    {
+        Directory.CreateDirectory(world);
+        PlayerAssets.ReplaceClientFile(Path.Combine(world, FileName), JsonSerializer.SerializeToUtf8Bytes(this));
+    }
+
+    // The world folder's name and eight random hex digits.
+    internal static WorldProject New(string world) =>
+        new($"sharper-{ComposeStack.FolderName(world)}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant()}", ComposeStack.FullFolder(world));
+}
+
 internal sealed record StackStatus(bool Running, bool Healthy, string Summary);
 
 // Builds the docker compose command lines ./sharper runs, for a world folder and a Sharper source tree. Windows has no
@@ -68,15 +98,24 @@ internal sealed class ComposeStack(string docker, string source, string world)
     string File(string name) => Path.Combine(source, name);
     string EnvFile => Path.Combine(world, "sharper.env");
 
-    // Like ./sharper: the world folder name plus a short hash of its path, so two worlds never share a project.
+    // The name launchers before the record gave a world, like ./sharper: the world folder name plus a short hash of its
+    // path. A world from before the record that has this name was set up in the folder it is in.
     internal static string ProjectFor(string world)
     {
-        string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(world));
-        var name = new StringBuilder();
-        foreach (char c in Path.GetFileName(full).ToLowerInvariant())
-            name.Append(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_' ? c : '-');
+        string full = FullFolder(world);
         string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(full.ToLowerInvariant()))).ToLowerInvariant()[..6];
-        return $"sharper-{name}-{hash}";
+        return $"sharper-{FolderName(full)}-{hash}";
+    }
+
+    internal static string FullFolder(string folder) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+
+    // A folder's name as a Compose project name may hold it.
+    internal static string FolderName(string folder)
+    {
+        var name = new StringBuilder();
+        foreach (char c in Path.GetFileName(FullFolder(folder)).ToLowerInvariant())
+            name.Append(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_' ? c : '-');
+        return name.ToString();
     }
 
     // Setup runs before sharper.env exists; these only fill compose.yaml's names. SHARPER_UID/GID stay unset so the
