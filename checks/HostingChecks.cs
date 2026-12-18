@@ -1429,8 +1429,8 @@ internal static partial class HostingChecks
             {
                 string sql = arguments[arguments.IndexOf("-c") + 1];
                 Saw(sql);
-                // The database player.store names when a restore drops a database.
-                if (sql.StartsWith("DROP DATABASE", StringComparison.Ordinal) && restoring != null) storeAtDrop = File.ReadAllLines(StoreOf(restoring))[1];
+                // The database player.store names when a restore first drops a database.
+                if (sql.StartsWith("DROP DATABASE", StringComparison.Ordinal) && restoring != null) storeAtDrop ??= File.ReadAllLines(StoreOf(restoring))[1];
                 return Ok;
             }
             if (Is(command, "compose") && arguments.Contains("ps")) return new(0, "");
@@ -1584,6 +1584,7 @@ internal static partial class HostingChecks
             "A restore refused for its missing zip changes nothing: no build, no database command, the store and the installed Sharper as they were.");
         File.Move(away, zip);
         restoring = zipInstall;
+        storeAtDrop = null;
         await zipWorld.RestoreCopy(default);
         Check(Runs(zipWorld, zipInstall, zipSource, "VERSION-Z") && File.ReadAllLines(StoreOf(zipInstall))[1] is var back && back != zipDatabase &&
             storeAtDrop == back && events.Contains($"DROP DATABASE IF EXISTS {zipDatabase} WITH (FORCE)"),
