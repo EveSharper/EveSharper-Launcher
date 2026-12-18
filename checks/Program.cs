@@ -58,12 +58,14 @@ if (args is ["live-download", var liveFolder, var liveConnections, var liveSecon
     return;
 }
 // Takes and restores a world copy with the launcher's own commands against a real PostgreSQL: live-world-copy <world
-// folder> <source folder>. The world folder holds sharper.env (its Compose project and database password) and
+// folder> <source folder>. The world folder holds sharper.env (its Compose project, which a compose-project.json there
+// decides over, and its database password) and
 // player.store (its database on line 2), the source folder a compose.yaml naming the database image, and a container of
 // that image answers as db on the project's network. The copy stays in the world folder's before-update.
 if (args is ["live-world-copy", var liveWorld, var liveSource])
 {
     var env = SharperEnv.Read(liveWorld) ?? throw new Exception("No sharper.env in " + liveWorld);
+    if (WorldProject.Read(liveWorld) is { } recorded) env = env with { Project = recorded.Project };
     var copy = new WorldCopy(SystemCommands.Instance, "docker", new ComposeStack("docker", liveSource, liveWorld), env, new HostingChecks.SyncProgress([]));
     string old = WorldCopy.Database(liveWorld) ?? throw new Exception("No player.store in " + liveWorld);
     var taken = await copy.Take(old, SharperSource.Main, null, "a throwaway live proof", default);

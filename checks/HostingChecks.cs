@@ -1440,11 +1440,14 @@ internal static partial class HostingChecks
             return DockerReplies()(command);
         });
         static string Sha256(string file) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file))).ToLowerInvariant();
-        // A world set up in the install: its sharper.env (its own Compose project) and a store naming its database.
+        // A world set up in the install: its recorded Compose project (which decides over the older name its sharper.env
+        // still holds), its sharper.env and a store naming its database.
+        string Recorded(string install) => "sharper-throwaway-recorded-" + Path.GetFileName(install);
         string Hosted(string install)
         {
             string database = "es_" + Guid.NewGuid().ToString("N");
             WriteEnv(Path.Combine(install, "world"), "local", project);
+            new WorldProject(Recorded(install), ComposeStack.FullFolder(Path.Combine(install, "world"))).Write(Path.Combine(install, "world"));
             File.WriteAllText(StoreOf(install), "Host=db\n" + database + "\n");
             return database;
         }
@@ -1487,10 +1490,10 @@ internal static partial class HostingChecks
             copy.Sha256 == Sha256(Path.Combine(copyFolder, WorldCopy.DumpFile)) && File.ReadAllText(Path.Combine(copyFolder, WorldCopy.DumpFile)) == "dump 1",
             "The world's database is copied while the installed source is still in place, recording the Sharper it ran and the dump's SHA-256.");
         var dump = dumpCommand!.Arguments.ToList();
-        Check(dump[dump.IndexOf("--network") + 1] == project + "_default" && dump.Contains("postgres:17") && dump.Contains("--pull") &&
+        Check(dump[dump.IndexOf("--network") + 1] == Recorded(install) + "_default" && SharperEnv.Read(worldFolder)!.Project == Recorded(install) && dump.Contains("postgres:17") && dump.Contains("--pull") &&
             dump.SkipWhile(a => a != "pg_dump").SequenceEqual(["pg_dump", "-h", "db", "-U", "evesharper", "-d", database, "-Fc", "-f", "/copy/" + WorldCopy.DumpFile]) &&
             dumpCommand.Environment["PGPASSWORD"] == "secret" && !dump.Contains("secret"),
-            "The copy dumps the database player.store names, on the network of the project sharper.env names, the password only in the environment.");
+            "The copy dumps the database player.store names, on the network of the world's recorded project (not sharper.env's older name, nor one from its path), the password only in the environment.");
         Check(events.IndexOf("db up") < events.IndexOf("pg_dump") && events.IndexOf("pg_dump") < events.LastIndexOf("db stop") &&
             world.LastUpdate!.Select(row => row.Name).SequenceEqual([InstallPlan.WorldCopy, InstallPlan.Source, InstallPlan.Tools, InstallPlan.Image]) &&
             world.LastUpdate!.All(row => row.State == StepState.Done && row.Start != null),
