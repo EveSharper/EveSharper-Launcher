@@ -186,12 +186,13 @@ internal static class InstallRunChecks
         var shown = new Lines();
         var lines = new StepLines(shown, new StepRowLines(shown));
         var clientSaid = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sdeSaid = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         const string Sde = "Downloading the static data 0.4 / 0.9 GB", Download = "Downloading EVE client 12.4 / 33.2 GB · 11 MB/s · 31 min left";
-        // The static data download starts first (it needs nothing) and is still running when the client says its line.
-        work.Does[InstallPlan.StaticData] = async _ => { lines.Report(Sde); await clientSaid.Task; };
+        // The static data download starts first (it needs nothing), says its line, and is still running when the client says its own.
+        work.Does[InstallPlan.StaticData] = async _ => { lines.Report(Sde); sdeSaid.SetResult(); await clientSaid.Task; };
         work.Does[InstallPlan.Client] = async _ =>
         {
-            await work.Started(InstallPlan.StaticData);
+            await sdeSaid.Task;
             lines.Report(Download);
             clientSaid.SetResult();
             await work.Finished(InstallPlan.StaticData);
