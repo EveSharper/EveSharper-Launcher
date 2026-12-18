@@ -32,12 +32,16 @@ internal sealed record ChunkList(long ChunkBytes, IReadOnlyList<string> Sha256);
 // Downloads one pinned archive with several ranged connections into "<target>.partial", recording each finished part's
 // SHA-256 in "<target>.partial.json" so a cancelled, crashed or rebooted download resumes with the parts it lacks.
 // The archive is defined by its hash, so it may come from any of several sources, tried in order: a source is probed only
-// when it is needed, and one that fails a part Attempts times is left for the next. With pinned Chunks each chunk is
-// checked as soon as its parts are in, and a damaged chunk is downloaded again, from the next source.
+// when it is needed, and one that fails a part Attempts times is left for the next. An archive.org source is downloaded
+// from all the item's data nodes at once, as its metadata names them, each over its own connections; a connection takes
+// the next part when it has finished one, so a faster node sends more parts, and a node that fails a part Attempts
+// times is left for the others. With pinned Chunks each chunk is checked as soon as its parts are in, and a damaged
+// chunk is downloaded again, from the next source.
 // The finished file must match the archive's pinned SHA-256; a mismatch is traced to the parts that changed on disk.
 internal sealed class ArchiveDownload(HttpClient http)
 {
     internal HttpClient Http { get; } = http;
+    // Connections per server: per data node for an archive.org source.
     internal int Connections { get; init; } = 8;
     // The size of one part; by default the archive is cut into parts of up to 32 MB, at least four per connection.
     // With Chunks a part is a whole fraction of a chunk.
@@ -163,12 +167,51 @@ internal sealed class ArchiveDownload(HttpClient http)
         return new State(sha256, bytes, partBytes, blocks, false);
     }
 
-    // One place the archive can be downloaded from. Node: where its parts go, the server its URL redirected to.
+    // An archive.org download URL (https://archive.org/download/<item>/<file>) names an item whose metadata lists the
+    // data nodes that hold it, d1 and d2; the file is at https://<node><dir>/<file> on each. Null when the URL names no
+    // item or its metadata cannot be read.
+    async Task<IReadOnlyList<Uri>?> DataNodes(Uri url, CancellationToken token)
+    {
+        string[] path = url.AbsolutePath.Split('/');
+        if (url.IsFile || path is not ["", "download", { Length: > 0 } item, _, ..] || path[^1].Length == 0) return null;
+        string file = string.Join('/', path[3..]);
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+        attempt.CancelAfter(Stall);
+        try
+        {
+            using var response = await Http.GetAsync(new Uri(url, "/metadata/" + item), attempt.Token);
+            if (!response.IsSuccessStatusCode) return null;
+            using var metadata = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(attempt.Token), default, attempt.Token);
+            var root = metadata.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("dir", out var dir) || dir.GetString() is not ['/', ..] folder) return null;
+            var nodes = new List<Uri>();
+            foreach (string name in new[] { "d1", "d2" })
+                if (root.TryGetProperty(name, out var host) && host.ValueKind == JsonValueKind.String &&
+                    Uri.TryCreate($"{url.Scheme}://{host.GetString()}{folder}/{file}", UriKind.Absolute, out var node) &&
+                    node.Authority.Equals(host.GetString(), StringComparison.OrdinalIgnoreCase) && !nodes.Contains(node))
+                    nodes.Add(node);
+            return nodes.Count > 0 ? nodes : null;
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested &&
+            ex is HttpRequestException or IOException or JsonException or OperationCanceledException or InvalidOperationException) { return null; }
+    }
+
+    // One server a source's parts go to: a data node its metadata names, or the source's own URL. At: where its parts go,
+    // the server its URL redirected to.
+    sealed class Node(Uri url)
+    {
+        internal Uri Url { get; } = url;
+        internal Uri At = url;
+        internal bool Dead;
+        internal string Host => Url.IsFile ? Url.LocalPath : Url.Authority;
+    }
+
+    // One place the archive can be downloaded from, through one or more nodes; a source with no node left is dead.
     sealed class Source(Uri url, int index)
     {
         internal Uri Url { get; } = url;
         internal int Index { get; } = index;
-        internal Uri Node = url;
+        internal List<Node> Nodes = [new(url)];
         internal bool Probed, Ranged, Dead;
         internal string Host => Url.IsFile ? Url.LocalPath : Url.Authority;
     }
@@ -301,9 +344,79 @@ internal sealed class ArchiveDownload(HttpClient http)
             if (sources.Any(other => !other.Dead)) status($"Stopped downloading {Name} from {source.Host}: {why.Message} Using the next source.");
         }
 
-        // Asks the source for the first byte. A source that honours Range sends its parts to the node it redirected to;
-        // one that ignores it keeps its whole-file answer for a single stream when no source honours Range.
+        // Gives one node of a source up for this download; the source's other nodes go on, and with none left the source is given up.
+        void Drop(Source source, Node node, Exception why)
+        {
+            string left;
+            lock (stateLock)
+            {
+                if (node.Dead || source.Dead) return;
+                left = string.Join(" and ", source.Nodes.Where(other => other != node && !other.Dead).Select(other => other.Host));
+                if (left.Length > 0) node.Dead = true;
+            }
+            if (left.Length == 0) Drop(source, why);
+            else status($"Stopped downloading {Name} from {node.Host}: {why.Message} Going on from {left}.");
+        }
+
+        // The node a connection's parts from the source go to: the connections share out over the source's live nodes. Null
+        // when the source is given up.
+        Node? NodeFor(Source source, int connection)
+        {
+            lock (stateLock)
+            {
+                if (source.Dead) return null;
+                var live = source.Nodes.Where(node => !node.Dead).ToList();
+                return live[connection % live.Count];
+            }
+        }
+
+        // How many nodes the download's connections share out over: those of the first source still in use.
+        int LiveNodes()
+        {
+            lock (stateLock)
+                return Math.Max(1, sources.FirstOrDefault(source => source is { Dead: false, Probed: true, Ranged: true })?.Nodes.Count(node => !node.Dead) ?? 1);
+        }
+
+        // An archive.org source is probed at each of the data nodes its metadata names, at once, and goes on with those
+        // that honour Range; when the metadata cannot be read or no node answers, the source's own URL is probed.
         async Task Probe(Source source, CancellationToken token)
+        {
+            if (await owner.DataNodes(source.Url, token) is { } urls)
+            {
+                var nodes = urls.Select(url => new Node(url)).ToList();
+                var answered = await Task.WhenAll(nodes.Select(node => ProbeNode(node, token)));
+                if (answered.Any(ok => ok))
+                {
+                    lock (stateLock) source.Nodes = nodes.Where((_, i) => answered[i]).ToList();
+                    (source.Probed, source.Ranged) = (true, true);
+                    return;
+                }
+            }
+            lock (stateLock) source.Nodes = [new(source.Url)];
+            await ProbeUrl(source, token);
+        }
+
+        // Asks a data node once for the first byte: whether it sends the pinned file's bytes in ranges, within Stall.
+        async Task<bool> ProbeNode(Node node, CancellationToken token)
+        {
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+            attempt.CancelAfter(owner.Stall);
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, node.Url);
+                request.Headers.Range = new RangeHeaderValue(0, 0);
+                using var response = await owner.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, attempt.Token);
+                if (response.StatusCode != HttpStatusCode.PartialContent || response.Content.Headers.ContentRange is not { Unit: "bytes", Length: var total } || total != Bytes)
+                    return false;
+                node.At = response.RequestMessage?.RequestUri ?? node.Url;
+                return true;
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or IOException or OperationCanceledException) { return false; }
+        }
+
+        // Asks the source's URL for the first byte. A source that honours Range sends its parts to the node it redirected to;
+        // one that ignores it keeps its whole-file answer for a single stream when no source honours Range.
+        async Task ProbeUrl(Source source, CancellationToken token)
         {
             for (int failures = 0; ; failures++)
             {
@@ -326,7 +439,7 @@ internal sealed class ArchiveDownload(HttpClient http)
                     if (response.Content.Headers.ContentRange is not { Unit: "bytes", Length: var total } || total != Bytes)
                         throw new InvalidDataException($"The server's {Name} has {response.Content.Headers.ContentRange?.Length} bytes; the pinned file has {Bytes}.");
                     // Later parts go straight to the server the archive redirected to.
-                    source.Node = response.RequestMessage?.RequestUri ?? source.Url;
+                    source.Nodes[0].At = response.RequestMessage?.RequestUri ?? source.Url;
                     (source.Probed, source.Ranged) = (true, true);
                     response.Dispose();
                     return;
@@ -388,25 +501,28 @@ internal sealed class ArchiveDownload(HttpClient http)
                 }
                 Interlocked.Add(ref done, -Length(part));
                 lock (stateLock) state.Blocks[part] = null;
-                bool same = await Part(part, compare: true, token);
+                bool same = await Part(part, connection: 0, compare: true, token);
                 if (same) break;
             }
             lock (stateLock) { state = state with { Checked = true }; Save(); }
         }
 
-        // Downloads the missing parts over several connections. A chunk found damaged once its parts are in puts its parts
-        // back in the queue, so a connection waits while parts are still out that may come back.
+        // Downloads the missing parts over Connections connections per node, each taking the next part from one queue when
+        // it has finished one, so each node sends parts as fast as it can. A node given up ends the connections beyond
+        // Connections per node left. A chunk found damaged once its parts are in puts its parts back in the queue, so a
+        // connection waits while parts are still out that may come back.
         async Task Parallel(CancellationToken token)
         {
             var missing = new Queue<int>(Enumerable.Range(0, state.Blocks.Length).Where(part => state.Blocks[part] == null));
             int outstanding = missing.Count;
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
-            var workers = Enumerable.Range(0, Math.Min(owner.Connections, missing.Count)).Select(async _ =>
+            var workers = Enumerable.Range(0, Math.Min(owner.Connections * LiveNodes(), missing.Count)).Select(async connection =>
             {
                 try
                 {
                     while (true)
                     {
+                        if (connection >= owner.Connections * LiveNodes()) return;
                         int part;
                         lock (missing)
                             if (!missing.TryDequeue(out part))
@@ -415,7 +531,7 @@ internal sealed class ArchiveDownload(HttpClient http)
                                 part = -1;
                             }
                         if (part < 0) { await Task.Delay(20, linked.Token); continue; }
-                        await Part(part, compare: false, linked.Token);
+                        await Part(part, connection, compare: false, linked.Token);
                         var again = await CheckChunk(part, linked.Token);
                         lock (missing)
                         {
@@ -435,21 +551,25 @@ internal sealed class ArchiveDownload(HttpClient http)
             }
         }
 
-        // Downloads one part with retries and records it. With compare, returns whether the bytes on disk were the same.
-        // A source that fails the part Attempts times is given up and the part goes on at the next source.
-        async Task<bool> Part(int part, bool compare, CancellationToken token)
+        // Downloads one part over the connection's node with retries and records it. With compare, returns whether the bytes
+        // on disk were the same. A node that fails the part Attempts times is given up and the part goes on at the source's
+        // next node, or at the next source when it has none left.
+        async Task<bool> Part(int part, int connection, bool compare, CancellationToken token)
         {
             long start = Start(part);
             int length = Length(part);
             var source = await Pick(preferred[part], token) ?? NoSourceLeft();
+            Node? tried = null;
             for (int failures = 0; ; failures++)
             {
-                if (source.Dead) { source = await Pick(source.Index + 1, token) ?? NoSourceLeft(); failures = 0; }
+                Node? node;
+                while ((node = NodeFor(source, connection)) == null) source = await Pick(source.Index + 1, token) ?? NoSourceLeft();
+                if (node != tried) (tried, failures) = (node, 0);
                 using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
                 try
                 {
                     attempt.CancelAfter(owner.Stall);
-                    using var request = new HttpRequestMessage(HttpMethod.Get, source.Node);
+                    using var request = new HttpRequestMessage(HttpMethod.Get, node.At);
                     request.Headers.Range = new RangeHeaderValue(start, start + length - 1);
                     using var response = await owner.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, attempt.Token);
                     Accept(response);
@@ -465,9 +585,9 @@ internal sealed class ArchiveDownload(HttpClient http)
                 }
                 catch (Exception ex) when (Retryable(ex, token))
                 {
-                    source.Node = source.Url;
+                    node.At = node.Url;
                     if (failures + 1 >= owner.Attempts)
-                        Drop(source, new IOException($"Could not download part {part + 1} of {Name} after {owner.Attempts} tries: {ex.Message}", ex));
+                        Drop(source, node, new IOException($"Could not download part {part + 1} of {Name} after {owner.Attempts} tries: {ex.Message}", ex));
                     else await Retry(failures, ex, $"download part {part + 1} of", token);
                 }
             }

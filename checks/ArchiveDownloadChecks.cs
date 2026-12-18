@@ -13,7 +13,9 @@ using EveSharper.Launcher;
 // the checksum and only that part is downloaded again, failed parts are retried, an earlier launcher's partial download
 // is reused after its end is checked, and progress reports bytes, speed and time left at least every second. With pinned
 // chunks a damaged chunk is downloaded again as soon as it is found, from the next source when one keeps sending it
-// damaged, dead sources are left, and the whole-file check finds a damaged chunk among reused parts.
+// damaged, dead sources are left, and the whole-file check finds a damaged chunk among reused parts. An archive.org-shaped
+// source downloads from both data nodes its metadata names at once, the faster node sends more parts, a failing node is
+// left for the other, and metadata that cannot be read leaves the download on the source's own URL.
 internal static class ArchiveDownloadChecks
 {
     const int Part = 1 << 20;
@@ -40,6 +42,10 @@ internal static class ArchiveDownloadChecks
         await NextSource(Folder(root, "next-source"));
         await DeadSources(Folder(root, "dead-sources"));
         await ReusedChunk(Folder(root, "reused-chunk"));
+        await BothNodes(Folder(root, "both-nodes"));
+        await FasterNode(Folder(root, "faster-node"));
+        await FailingNode(Folder(root, "failing-node"));
+        await NoMetadata(Folder(root, "no-metadata"));
         if (PlayerAssets.Client.Sources is not [{ Host: "archive.org" }, ..] || PlayerAssets.Client.Chunks is { ChunkBytes: not 268435456 })
             throw new Exception("The embedded client-archive.json did not give the client its archive.org source.");
     }
@@ -138,6 +144,77 @@ internal static class ArchiveDownloadChecks
         long expected = 1 + Part + (Data.Length - 6L * Part) + 1 + ChunkBytes;
         if (server.Served != expected)
             throw new Exception($"Repairing the damaged reused chunk fetched {server.Served} bytes; {expected} were needed.");
+    }
+
+    // An archive.org-shaped source: the item's metadata on the main server names two data nodes, each its own server.
+    sealed class Item : IDisposable
+    {
+        internal readonly RangeServer Main = new(Data), D1 = new(Data), D2 = new(Data);
+        internal Uri Url => new($"http://127.0.0.1:{Main.Port}/download/item/file.zip");
+
+        internal Item(bool metadata = true)
+        {
+            if (metadata) Main.Metadata = $$"""{"d1":"127.0.0.1:{{D1.Port}}","d2":"127.0.0.1:{{D2.Port}}","dir":"/node"}""";
+            D1.Together = D2.Together = new RangeServer.Concurrency();
+        }
+
+        public void Dispose() { Main.Dispose(); D1.Dispose(); D2.Dispose(); }
+    }
+
+    static int Parts(RangeServer server) => server.Requests.Count(r => r.Status == 206 && r.To > r.From);
+
+    // Both data nodes the metadata names send parts at the same time, and the main server sends none.
+    static async Task BothNodes(string folder)
+    {
+        using var item = new Item();
+        item.D1.ChunkDelay = item.D2.ChunkDelay = TimeSpan.FromMilliseconds(5);
+        string target = Path.Combine(folder, "file.zip");
+        await Fetch(Downloader(connections: 2, chunks: Chunks), [item.Url], target);
+        Same(target, "Download from both data nodes");
+        if (Parts(item.D1) == 0 || Parts(item.D2) == 0 || Parts(item.Main) != 0 || item.D1.Together!.Most < 3)
+            throw new Exception($"The parts came {Parts(item.D1)} from d1, {Parts(item.D2)} from d2 and {Parts(item.Main)} from the main server, at most {item.D1.Together!.Most} at once over both nodes.");
+        if (item.D1.Served + item.D2.Served != Data.Length + 2)
+            throw new Exception($"The two nodes sent {item.D1.Served + item.D2.Served} bytes for a {Data.Length}-byte file and their two probes.");
+    }
+
+    // A node that takes 1.5 s per part sends only the parts its connections took first; the fast node sends the rest.
+    static async Task FasterNode(string folder)
+    {
+        using var item = new Item();
+        item.D2.ChunkDelay = TimeSpan.FromMilliseconds(100);
+        string target = Path.Combine(folder, "file.zip");
+        await Fetch(Downloader(connections: 2, chunks: Chunks), [item.Url], target);
+        Same(target, "Download from a fast and a slow data node");
+        if (Parts(item.D1) < 8 || Parts(item.D2) > 3)
+            throw new Exception($"The fast node sent {Parts(item.D1)} of the 11 parts and the slow one {Parts(item.D2)}; the fast one should send at least 8.");
+    }
+
+    // A node whose parts keep failing is left and the other node sends the whole file; the download does not fail.
+    static async Task FailingNode(string folder)
+    {
+        using var item = new Item();
+        item.D1.FailParts = true;
+        string target = Path.Combine(folder, "file.zip");
+        var status = new List<string>();
+        await Fetch(Downloader(connections: 2, chunks: Chunks), [item.Url], target, status: status);
+        Same(target, "Download past a failing data node");
+        if (!status.Any(s => s.StartsWith($"Stopped downloading file.zip from 127.0.0.1:{item.D1.Port}: ") && s.EndsWith($"Going on from 127.0.0.1:{item.D2.Port}.")))
+            throw new Exception("Leaving the failing node for the other was not reported: " + string.Join(" | ", status));
+        if (item.D1.Served != 1 || item.D2.Served != Data.Length + 1 || Parts(item.Main) != 0)
+            throw new Exception($"The failing node sent {item.D1.Served} bytes, the good one {item.D2.Served} and the main server {Parts(item.Main)} parts.");
+    }
+
+    // Metadata that cannot be read leaves the download on the source's own URL, as before.
+    static async Task NoMetadata(string folder)
+    {
+        using var item = new Item(metadata: false);
+        string target = Path.Combine(folder, "file.zip");
+        await Fetch(Downloader(connections: 2, chunks: Chunks), [item.Url], target);
+        Same(target, "Download without metadata");
+        if (item.Main.Served != Data.Length + 1 || item.D1.Served != 0 || item.D2.Served != 0)
+            throw new Exception($"Without metadata the source's URL sent {item.Main.Served} bytes and the nodes {item.D1.Served} and {item.D2.Served}.");
+        if (!item.Main.Requests.Any(r => r.Path == "/metadata/item" && r.Status == 503))
+            throw new Exception("The download did not ask for the item's metadata.");
     }
 
     static void Same(string path, string what)
@@ -326,6 +403,11 @@ internal static class ArchiveDownloadChecks
         internal readonly ConcurrentDictionary<long, int> Fail = new(), Drop = new(), Corrupt = new();
         // Every part (not the one-byte probe) is answered 503.
         internal bool FailParts;
+        // The JSON answered for /metadata/<item>; null answers 503.
+        internal string? Metadata;
+        // Counts the parts being sent at once over every server that shares it.
+        internal Concurrency? Together;
+        internal sealed class Concurrency { internal int Active, Most; }
         internal readonly ConcurrentQueue<(string Path, long From, long To, int Status)> Requests = new();
         long served;
         int active, most;
@@ -358,7 +440,8 @@ internal static class ArchiveDownloadChecks
                     if (wait.Ports.Remove(port) && wait.Ports.Count == 0) { wait.Done.TrySetResult(); waiting.Remove(wait); }
             }
         }
-        internal Uri Url => new($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}{Archive}");
+        internal int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+        internal Uri Url => new($"http://127.0.0.1:{Port}{Archive}");
 
         internal RangeServer(byte[] data)
         {
@@ -401,7 +484,16 @@ internal static class ArchiveDownloadChecks
                 if (path == Archive)
                 {
                     Requests.Enqueue((path, -1, -1, 302));
-                    await Head($"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}{Node}\r\nContent-Length: 0\r\n");
+                    await Head($"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{Port}{Node}\r\nContent-Length: 0\r\n");
+                    return;
+                }
+                if (path.StartsWith("/metadata/"))
+                {
+                    Requests.Enqueue((path, -1, -1, Metadata == null ? 503 : 200));
+                    if (Metadata == null) { await Head("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"); return; }
+                    var json = Encoding.UTF8.GetBytes(Metadata);
+                    await Head($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {json.Length}\r\n");
+                    await stream.WriteAsync(json);
                     return;
                 }
                 long from = 0, to = data.Length - 1;
@@ -424,6 +516,12 @@ internal static class ArchiveDownloadChecks
                 if (corrupt) Corrupt[from] = corrupts - 1;
                 int now = Interlocked.Increment(ref active);
                 for (int seen = most; now > seen; seen = most) Interlocked.CompareExchange(ref most, now, seen);
+                var together = partial && to > from ? Together : null;
+                if (together != null)
+                {
+                    int both = Interlocked.Increment(ref together.Active);
+                    for (int seen = together.Most; both > seen; seen = together.Most) Interlocked.CompareExchange(ref together.Most, both, seen);
+                }
                 try
                 {
                     for (long at = from; at <= to; at += 65536)
@@ -437,7 +535,11 @@ internal static class ArchiveDownloadChecks
                         if (ChunkDelay > TimeSpan.Zero && at + count <= to) await Task.Delay(ChunkDelay, stop.Token);
                     }
                 }
-                finally { Interlocked.Decrement(ref active); }
+                finally
+                {
+                    Interlocked.Decrement(ref active);
+                    if (together != null) Interlocked.Decrement(ref together.Active);
+                }
             }
             catch (IOException) { }
             catch (OperationCanceledException) { }
