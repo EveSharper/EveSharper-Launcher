@@ -9,7 +9,7 @@ try {
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view')").all().map(row => row.name));
     const sets = queries.map(q => {
       if (!tables.has(q.Table)) {
-        if (!q.Optional) throw Error("Missing EveJS table " + q.Table);
+        if (!q.Optional) throw Error("The server save has no " + q.Table + " table");
         return {Name:q.Name, Rows:null};
       }
       const stmt = db.prepare(tables.has(q.FastTable) ? q.FastSql : q.Sql);
@@ -21,6 +21,6 @@ try {
     process.stdout.write(JSON.stringify(sets));
   } finally { db.close(); }
 } catch (error) {
-  process.stderr.write("EveJS volume: " + error.message + "\n");
+  process.stderr.write("Server save volume: " + error.message + "\n");
   process.exitCode = 1;
 }

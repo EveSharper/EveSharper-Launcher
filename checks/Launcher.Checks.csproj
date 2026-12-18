@@ -13,6 +13,11 @@
     <Compile Include="../App/Hosting/*.cs" LinkBase="Hosting" />
     <Compile Include="../App/PlayerWorld.cs;../App/PlayerAssets.cs;../App/ArchiveDownload.cs;../App/Numbers.cs;../App/SetupRemoval.cs;../App/OldInstall.cs;../App/ClientFinder.cs" LinkBase="App" />
     <EmbeddedResource Include="../App/client-archive.json" LogicalName="client-archive.json" />
+    <!-- The character importer without its window, and a save from another server for it to read. -->
+    <PackageReference Include="LTRData.DiscUtils.Vhdx" Version="1.0.91" />
+    <ProjectReference Include="../vendor/DiscUtils.Ext/DiscUtils.Ext.csproj" />
+    <Compile Include="../App/Transfer/**/*.cs" Exclude="../App/Transfer/MainWindow.axaml.cs" LinkBase="Transfer" />
+    <None Include="server-save.sqlite" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../App/LauncherFeed.cs;../App/WorldSharing.cs;../App/WorldConnectionLink.cs;../App/WorldAssetCatalog.cs" LinkBase="App" />
   </ItemGroup>
 </Project>

@@ -177,7 +177,7 @@ public partial class MainWindow : Sheet
             if(found.Sources.Count==0)
             {
                 Status.Text="No supported character data found.";
-                EmptyText.Text="Choose an EveJS save, a Tranquility ESI export or a player bundle. ZIPs can contain any of these.";
+                EmptyText.Text="Choose a save from another server, a Tranquility ESI export or a player bundle. ZIPs can contain any of these.";
                 SetNotes(found.Note);
             }
             else

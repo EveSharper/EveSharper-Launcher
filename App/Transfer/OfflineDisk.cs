@@ -94,7 +94,7 @@ internal static class OfflineDisk
                         || !labels.TryGetProperty("com.docker.compose.service",out var service) || service.GetString()!="server"
                         || !labels.TryGetProperty("com.docker.compose.project.working_dir",out var folder) || folder.GetString() is not string path
                         || !installations.TryGetValue(Discovery.Canonical(path),out var version) || !entry.TryGetProperty("MountPoints",out var mounts))continue;
-                    foreach(var dest in new[]{"/var/lib/evejs/gameStore","/var/lib/evejs"})
+                    foreach(var dest in ServerSaveData.DataMounts)
                     {
                         if(!mounts.TryGetProperty(dest,out var mount))continue;
                         var relative=dest.EndsWith("gameStore")?"gamestore.sqlite":@"gameStore\gamestore.sqlite";

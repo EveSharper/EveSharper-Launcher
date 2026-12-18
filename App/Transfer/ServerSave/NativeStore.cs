@@ -40,7 +40,7 @@ internal sealed class NativeStore : IDisposable
         }
         sqlite3_busy_timeout(db, 3000);
     }
-    IOException Error() => new(Marshal.PtrToStringUTF8(sqlite3_errmsg(db)) ?? "Could not read the EveJS save.");
+    IOException Error() => new(Marshal.PtrToStringUTF8(sqlite3_errmsg(db)) ?? "Could not read the server save.");
     public List<string?[]> Query(string sql, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();

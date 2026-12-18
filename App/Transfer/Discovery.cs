@@ -9,7 +9,7 @@ namespace EveSharper.Transfer;
 
 internal sealed record Source(string Label, string Path, string? Image = null, string? Mount = null, string? Disk = null)
 {
-    public IImportFormat Format {get;init;} = ImportCatalog.EveJs;
+    public IImportFormat Format {get;init;} = ImportCatalog.ServerSave;
     public string? Archive {get;init;}
     public string Location => Archive!=null ? Archive+" › "+Path : Disk!=null ? Disk+" › "+Path : Mount ?? Path;
     public override string ToString() => Label;
@@ -39,16 +39,6 @@ internal static class Discovery
     {
         string translated = Regex.Replace(path, @"^/(?:run/desktop/mnt/host|host_mnt|mnt)/([A-Za-z])/", "$1:/");
         return Path.TrimEndingDirectorySeparator(Path.GetFullPath(translated));
-    }
-    internal static string? VersionOf(string root)
-    {
-        var config=Path.Combine(root,"config","version.json");
-        if(!File.Exists(config))return null;
-        try {
-            using var doc=JsonDocument.Parse(File.ReadAllText(config));
-            return doc.RootElement.ValueKind==JsonValueKind.Object && doc.RootElement.TryGetProperty("evejsVersion",out var version) &&
-                version.ValueKind==JsonValueKind.String ? version.GetString() : null;
-        } catch(JsonException) { return null; }
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
     static extern bool WaitNamedPipe(string name,uint timeout);
@@ -106,15 +96,15 @@ internal static class Discovery
             if (File.Exists(env))
                 foreach (var line in File.ReadLines(env))
                 {
-                    var m=Regex.Match(line,@"^\s*(?:export\s+)?(EVEJS_GAMESTORE_SQLITE_PATH|EVEJS_GAMESTORE_DATA_DIR|EVEJS_DATA_ROOT)\s*=\s*(.+?)\s*$");
+                    var m=Regex.Match(line,@"^\s*(?:export\s+)?("+string.Join('|',ServerSaveData.PathSettings)+@")\s*=\s*(.+?)\s*$");
                     if (m.Success) settings[m.Groups[1].Value]=m.Groups[2].Value.Trim().Trim('\'','"');
                 }
-            foreach(var key in new[]{"EVEJS_GAMESTORE_SQLITE_PATH","EVEJS_GAMESTORE_DATA_DIR","EVEJS_DATA_ROOT"})
+            foreach(var key in ServerSaveData.PathSettings)
             {
                 var location=Environment.GetEnvironmentVariable(key) ?? settings.GetValueOrDefault(key);
                 if(string.IsNullOrWhiteSpace(location) || location.StartsWith('/') || location.Contains('$')) continue;
                 var dir=Path.GetFullPath(location,root);
-                string candidate=key=="EVEJS_GAMESTORE_SQLITE_PATH"?dir:key=="EVEJS_DATA_ROOT"?Path.Combine(dir,"gameStore","gamestore.sqlite"):Path.Combine(dir,"..","gamestore.sqlite");
+                string candidate=key==ServerSaveData.SaveFileSetting?dir:key==ServerSaveData.DataRootSetting?Path.Combine(dir,"gameStore","gamestore.sqlite"):Path.Combine(dir,"..","gamestore.sqlite");
                 candidates.Add(candidate);
                 break;
             }
@@ -140,12 +130,12 @@ internal static class Discovery
                     string metadata = await Docker(["inspect","--format","{{.Image}}\t{{json .Mounts}}",parts[0]],null,timeout.Token);
                     string[] info = metadata.Trim().Split('\t',2);
                     using var mounts = JsonDocument.Parse(info[1]);
-                    var dataMounts=mounts.RootElement.EnumerateArray().Where(m=>m.GetProperty("Destination").GetString()?.TrimEnd('/') is "/var/lib/evejs" or "/var/lib/evejs/gameStore")
+                    var dataMounts=mounts.RootElement.EnumerateArray().Where(m=>ServerSaveData.DataMounts.Contains(m.GetProperty("Destination").GetString()?.TrimEnd('/')))
                         .OrderByDescending(m=>m.GetProperty("Destination").GetString()!.Length).Take(1);
                     foreach (var mount in dataMounts)
                     {
                         var dest = mount.GetProperty("Destination").GetString()?.TrimEnd('/');
-                        if (dest is not ("/var/lib/evejs" or "/var/lib/evejs/gameStore")) continue;
+                        if (dest == null || !ServerSaveData.DataMounts.Contains(dest)) continue;
                         var type = mount.GetProperty("Type").GetString();
                         if (type is not ("volume" or "bind")) continue;
                         var name = mount.GetProperty(type == "volume" ? "Name" : "Source").GetString()!;

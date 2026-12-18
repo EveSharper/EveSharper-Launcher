@@ -59,7 +59,7 @@ internal static class Transfer
                 var results = new List<ResultSet>();
                 foreach (var q in queries)
                 {
-                    if (!tables.Contains(q.Table) && !q.Optional) throw new InvalidDataException($"Missing EveJS table {q.Table}. Check that this is a player save.");
+                    if (!tables.Contains(q.Table) && !q.Optional) throw new InvalidDataException($"The server save has no {q.Table} table. Check that this is a player save.");
                     string sql = q.FastTable != null && tables.Contains(q.FastTable) ? q.FastSql! : q.Sql;
                     results.Add(new(q.Name,tables.Contains(q.Table) ? db.Query(sql,token) : null));
                 }
@@ -122,7 +122,7 @@ internal static class Transfer
             new("loyalty points","lpWallets",$"SELECT substr(key,18),json FROM lpWallets WHERE key IN (SELECT 'characterWallets'||char(31)||key FROM characters WHERE key IN ({keys}))",Optional:true),
             new("pending","_persistence_outbox","SELECT 1 FROM _persistence_outbox WHERE state='pending' AND table_name IN ('accounts','characters','skills','items','industryBlueprintState','walletAuthorityState','skillQueues','savedFittings','lpWallets') LIMIT 1",Optional:true)]);
         var data = await Read(source,qs,token);
-        if (data["pending"]?.Count>0) throw new IOException("EveJS still has unsaved player changes. Let it finish saving, then retry.");
+        if (data["pending"]?.Count>0) throw new IOException("The server still has unsaved player changes. Let it finish saving, then retry.");
         var current = BuildRoster(data).SelectMany(a=>a.Pilots.Select(p=>new Selection(p.Id,a.Id,a.Username,p.Name))).ToHashSet();
         if (!selected.All(current.Contains)) throw new IOException("The account roster changed. Select the folder again to refresh it.");
         Dictionary<long,JsonElement> Records(string section) => (data[section] ?? []).ToDictionary(r=>Id(r[0]),r=>{

@@ -12,7 +12,7 @@
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0"/>
     <PackageReference Include="LTRData.DiscUtils.Vhdx" Version="1.0.91" />
     <ProjectReference Include="../vendor/DiscUtils.Ext/DiscUtils.Ext.csproj" />
-    <EmbeddedResource Include="Transfer/VolumeReader.js" LogicalName="EveSharper.Transfer.VolumeReader.js"/>
+    <EmbeddedResource Include="Transfer/ServerSave/VolumeReader.js" LogicalName="EveSharper.Transfer.VolumeReader.js"/>
     <AvaloniaResource Include="Assets/Orbit.png"/>
     <AvaloniaResource Include="Assets/EveSharper.ico"/>
     <EmbeddedResource Include="$(PlayerSupportZip)" LogicalName="player-support.zip" Condition="'$(PlayerSupportZip)' != ''"/>

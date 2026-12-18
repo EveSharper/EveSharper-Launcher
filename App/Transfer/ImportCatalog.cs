@@ -17,44 +17,17 @@ internal interface IImportFormat
     Task<ImportPreview> Prepare(Source source,IReadOnlyList<Selection> selection,CancellationToken token);
 }
 
-internal sealed class EveJsFormat : IImportFormat
-{
-    public string Name=>"EveJS";
-    public bool MatchesFile(string name)=>name.Equals("gamestore.sqlite",StringComparison.OrdinalIgnoreCase);
-    public string ArchiveName(ImportFiles files,string member,CancellationToken token)
-    {
-        var parts=member.Split('/');
-        for(int n=parts.Length-1;n>=0;n--) {
-            string prefix=n==0?"":string.Join('/',parts,0,n)+"/";
-            var manifest=files.Json(prefix+"config/version.json",token);
-            if(manifest is JsonElement {ValueKind:JsonValueKind.Object} root &&
-                root.TryGetProperty("evejsVersion",out var version) && version.ValueKind==JsonValueKind.String)
-                return Name+" "+version.GetString();
-        }
-        return Name;
-    }
-    public void InspectFolder(string path,Dictionary<string,string> installations)
-    {
-        if(Discovery.VersionOf(path) is string version) installations[path]="EveJS "+version;
-        else if(Directory.Exists(Path.Combine(path,"server","src","gameStore")))installations[path]="EveJS · "+Path.GetFileName(path);
-    }
-    public Task<DiscoveryResult> ResolveFolders(Dictionary<string,string> installations,ProbeOptions? options,CancellationToken token)
-        => Discovery.Installations(installations,token,options);
-    public Task<List<Login>> Roster(Source source,CancellationToken token)=>Transfer.Roster(source,token);
-    public Task<ImportPreview> Prepare(Source source,IReadOnlyList<Selection> selection,CancellationToken token)=>Transfer.Prepare(source,selection,token);
-}
-
 internal static class ImportCatalog
 {
-    public static readonly IImportFormat EveJs=new EveJsFormat();
-    static readonly IImportFormat[] Formats=[EveJs,new RetailFormat(),new BundleFormat()];
+    public static readonly IImportFormat ServerSave=new ServerSaveFormat();
+    static readonly IImportFormat[] Formats=[ServerSave,new RetailFormat(),new BundleFormat()];
     static readonly HashSet<string> Exclude=new(StringComparer.OrdinalIgnoreCase){".git","node_modules"};
     static readonly HashSet<string> InstallCode=new(StringComparer.OrdinalIgnoreCase){"server","content-packs","externalservices","parity","doc","scripts","tools","docker","config"};
     static bool IsDatabase(string extension)=>extension is ".sqlite" or ".sqlite3" or ".db";
     static IImportFormat? Sniff(ImportFiles files,string file)
     {
         string extension=Path.GetExtension(file).ToLowerInvariant();
-        if(IsDatabase(extension))return files.Prefix(file,16).AsSpan().SequenceEqual("SQLite format 3\0"u8)?EveJs:null;
+        if(IsDatabase(extension))return files.Prefix(file,16).AsSpan().SequenceEqual("SQLite format 3\0"u8)?ServerSave:null;
         if(extension!=".json")return null;
         ReadOnlySpan<byte> prefix=files.Prefix(file,4096);
         if(prefix.StartsWith(new byte[]{0xef,0xbb,0xbf}))prefix=prefix[3..];
@@ -124,7 +97,7 @@ internal static class ImportCatalog
                 if((attributes&FileAttributes.ReparsePoint)!=0)continue;
                 if((attributes&FileAttributes.Directory)==0) {ReadFile(path,next.direct);continue;}
                 foreach(var f in Formats)f.InspectFolder(path,folders[f]);
-                bool install=folders[EveJs].ContainsKey(path);
+                bool install=folders[ServerSave].ContainsKey(path);
                 foreach(var child in Directory.EnumerateFileSystemEntries(path)) {
                     string name=Path.GetFileName(child);
                     if(Exclude.Contains(name) || install && InstallCode.Contains(name)) continue;

@@ -71,6 +71,15 @@ if (args is ["numbers"])
     Console.WriteLine("Passed number formatting checks.");
     return;
 }
+// Runs only the character importer's checks on a save from another server: server-save.
+if (args is ["server-save"])
+{
+    var only = Directory.CreateTempSubdirectory("evesharper-server-save-checks-");
+    try { await ServerSaveChecks.Run(only.FullName); }
+    finally { only.Delete(recursive: true); }
+    Console.WriteLine("Passed server save import checks.");
+    return;
+}
 // Runs only the archive download checks: archive-download.
 if (args is ["archive-download"])
 {
@@ -100,6 +109,7 @@ try
     NumberFormatChecks.Run();
     if (OperatingSystem.IsWindows()) SetupRemovalChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) OldInstallChecks.Run(directory.FullName);
+    if (OperatingSystem.IsWindows()) await ServerSaveChecks.Run(directory.FullName);
     if (OperatingSystem.IsWindows()) await OldWorldMoveChecks.Run(directory.FullName);
     const string launcherTag = "launcher-v9.9.9";
     var launcherBytes = "unpublished-test-fixture"u8.ToArray();
@@ -129,7 +139,7 @@ finally
     try { directory.Delete(recursive: true); }
     catch (IOException) when (!passed) { }
 }
-Console.WriteLine("Passed launcher update, archive download, asset catalog, hosting, start-client, old-install conversion, old-world move and removal checks.");
+Console.WriteLine("Passed launcher update, archive download, asset catalog, hosting, start-client, old-install conversion, server save import, old-world move and removal checks.");
 
 // Counts the bytes each server sends in parts for live-download; with refuseMetadata, the item's metadata is answered 404.
 sealed class LiveCounter(System.Collections.Concurrent.ConcurrentDictionary<string, long> perServer, bool refuseMetadata) : DelegatingHandler
