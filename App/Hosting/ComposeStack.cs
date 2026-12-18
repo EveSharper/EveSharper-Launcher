@@ -19,6 +19,28 @@ internal sealed record SharperEnv(string Project, string Mode, string? Bind, str
             values.GetValueOrDefault("SHARPER_PLAYER_PORT"), values.GetValueOrDefault("SHARPER_WORLD"));
     }
 
+    // Sharper's own writer (./sharper setup) single-quotes only these values, and its reader takes the raw text after
+    // '=': a quote around any other value becomes part of it, so a quoted COMPOSE_PROJECT_NAME made world-setup refuse
+    // the world's own project.
+    static readonly string[] Quoted = ["SHARPER_WORLD", "SHARPER_CONNECTION"];
+    // The values the launcher rewrites (Rewrite's callers).
+    static readonly string[] Rewritten = ["COMPOSE_PROJECT_NAME", "SHARPER_WORLD"];
+
+    // A sharper.env line written exactly as Sharper writes that name.
+    internal static string Line(string name, string value) => name + "=" + (Quoted.Contains(name) ? "'" + value + "'" : value);
+
+    // The values the launcher rewrites whose line is not as Sharper writes it (an earlier launcher quoted every value it
+    // wrote), with their values, so the rewrite puts them back in Sharper's form.
+    internal static Dictionary<string, string> Misformatted(string world)
+    {
+        string path = Path.Combine(world, "sharper.env");
+        var found = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!File.Exists(path)) return found;
+        foreach (var line in File.ReadAllLines(path))
+            if (Parse(line) is var (name, value) && Rewritten.Contains(name) && line != Line(name, value)) found[name] = value;
+        return found;
+    }
+
     // Sets the named values in the world's sharper.env, keeping every other line as it is.
     internal static void Rewrite(string world, IReadOnlyDictionary<string, string> changes)
     {
@@ -26,7 +48,7 @@ internal sealed record SharperEnv(string Project, string Mode, string? Bind, str
         var lines = File.ReadAllLines(path).ToList();
         foreach (var (name, value) in changes)
         {
-            string line = name + "='" + value + "'";
+            string line = Line(name, value);
             int at = lines.FindIndex(l => l.StartsWith(name + "=", StringComparison.Ordinal));
             if (at >= 0) lines[at] = line;
             else lines.Add(line);
@@ -44,14 +66,18 @@ internal sealed record SharperEnv(string Project, string Mode, string? Bind, str
         if (!File.Exists(path)) return null;
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var line in File.ReadAllLines(path))
-        {
-            int equals = line.IndexOf('=');
-            if (line.Length == 0 || line[0] == '#' || equals <= 0) continue;
-            string value = line[(equals + 1)..];
-            if (value.Length >= 2 && value[0] == '\'' && value[^1] == '\'') value = value[1..^1];
-            values[line[..equals]] = value;
-        }
+            if (Parse(line) is var (name, value)) values[name] = value;
         return values;
+    }
+
+    // A line's name and value, without the single quotes Sharper puts around some values; null for a comment.
+    static (string Name, string Value)? Parse(string line)
+    {
+        int equals = line.IndexOf('=');
+        if (line.Length == 0 || line[0] == '#' || equals <= 0) return null;
+        string value = line[(equals + 1)..];
+        if (value.Length >= 2 && value[0] == '\'' && value[^1] == '\'') value = value[1..^1];
+        return (line[..equals], value);
     }
 }
 

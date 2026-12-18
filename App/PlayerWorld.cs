@@ -465,7 +465,8 @@ internal sealed class PlayerWorld
         }
         if (record != read) record.Write(WorldFolder);
         if (env == null) return (record, null);
-        var changes = new Dictionary<string, string>();
+        // A line an earlier launcher wrote quoted is put back as Sharper writes it, even when its value is already right.
+        var changes = SharperEnv.Misformatted(WorldFolder);
         if (env.World is { } world && !IsHere(world)) changes["SHARPER_WORLD"] = ComposeStack.FullFolder(WorldFolder);
         if (env.Project != record.Project) changes["COMPOSE_PROJECT_NAME"] = record.Project;
         if (changes.Count == 0) return (record, env);

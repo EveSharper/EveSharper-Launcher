@@ -247,12 +247,12 @@ internal static partial class HostingChecks
     {
         Directory.CreateDirectory(world);
         File.WriteAllText(Path.Combine(world, "sharper.env"), $"""
-            # written by world-setup
-            COMPOSE_PROJECT_NAME='{project}'
+            # written by world-setup, quoted as Sharper writes it
+            COMPOSE_PROJECT_NAME={project}
             SHARPER_MODE={mode}
             SHARPER_WORLD='{named ?? world}'
-            SHARPER_BIND='127.0.0.3'
-            SHARPER_DB_PASSWORD='secret'
+            SHARPER_BIND=127.0.0.3
+            SHARPER_DB_PASSWORD=secret
             SHARPER_CONNECTION='evesharper://play.example:26000?tls=on&pin={new string('A', 64)}'
             SHARPER_PLAYER_PORT=26000
 
@@ -1820,10 +1820,13 @@ internal static partial class HostingChecks
             return DockerReplies()(command);
         });
         static string After(Command command, string option) => command.Arguments[command.Arguments.ToList().IndexOf(option) + 1];
-        static Dictionary<string, string> Values(string env) => File.Exists(env)
-            ? File.ReadAllLines(env).Where(l => l.Contains('=') && !l.StartsWith('#')).ToDictionary(l => l[..l.IndexOf('=')], l => l[(l.IndexOf('=') + 1)..].Trim('\''))
-            : [];
+        static Dictionary<string, string> Values(string env) => File.Exists(env) ? SharperReads(env) : [];
     }
+
+    // sharper.env as Sharper's ReadEnv reads it: the raw text after '=', quotes and all, the last line of a name winning.
+    static Dictionary<string, string> SharperReads(string env) =>
+        File.ReadAllLines(env).Where(line => line.Length > 0 && line[0] != '#' && line.Contains('='))
+            .GroupBy(line => line[..line.IndexOf('=')]).ToDictionary(group => group.Key, group => group.Last()[(group.Last().IndexOf('=') + 1)..], StringComparer.Ordinal);
 
     // The project a Compose command runs under.
     static string ProjectOf(Command command) => command.Arguments.ToList().IndexOf("-p") is int at and >= 0 ? command.Arguments[at + 1] : "";
@@ -1914,6 +1917,9 @@ internal static partial class HostingChecks
         Check(copied.Env is { } copyEnv && unique.IsMatch(copyEnv.Project) && copyEnv.Project != first && copyEnv.World == copyFolder &&
             WorldProject.Read(copyFolder) == new WorldProject(copyEnv.Project, copyFolder) && !copied.Configured && world.Env?.Project == first,
             "A copied world gets a name of its own and is set up again; the original keeps its own.");
+        Check(SharperReads(Path.Combine(copyFolder, "sharper.env")) is var copyReads && copyReads["COMPOSE_PROJECT_NAME"] == copied.Env!.Project &&
+            copyReads["SHARPER_WORLD"] == "'" + copyFolder + "'",
+            "The rewritten sharper.env reads to Sharper as it writes it: the project name bare, the world folder in single quotes.");
         await copied.Remove(SetupRemoval.Parts.Database, default);
         Check(volumes.Passwords.ContainsKey(first) && !copyRunner.Ran.Any(c => c.Arguments.Contains(first)), "Removing the copy's data never touches the original's database.");
 
@@ -1930,6 +1936,24 @@ internal static partial class HostingChecks
             "A new install where the moved world was made gets its own name and leaves the moved world its name.");
         await Throws<InvalidOperationException>(() => movedWorld.Remove(SetupRemoval.Parts.Database, default), "A moved world's database is not deleted from here.", "moved here");
         Check(volumes.Passwords.ContainsKey(first) && !movedRunner.Ran.Any(c => c.Arguments.Contains("down")), "The refusal comes before anything is removed.");
+
+        // The owner's folder: an earlier launcher quoted the project name it wrote, which Sharper reads with the quotes
+        // and so refused its own project. The next setup puts the line back as Sharper writes it and changes nothing else.
+        volumes = new Volumes();
+        string quoted = Path.Combine(root, "quoted");
+        (world, _, folder) = ProjectWorld(quoted, source, volumes);
+        await world.SetupWorld(WorldMode.Local("127.0.0.3"), default);
+        string own = WorldProject.Read(folder)!.Project, envFile = Path.Combine(folder, "sharper.env");
+        File.WriteAllText(envFile, File.ReadAllText(envFile).Replace($"COMPOSE_PROJECT_NAME={own}\n", $"COMPOSE_PROJECT_NAME='{own}'\n"));
+        var before = File.ReadAllLines(envFile);
+        Check(before.Contains($"COMPOSE_PROJECT_NAME='{own}'"), "The quoted folder holds the project name in quotes, as the earlier launcher wrote it.");
+        (world, _, _) = ProjectWorld(quoted, source, volumes);
+        Check(world.Env?.Project == own && File.ReadAllLines(envFile) is var after && SharperReads(envFile)["COMPOSE_PROJECT_NAME"] == own &&
+            WorldProject.Read(folder)!.Project == own && after.Length == before.Length &&
+            after.Zip(before).All(pair => pair.First == pair.Second || pair == ($"COMPOSE_PROJECT_NAME={own}", $"COMPOSE_PROJECT_NAME='{own}'")),
+            "A quoted project name is put back as Sharper writes it on the launcher's next look at the world, and no other line changes.");
+        await world.SetupWorld(WorldMode.Local("127.0.0.3"), default);
+        Check(SharperReads(envFile)["COMPOSE_PROJECT_NAME"] == own && volumes.Passwords.Count == 1, "world-setup then keeps the world's own project and database.");
     }
 
     static void CopyFolder(string from, string to)
