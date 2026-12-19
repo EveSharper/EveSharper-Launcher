@@ -178,6 +178,8 @@ internal static class Cli
         var progress = new ConsoleProgress();
         string folder = Path.GetFullPath(parsed.Folder ?? DefaultFolder(ProfileDirectory));
         var world = new PlayerWorld(folder, progress, parsed.SupportZip == null ? null : Path.GetFullPath(parsed.SupportZip));
+        // The world's database stays up for the command's account actions and is stopped again when it ends.
+        await using var session = world.SessionScope();
         // An install the earlier launcher made is converted on the first start of this launcher.
         world.AdoptOldInstall();
         string? sub = tail.FirstOrDefault(w => !w.StartsWith("--", StringComparison.Ordinal));

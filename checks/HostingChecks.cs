@@ -62,8 +62,12 @@ internal static partial class HostingChecks
         if (Is(command, "version")) return new(0, "27.3.1");
         if (Is(command, "compose", "version")) return compose ? new(0, "2.29.7") : Failed;
         if (Is(command, "info")) return engine ? new(0, "27.3.1") : Failed;
+        // docker ps for a project: the world's database and a launcher session's Tools container run.
+        if (Is(command, "ps") && command.Arguments.FirstOrDefault(a => a.StartsWith(ProjectLabel, StringComparison.Ordinal)) is { } label)
+            return new(0, "") { StandardOutput = $"{label[ProjectLabel.Length..]}-db-1 db False\n{label[ProjectLabel.Length..]}-launcher-tools sharper True\n" };
         return Ok;
     };
+    const string ProjectLabel = "label=com.docker.compose.project=";
 
     static async Task Docker()
     {
@@ -1149,8 +1153,12 @@ internal static partial class HostingChecks
         await Throws<InvalidOperationException>(() => world.ApplyMode(shared, default), "A newly chosen certificate runs world setup again.", "static.evescache");
         WriteEnv(worldFolder, "local", own);
         if (OperatingSystem.IsWindows()) await Accounts(install, source, worldFolder);
+        if (OperatingSystem.IsWindows()) await Session(install, source);
         await Copies(root, install, own);
         await world.Remove(SetupRemoval.Parts.Server, default);
+        int removedTools = runner.Ran.FindIndex(c => Line(c) == $"rm -f {own}-launcher-tools");
+        Check(removedTools >= 0 && removedTools < runner.Ran.FindIndex(c => Is(c, "compose") && c.Arguments.Contains("down")),
+            "Removing the world removes a launcher session's Tools container before Compose takes the world's containers and network down.");
         Check(runner.Ran.All(c => !c.Arguments.Contains("--volumes")) && runner.Ran.Any(c => Line(c) == "image rm evesharper/sharper:local") &&
             File.Exists(Path.Combine(install, "world", "sharper.env")), "Removing the setup keeps the world's database.");
         runner.Ran.Clear();
@@ -1483,7 +1491,12 @@ internal static partial class HostingChecks
         // An accepted update copies the world's own database on its own Compose network first, then replaces the source.
         dumpFails = false;
         events.Clear();
+        int updateFrom = runner.Ran.Count;
         await world.UpdateSharper(second, default);
+        var updateRan = runner.Ran.Skip(updateFrom).ToList();
+        int releasedAt = updateRan.FindIndex(c => Line(c) == $"rm -f {world.Env!.Project}-launcher-tools");
+        Check(releasedAt >= 0 && releasedAt < updateRan.FindIndex(c => Is(c, "compose") && c.Arguments.Contains("build")),
+            "An update removes a launcher session's Tools container before it rebuilds the world's image.");
         var copy = world.LastCopy;
         Check(Runs(world, install, SharperSource.Main.At(second), "VERSION-2") && sourceAtDump == SharperSource.Main.At(first).Identity &&
             copy is { SharperSource.IsMain: true } && copy.Commit == first && copy.Description == "Sharper's main at commit " + first.Describe &&
@@ -1781,6 +1794,124 @@ internal static partial class HostingChecks
         Check(!world.HasPassword("miner") && world.RevealPassword("pilot") == "Pilot-1!" && world.RevealPassword("trader") == "Trader-1!",
             "An unreadable account list keeps every saved password.");
         unreadable = false;
+    }
+
+    // The launcher session, against a Sharper that keeps its accounts: the window begins it in the background, account
+    // actions run in containers already up (docker exec) with the database started once, the world's accounts are read once
+    // per change, the session's end stops the database it started, and stopping the world ends the session first.
+    static async Task Session(string install, string source)
+    {
+        var accounts = new List<string> { "pilot" };
+        bool serverUp = false, engine = true;
+        var startGate = new ManualResetEventSlim(true);
+        var runner = new FakeRunner(command =>
+        {
+            if (Is(command, "compose") && command.Arguments.Contains("ps"))
+                return new(0, serverUp ? """{"Service":"sharper","State":"running","Health":"healthy"}""" : "");
+            if (StartsTools(command)) startGate.Wait();
+            if (command.Arguments.Contains("list-eve-accounts"))
+                return new(0, "") { StandardOutput = string.Concat(accounts.Select((name, at) => $"{at + 1} {name} disabled=False\n")) };
+            if (command.Arguments.Contains("create-eve-account"))
+            {
+                string name = command.Arguments[^1];
+                if (accounts.Contains(name)) return new(1, "That EVE login name already exists.");
+                accounts.Add(name);
+                return new(0, "Account created: " + name);
+            }
+            return DockerReplies(engine: engine)(command);
+        });
+        static bool StartsTools(Command c) => Is(c, "compose") && c.Arguments.Contains("run") && c.Arguments.Contains("infinity");
+        // The session starts on a thread of its own: its commands are read under the runner's lock.
+        int Starts() { lock (runner.Ran) return runner.Ran.Count(StartsTools); }
+        int Lists() { lock (runner.Ran) return runner.Ran.Count(c => c.Arguments.Contains("list-eve-accounts")); }
+        int DatabaseStops() { lock (runner.Ran) return runner.Ran.Count(c => Is(c, "compose") && c.Arguments.TakeLast(2).SequenceEqual(["stop", "db"])); }
+        var world = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner));
+        world.SetSource(SharperSource.Local(source));
+        string project = world.Env!.Project, tools = project + "-launcher-tools";
+        bool Ran(string line) => runner.Ran.Any(c => Line(c) == line);
+
+        // Opening the window on a stopped engine starts nothing: not Docker Desktop, not the database.
+        engine = false;
+        world.OpenSession();
+        Check(world.HasSession, "Fixture: the window's open begins a session.");
+        await world.EndSession();
+        Check(Starts() == 0 && runner.Launched.Count == 0, "A window opened while Docker is stopped never starts Docker Desktop or the database.");
+        engine = true;
+
+        // The window's open returns while the database still starts, and the start runs once.
+        startGate.Reset();
+        var open = Task.Run(world.OpenSession);
+        bool returned = open.Wait(TimeSpan.FromSeconds(10));
+        bool startedWhileOpen = SpinWait.SpinUntil(() => Starts() == 1, TimeSpan.FromSeconds(10));
+        startGate.Set();
+        Check(returned && world.HasSession, "Opening the window begins the session in the background and returns at once.");
+        Check(startedWhileOpen, "The session's start (its Tools container and the world's database) begins without an account action.");
+
+        // Account actions run in the session's container, started once for the session.
+        var listed = await world.ReadRoster(default);
+        WorldAccount[]? shown = null;
+        int listsAtReport = -1, listsBeforeCreate = Lists();
+        await world.CreateAccount("miner", "Miner-1!", default, kept => { shown = kept; listsAtReport = Lists(); });
+        Check(Starts() == 1, "The world's database is started once per session, not once per account action.");
+        var toolCommands = runner.Ran.Where(c => c.Arguments.Contains("list-eve-accounts") || c.Arguments.Contains("create-eve-account")).ToList();
+        Check(toolCommands.Count > 0 && toolCommands.All(c => Is(c, "exec") && c.Arguments.Contains(tools) && c.Arguments.Contains("/app/sharper-entrypoint")),
+            "Account actions run with docker exec in the session's Tools container; none starts a container of its own.");
+        Check(listed.Select(a => a.Username).SequenceEqual(["pilot"]) && Lists() == listsBeforeCreate + 1,
+            "A creation checks the login against the list already read and reads the world's list once, to confirm the account.");
+        Check(shown != null && shown.Select(a => a.Username).SequenceEqual(["pilot", "miner"]) && listsAtReport == listsBeforeCreate,
+            "A creation reports the new account in the kept list before its confirming read, so the window shows it at once.");
+        Check(world.Roster!.Select(a => a.Username).SequenceEqual(["pilot", "miner"]), "The confirmed list is the kept list the window shows.");
+
+        // A login already in the kept list is refused without asking Sharper.
+        int ranBefore = runner.Ran.Count;
+        await Throws<IOException>(() => world.CreateAccount("PILOT", "Pilot-2!", default), "A taken login is refused.", "already exists");
+        Check(runner.Ran.Count == ranBefore && world.RevealPassword("pilot") != "Pilot-2!", "A login the kept list holds is refused from that list, and no password changes.");
+
+        // A login made elsewhere since the kept list was read: Sharper refuses it, and the earlier saved password stays.
+        accounts.Add("trader");
+        string traderFile = PlayerWorld.PasswordFile(install, "trader");
+        PrivateAccess.Folder(Path.GetDirectoryName(traderFile)!);
+        PrivateAccess.ReplaceFile(traderFile, PlayerWorld.Protect("Trader-old!"));
+        await Throws<IOException>(() => world.CreateAccount("trader", "Trader-new!", default), "A login Sharper says exists is refused.", "already exists");
+        Check(world.RevealPassword("trader") == "Trader-old!" && world.Roster == null,
+            "A login Sharper says already exists keeps the password saved for it before, and its list is read again when next shown.");
+
+        // The session's end removes its container and stops the database it started.
+        Check(await world.EndSession() && !world.HasSession && Ran($"rm -f {tools}") && DatabaseStops() > 0,
+            "Closing the window removes the session's Tools container and stops the world's database.");
+        int stopsAfterEnd = DatabaseStops();
+
+        // A command line ends its session when it is done with the folder.
+        await using (world.SessionScope()) await world.ReadRoster(default);
+        Check(Starts() == 2 && !world.HasSession && DatabaseStops() == stopsAfterEnd + 1,
+            "A command's session starts the database once and stops it when the command ends.");
+
+        // A running world's own Sharper container takes the commands: no Tools container, and the world keeps its database.
+        serverUp = true;
+        int ranBeforeServer = runner.Ran.Count;
+        await world.ReadRoster(default);
+        var listCommand = runner.Ran.Skip(ranBeforeServer).Single(c => c.Arguments.Contains("list-eve-accounts"));
+        Check(Is(listCommand, "compose") && listCommand.Arguments.Contains("exec") && listCommand.Arguments.Contains("sharper") && Starts() == 2,
+            "With the world running, account actions run in its own Sharper container and start nothing.");
+        int stops = DatabaseStops();
+        Check(!await world.EndSession() && DatabaseStops() == stops,
+            "Ending a session on a running world leaves the world's database running.");
+
+        // Stopping the world ends the session first, so Compose takes down the network the session's container shared.
+        serverUp = false;
+        await world.ReadRoster(default);
+        runner.Ran.Clear();
+        await world.Stop();
+        int removed = runner.Ran.FindIndex(c => Line(c) == $"rm -f {tools}");
+        Check(removed >= 0 && removed < runner.Ran.FindIndex(c => Is(c, "compose") && c.Arguments.Contains("down")) && !world.HasSession,
+            "Stopping the world removes the session's Tools container before Compose takes the world down.");
+        // Another launcher's session on this world goes too.
+        var other = new PlayerWorld(install, new Progress<string>(), null, runner, Engine(runner));
+        runner.Ran.Clear();
+        await other.Stop();
+        removed = runner.Ran.FindIndex(c => Line(c) == $"rm -f {tools}");
+        Check(removed >= 0 && removed < runner.Ran.FindIndex(c => Is(c, "compose") && c.Arguments.Contains("down")),
+            "Stopping the world removes the Tools container of another launcher's session on it.");
     }
 
     // ----- The world's Compose project -----

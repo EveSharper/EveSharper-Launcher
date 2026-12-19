@@ -122,7 +122,16 @@ public partial class Shell : Window
                 }
             }
             if (!rosterRead.IsCompleted) { e.Cancel = true; await rosterRead; Close(); return; }
-            if (!busy && !world.Running && joined == null) return;
+            if (!busy && !world.Running && joined == null)
+            {
+                if (!world.HasSession) return;
+                // The window goes at once; the database this session started stops before the launcher ends.
+                e.Cancel = true;
+                Hide();
+                await world.EndSession();
+                Close();
+                return;
+            }
             e.Cancel = true;
             closing = true;
             try
@@ -145,6 +154,8 @@ public partial class Shell : Window
     async void OnLoaded(object? sender, EventArgs args)
     {
         Opened -= OnLoaded;
+        // The world's database starts in the background, so the first account action finds it running.
+        world.OpenSession();
         UpdateButtons();
         if (LauncherUpdates.IsPlayerDownload) _ = UpdateLauncher();
         if (PlayerWorld.SupportsLocalPlay) await RepairOnOpen();
@@ -668,7 +679,9 @@ public partial class Shell : Window
         stepRows.Report([]);
         SaveProfile(worldFile, System.Text.Encoding.UTF8.GetBytes(folder));
         bool switchedWorld = !string.Equals(worldPath, folder, StringComparison.OrdinalIgnoreCase);
+        await world.EndSession();
         worldPath = folder; world = target;
+        world.OpenSession();
         if (switchedWorld) SelectHostPreferences();
 
         if (world.KnownAccounts.Length == 0) { Navigation.SelectedIndex = 2; AccountStatus.Text = "Your world is installed. Create the account you’ll use to play or import characters."; }
@@ -894,7 +907,9 @@ public partial class Shell : Window
     void BeginRosterRead(string? select = null)
     {
         if (!hostReady || !rosterRead.IsCompleted) return;
-        rosterRead = RefreshRoster(world, select);
+        // The world's accounts are read once per change: a list already read is shown as it is.
+        if (world.Roster is { } kept) ShowRoster(kept, select);
+        else rosterRead = RefreshRoster(world, select);
     }
 
     async Task RefreshRoster(PlayerWorld target, string? select)
@@ -904,9 +919,7 @@ public partial class Shell : Window
             EmptyAccounts.Text = "Reading accounts…";
             var accounts = await Task.Run(() => target.ReadRoster(lifetime.Token), lifetime.Token);
             if (target != world) return;
-            SetRoster(accounts, select);
-            AccountStatus.Text = world.Running ? "Stop the world to create an account or import characters." :
-                accounts.Length == 0 ? "Create your first account to play in this world." : "Select an account to import characters into it.";
+            ShowRoster(accounts, select);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception ex)
@@ -915,6 +928,13 @@ public partial class Shell : Window
             EmptyAccounts.Text = "Account list unavailable.";
             AccountStatus.Text = ex.Message;
         }
+    }
+
+    void ShowRoster(WorldAccount[] accounts, string? select)
+    {
+        SetRoster(accounts, select);
+        AccountStatus.Text = world.Running ? "Stop the world to create an account or import characters." :
+            accounts.Length == 0 ? "Create your first account to play in this world." : "Select an account to import characters into it.";
     }
 
     void SetRoster(WorldAccount[] accounts, string? select = null)
@@ -951,14 +971,33 @@ public partial class Shell : Window
         var form = new CreateAccountSheet(async (login, password) =>
         {
             await rosterRead;
-            await target.CreateAccount(login, password, lifetime.Token);
+            // The sheet closes once Sharper reports the account created; the list read that confirms it runs after.
+            var shown = new TaskCompletionSource<WorldAccount[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var creation = Task.Run(() => target.CreateAccount(login, password, lifetime.Token, accounts => shown.TrySetResult(accounts)));
+            if (await Task.WhenAny(shown.Task, creation) == creation) await creation;
+            rosterRead = ConfirmCreation(target, creation, login);
         });
         form.RememberUsername(preferences.Get(draft), value => Remember(draft, value));
         if (!await ShowSheet(form, "Create account")) return;
         Remember(draft, "");
-        BeginRosterRead(form.Login);
+        if (target == world && target.Roster is { } kept) ShowRoster(kept, form.Login);
         await rosterRead;
         UpdateButtons();
+    }
+
+    // The background half of a creation: the read of the world's list that confirms the new account.
+    async Task ConfirmCreation(PlayerWorld target, Task creation, string login)
+    {
+        try { await creation; }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return; }
+        catch (Exception ex)
+        {
+            if (target != world) return;
+            if (target.Roster is { } kept) SetRoster(kept, login);
+            AccountStatus.Text = ex.Message;
+            return;
+        }
+        if (target == world && target.Roster is { } confirmed) ShowRoster(confirmed, login);
     }
 
     async void ImportAccountsClick(object? sender, RoutedEventArgs e)
@@ -967,12 +1006,7 @@ public partial class Shell : Window
         importer = new EveSharper.Transfer.MainWindow();
         AccountSelected(null, null);
         try { await ShowSheet(importer, "Import characters"); }
-        finally
-        {
-            bool changed = importer.ImportAttempted;
-            importer = null;
-            if (changed) BeginRosterRead();
-        }
+        finally { importer = null; }
     }
 
     void PageClick(object sender, RoutedEventArgs args)

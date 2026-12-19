@@ -289,6 +289,8 @@ internal sealed class PlayerWorld
         if (Env is not { } env) return null;
         await docker.Ensure(false, token);
         if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before " + before + ".");
+        await ReleaseSession(env);
+        Roster = null;
         return env;
     }
 
@@ -514,6 +516,7 @@ internal sealed class PlayerWorld
         string source;
         Claim(root);
         using (Lock()) source = (await BuildSourceHeld(token)).Folder;
+        if (Env is { } env) await ReleaseSession(env);
         await BuildImageFrom(new ComposeStack(docker.Cli, source, WorldFolder), token);
     }
 
@@ -881,6 +884,8 @@ internal sealed class PlayerWorld
             throw new InvalidOperationException("The world has no static.evescache yet. Build it (cache build) or copy one in (cache import <file>).");
         await docker.Ensure(false, token);
         if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before changing its setup.");
+        if (Env is { } current) await ReleaseSession(current);
+        Roster = null;
         // world-setup writes the database password and TLS key here: the folder is this user's alone, also in an
         // install that a shared folder holds, and a world set up before this launcher becomes so.
         PrivateAccess.Folder(WorldFolder);
@@ -1042,7 +1047,7 @@ internal sealed class PlayerWorld
         if (!Configured || SetupRemoval.Removed(root, true)) throw new InvalidOperationException("Finish world setup before starting the world.");
         var env = Env!;
         await docker.Ensure(false, token);
-        if ((await ListAccounts(token)).Length == 0)
+        if (!(Roster ?? await ReadRoster(token)).Any(a => !a.IsDisabled))
             throw new InvalidOperationException("Create a game account under Accounts before starting this world.");
         if (env.Mode == "local" && IPAddress.TryParse(env.Bind, out var bind) && !(await RefreshStatus(token)).Running)
         {
@@ -1181,6 +1186,7 @@ internal sealed class PlayerWorld
         await CloseClient();
         if (Env is { } env && Source.Current(root) != null)
         {
+            await ReleaseSession(env);
             await ToolLog.Step(progress, "Stopping the world…", () => commands.Checked(Stack.Down(env), "Stopping the world", CancellationToken.None));
         }
         Running = false;
@@ -1229,15 +1235,130 @@ internal sealed class PlayerWorld
     string AccountRecord => Path.Combine(root, "local-accounts.json");
     internal string[] KnownAccounts => File.Exists(AccountRecord) ? JsonSerializer.Deserialize<string[]>(File.ReadAllBytes(AccountRecord)) ?? [] : [];
 
-    // Runs a Tools command in the container and returns what it printed on its standard output (Docker's own messages go
-    // to the error output); a stopped world's database is stopped again afterwards.
+    // ----- The world's containers for this launcher session -----
+
+    // Account actions run their Tools command in a container that is already up (docker exec), with the world's database
+    // already running: the running world's own Sharper container, or else the session's idle Tools container
+    // (ComposeStack.StartTools), whose start also starts the database, once per session. The window begins the session in
+    // the background when it opens on a set-up world (OpenSession), a command at its first account action. EndSession
+    // removes the container and stops the database again when the window closes or the command ends, unless the world
+    // itself runs then; stopping, rebuilding or removing the world ends it first (ReleaseSession). A launcher that is ended
+    // hard leaves both running: the next session removes that container and starts its own.
+    sealed class ToolsSession(SharperEnv env)
+    {
+        internal readonly SharperEnv Env = env;
+        internal readonly CancellationTokenSource End = new();
+        // Its start, shared by every action; true when the world's server takes the commands. Null until started, and
+        // again when the session's containers went, so the next action starts them once more.
+        internal Task<bool>? Ready;
+        // The session started its container, and so the database: it removes and stops them at its end.
+        internal bool Held;
+    }
+
+    readonly object sessionGate = new();
+    ToolsSession? session;
+
+    string ToolsSettingsFile => Path.Combine(root, "launcher-tools.yaml");
+
+    // Whether a session has begun that EndSession has not ended.
+    internal bool HasSession { get { lock (sessionGate) return session != null; } }
+
+    // Begins the session in the background for a set-up world whose Docker engine runs, and returns at once. A failure is
+    // shown by the first action that needs the database, which starts the session again.
+    internal void OpenSession()
+    {
+        if (!Configured || SetupRemoval.Removed(root, true) || Env == null) return;
+        var started = CurrentSession(background: true).Ready!;
+        _ = started.ContinueWith(failed => failed.Exception, TaskContinuationOptions.OnlyOnFaulted);
+    }
+
+    // The session, with its start begun (again, after a start that failed or containers that went).
+    ToolsSession CurrentSession(bool background = false)
+    {
+        lock (sessionGate)
+        {
+            session ??= new(Env ?? throw new InvalidOperationException("Set up the world first."));
+            var starting = session;
+            if (starting.Ready is null or { IsFaulted: true } or { IsCanceled: true }) starting.Ready = Task.Run(() => StartSession(starting, background));
+            return session;
+        }
+    }
+
+    async Task<bool> StartSession(ToolsSession started, bool background)
+    {
+        var token = started.End.Token;
+        // Opening the window never starts Docker Desktop; an action on a stopped engine reports it as it did before.
+        if (background && await docker.Detect(token) != DockerState.Ready) throw new InvalidOperationException(DockerEngine.Describe(DockerState.Stopped));
+        if ((await RefreshStatus(token)).Running) return true;
+        lock (sessionGate) started.Held = true;
+        PlayerAssets.ReplaceClientFile(ToolsSettingsFile, Encoding.UTF8.GetBytes(ComposeStack.ToolsSettings));
+        var stack = Stack;
+        await commands.Run(stack.RemoveTools(started.Env), token);
+        await commands.Checked(stack.StartTools(started.Env, ToolsSettingsFile), "Starting the world's database", token);
+        return false;
+    }
+
+    // Ends the session: removes its container and stops the database it started, unless the world's server runs. Never
+    // throws (the window is closing); what failed goes to the folder's log. Returns whether it removed a container.
+    internal async Task<bool> EndSession()
+    {
+        ToolsSession? ended;
+        lock (sessionGate) { ended = session; session = null; }
+        if (ended == null) return false;
+        ended.End.Cancel();
+        try { if (ended.Ready != null) await ended.Ready; }
+        catch (Exception) { }
+        if (!ended.Held) return false;
+        try
+        {
+            var stack = Stack;
+            await commands.Run(stack.RemoveTools(ended.Env), CancellationToken.None);
+            if (!(await RefreshStatus(CancellationToken.None)).Running) await commands.Run(stack.StopDatabase(ended.Env), CancellationToken.None);
+        }
+        catch (Exception error) { Log.Write($"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} Ending the launcher session failed: {error.Message}"); }
+        return true;
+    }
+
+    // Before a step that stops, rebuilds or removes the world's containers: ends this session, and removes the Tools
+    // container of any launcher session on this world, so Compose can remove the world's network.
+    async Task ReleaseSession(SharperEnv env)
+    {
+        if (!await EndSession()) await commands.Run(Stack.RemoveTools(env), CancellationToken.None);
+    }
+
+    // Ends the session when a command line is done with the folder.
+    internal IAsyncDisposable SessionScope() => new SessionCloser(this);
+
+    sealed class SessionCloser(PlayerWorld world) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync() => await world.EndSession();
+    }
+
+    // Runs a Tools command in the session and returns what it printed on its standard output (Docker's own messages go
+    // to the error output). A command that failed because the session's containers went (Docker restarted, or another
+    // launcher stopped the world) runs once more, in containers started again.
     async Task<string> WorldTool(Dictionary<string, string>? secrets, string what, CancellationToken token, params string[] arguments)
     {
-        var env = Env ?? throw new InvalidOperationException("Set up the world first.");
-        var stack = Stack;
-        bool wasRunning = (await RefreshStatus(token)).Running;
-        try { return (await commands.CheckedResult(stack.Tool(env, secrets, arguments), what, token)).StandardOutput; }
-        finally { if (!wasRunning) await commands.Run(stack.StopDatabase(env), CancellationToken.None); }
+        var current = CurrentSession();
+        bool server = await current.Ready!.WaitAsync(token);
+        var result = await commands.Run(Tool(server), token);
+        if (result.ExitCode != 0 && !await SessionUp(current, server, token))
+        {
+            lock (sessionGate) if (session == current && current.Ready?.IsCompleted == true) current.Ready = null;
+            current = CurrentSession();
+            server = await current.Ready!.WaitAsync(token);
+            result = await commands.Run(Tool(server), token);
+        }
+        if (result.ExitCode != 0) throw new IOException(result.Failure(what));
+        return result.StandardOutput;
+
+        Command Tool(bool server) => server ? Stack.ServerTool(current.Env, secrets, arguments) : Stack.SessionTool(current.Env, secrets, arguments);
+    }
+
+    async Task<bool> SessionUp(ToolsSession current, bool server, CancellationToken token)
+    {
+        var result = await commands.Run(Stack.RunningContainers(current.Env), token);
+        return result.ExitCode == 0 && ComposeStack.SessionUp(result.StandardOutput, current.Env, server);
     }
 
     // One account as list-eve-accounts prints it: "<id> <login>" and then name=value fields. Sharper has added and dropped
@@ -1269,24 +1390,33 @@ internal sealed class PlayerWorld
     // The Sharper this folder runs, as messages name it.
     string SharperName => (Building ?? Source).Describe;
 
+    // The list this launcher last read in full, or that its own creation changed since: the window shows it and a creation
+    // checks a login against it, so the world's accounts are read once per change. Null before a read, after one that
+    // failed, and after a step that may change the world's accounts outside this launcher (setup, restore, removal).
+    internal WorldAccount[]? Roster { get; private set; }
+
     // local-accounts.json is written only from a listing that was read in full.
     internal async Task<WorldAccount[]> ReadRoster(CancellationToken token)
     {
+        Roster = null;
         var accounts = ParseAccounts(await WorldTool(null, "Listing the world's accounts", token, "list-eve-accounts", ComposeStack.StoreInContainer, OwnerEmail), SharperName);
         PlayerAssets.ReplaceClientFile(AccountRecord, JsonSerializer.SerializeToUtf8Bytes(accounts.Where(a => !a.IsDisabled).Select(a => a.Username).ToArray()));
-        return accounts;
+        return Roster = accounts;
     }
 
-    async Task<string[]> ListAccounts(CancellationToken token) => (await ReadRoster(token)).Where(a => !a.IsDisabled).Select(a => a.Username).ToArray();
+    static bool Lists(IEnumerable<WorldAccount> accounts, string username) => accounts.Any(a => string.Equals(a.Username, username, StringComparison.OrdinalIgnoreCase));
 
-    internal async Task CreateAccount(string username, string password, CancellationToken token)
+    // Creates the account. Once Sharper reports it created, `reported` gets the kept list with it (so a window shows it at
+    // once), and the creation then confirms it with one more read of the world's list.
+    internal async Task CreateAccount(string username, string password, CancellationToken token, Action<WorldAccount[]>? reported = null)
     {
         if (!Regex.IsMatch(username, @"^[A-Za-z0-9_-]{1,64}\z"))
             throw new InvalidDataException("Use 1–64 letters, numbers, underscores or hyphens for your login.");
         if (string.IsNullOrEmpty(password)) throw new InvalidDataException("Enter a password for this account.");
         if (!Configured) throw new InvalidOperationException("Finish world setup before creating accounts.");
         using var operation = Lock();
-        if ((await ListAccounts(token)).Contains(username, StringComparer.OrdinalIgnoreCase)) throw new IOException("That login already exists in this world.");
+        var known = Roster ?? await ReadRoster(token);
+        if (Lists(known, username)) throw new IOException(TakenLogin);
         // The password is saved before the account exists, so a world never holds an account whose password this PC lost.
         string path = PasswordPath(username);
         byte[]? earlier;
@@ -1301,31 +1431,45 @@ internal sealed class PlayerWorld
         {
             throw new IOException("Windows could not save the account's password on this PC, so the account was not created.", ex);
         }
+        void TakeBack()
+        {
+            if (earlier != null) PrivateAccess.ReplaceFile(path, earlier);
+            else File.Delete(path);
+        }
         try
         {
             await WorldTool(new() { ["EVESHARPER_EVE_PASSWORD"] = password }, "Creating the account", token,
                 "create-eve-account", ComposeStack.StoreInContainer, OwnerEmail, username);
         }
+        catch (IOException error) when (error.Message.Contains("already exists", StringComparison.OrdinalIgnoreCase))
+        {
+            // The login was made since the kept list was read (another launcher, or the command line): that account keeps
+            // the password saved for it before, and the kept list is read again when next shown.
+            TakeBack();
+            Roster = null;
+            throw new IOException(TakenLogin, error);
+        }
         catch
         {
             // Only the password this call saved is taken back, and only when Sharper reported the creation failed and the
             // world shows no such account: a creation that went through before failing keeps the password it logs in with.
-            if (!await MayHaveAccount(username))
-            {
-                if (earlier != null) PrivateAccess.ReplaceFile(path, earlier);
-                else File.Delete(path);
-            }
+            if (!await MayHaveAccount(username)) TakeBack();
             throw;
         }
         // Sharper reported the account created, so its password stays saved whatever the confirmation below finds.
-        if (!(await ListAccounts(token)).Contains(username, StringComparer.OrdinalIgnoreCase))
+        WorldAccount[] shown = [.. known, new WorldAccount(username, false, null)];
+        Roster = shown;
+        reported?.Invoke(shown);
+        if (!Lists(await ReadRoster(token), username))
             throw new IOException("Sharper reported the account created, but its account list does not show it. Its password stays saved on this PC.");
     }
+
+    const string TakenLogin = "That login already exists in this world.";
 
     // Whether the world may hold the account; true when its accounts cannot be read.
     async Task<bool> MayHaveAccount(string username)
     {
-        try { return (await ListAccounts(CancellationToken.None)).Contains(username, StringComparer.OrdinalIgnoreCase); }
+        try { return Lists(await ReadRoster(CancellationToken.None), username); }
         catch (Exception) { return true; }
     }
 
@@ -1526,6 +1670,8 @@ internal sealed class PlayerWorld
         {
             await docker.Ensure(false, token);
             if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before removing it.");
+            await ReleaseSession(env);
+            Roster = null;
             // The database lives in a Docker volume; only removing the world's data deletes it. Removing the server alone
             // removes the world's containers and keeps the volume.
             if (parts.HasFlag(SetupRemoval.Parts.Database))

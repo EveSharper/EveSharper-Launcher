@@ -162,9 +162,12 @@ internal sealed class ComposeStack(string docker, string source, string world)
             "--project", project, .. options, "--non-interactive"])
         { Environment = SetupEnvironment };
 
-    internal Command Compose(SharperEnv env, params string[] arguments) =>
+    internal Command Compose(SharperEnv env, params string[] arguments) => ComposeWith(env, [], arguments);
+
+    // A Compose command that also reads the launcher's own files after Sharper's compose.yaml and mode file.
+    Command ComposeWith(SharperEnv env, string[] launcherFiles, string[] arguments) =>
         new(docker, ["compose", "--project-directory", source, "--env-file", EnvFile, "-p", env.Project,
-            "-f", File("compose.yaml"), "-f", File($"compose.{env.Mode}.yaml"), .. arguments])
+            "-f", File("compose.yaml"), "-f", File($"compose.{env.Mode}.yaml"), .. launcherFiles.SelectMany(file => new[] { "-f", file }), .. arguments])
         { Environment = new Dictionary<string, string?> { ["SHARPER_UID"] = null, ["SHARPER_GID"] = null, ["COMPOSE_PROJECT_NAME"] = null } };
 
     internal Command Build(SharperEnv env) => Compose(env, "build", "sharper");
@@ -195,10 +198,56 @@ internal sealed class ComposeStack(string docker, string source, string world)
     internal Command Status(SharperEnv env) => Compose(env, "ps", "--all", "--format", "json");
     internal Command Logs(SharperEnv env, int lines) => Compose(env, "logs", "--no-color", "--tail", lines.ToString(System.Globalization.CultureInfo.InvariantCulture), "sharper");
 
-    // A Tools command inside the Sharper container. Passwords travel only as named environment variables.
-    internal Command Tool(SharperEnv env, IReadOnlyDictionary<string, string>? secrets, params string[] arguments)
+    // A Tools command in a new Sharper container of its own, as world setup runs them before the world has a session.
+    internal Command Tool(SharperEnv env, IReadOnlyDictionary<string, string>? secrets, params string[] arguments) =>
+        WithSecrets(Compose(env, ["run", "--rm", .. SecretNames(secrets), "sharper", "tools", .. arguments]), secrets);
+
+    // ----- A launcher session's Tools container -----
+
+    // The idle Sharper container one launcher session runs its Tools commands in (docker exec), so an account action
+    // starts no container and no database: it is the sharper service as Compose runs it (the world's network, /world, the
+    // service's environment with the database password), started with `compose run`, which also starts the world's
+    // database and waits until it is healthy. It runs no server, so it publishes no port and has no health check; init
+    // ends it at once when it is stopped. The session removes it (RemoveTools) when it ends.
+    internal const string ToolsSettings = """
+        # Written by the EveSharper launcher: the idle Sharper container its account actions run in, while the launcher
+        # has this world open. It runs no server, so it has no health check.
+        services:
+          sharper:
+            healthcheck:
+              disable: true
+            init: true
+
+        """;
+    const string Entrypoint = "/app/sharper-entrypoint";
+    internal static string ToolsContainer(SharperEnv env) => env.Project + "-launcher-tools";
+    internal Command StartTools(SharperEnv env, string settingsFile) =>
+        ComposeWith(env, [settingsFile], ["run", "-d", "--rm", "--name", ToolsContainer(env), "--entrypoint", "sleep", "sharper", "infinity"]);
+    internal Command RemoveTools(SharperEnv env) => new(docker, ["rm", "-f", ToolsContainer(env)]);
+    // A Tools command in the session's container, or in the running world's own Sharper container.
+    internal Command SessionTool(SharperEnv env, IReadOnlyDictionary<string, string>? secrets, params string[] arguments) =>
+        WithSecrets(new(docker, ["exec", .. SecretNames(secrets), ToolsContainer(env), Entrypoint, "tools", .. arguments]), secrets);
+    internal Command ServerTool(SharperEnv env, IReadOnlyDictionary<string, string>? secrets, params string[] arguments) =>
+        WithSecrets(Compose(env, ["exec", "-T", .. SecretNames(secrets), "sharper", Entrypoint, "tools", .. arguments]), secrets);
+    // The project's running containers, one "<name> <service> <one-off: True|False>" line each.
+    internal Command RunningContainers(SharperEnv env) =>
+        new(docker, ["ps", "--filter", "label=com.docker.compose.project=" + env.Project, "--format",
+            "{{.Names}} {{.Label \"com.docker.compose.service\"}} {{.Label \"com.docker.compose.oneoff\"}}"]);
+
+    // Whether a session's containers run, from RunningContainers' lines: the world's database, and the container that
+    // takes its commands (the world's own Sharper container, or the session's Tools container).
+    internal static bool SessionUp(string running, SharperEnv env, bool server)
     {
-        var command = Compose(env, ["run", "--rm", .. (secrets?.Keys ?? []).SelectMany(key => new[] { "-e", key }), "sharper", "tools", .. arguments]);
+        var containers = running.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(line => line.Split(' ')).ToArray();
+        return containers.Any(c => c is [_, "db", "False"]) &&
+            containers.Any(c => server ? c is [_, "sharper", "False"] : c is [var name, "sharper", _] && name == ToolsContainer(env));
+    }
+
+    // Passwords travel only as named environment variables: the command line names them, the child's environment holds them.
+    static IEnumerable<string> SecretNames(IReadOnlyDictionary<string, string>? secrets) => (secrets?.Keys ?? []).SelectMany(key => new[] { "-e", key });
+
+    static Command WithSecrets(Command command, IReadOnlyDictionary<string, string>? secrets)
+    {
         if (secrets == null) return command;
         var environment = new Dictionary<string, string?>(command.Environment);
         foreach (var (key, value) in secrets) environment[key] = value;

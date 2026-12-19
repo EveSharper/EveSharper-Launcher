@@ -41,7 +41,6 @@ public partial class MainWindow : Sheet
     internal bool HasPreview => ReviewFooter.IsVisible;
     internal override bool CanDismiss => !committing;
     bool committing;
-    internal bool ImportAttempted { get; private set; }
     string? destination;
     internal void SetDestination(string? login, Func<string,CancellationToken,Task>? import)
     {
@@ -263,7 +262,6 @@ public partial class MainWindow : Sheet
                 try
                 {
                     await File.WriteAllBytesAsync(path, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(snapshot), op.Token);
-                    ImportAttempted = true;
                     await import(path, op.Token); completed++;
                 }
                 finally { File.Delete(path); }
