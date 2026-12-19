@@ -203,7 +203,7 @@ internal sealed class NativeTools(ICommandRunner commands, string dotnet, string
     internal async Task<string?> CheckClient(string client, CancellationToken token)
     {
         var result = await commands.Run(Command("check-dev-client", client), token);
-        return result.ExitCode == 0 ? null : result.Tail;
+        return result.ExitCode == 0 ? null : result.Reason;
     }
 
     // restore-client puts back every listed file an earlier launcher or Sharper's legacy setup-client changed.

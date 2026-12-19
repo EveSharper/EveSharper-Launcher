@@ -153,7 +153,7 @@ internal static class OldWorldMoveChecks
         Check(!gone.Any(line => line.Contains("did not stop", StringComparison.Ordinal) || line.Contains("PID file", StringComparison.Ordinal)),
             "An old server already gone when the move stops it says nothing about its PID file: " + string.Join(" | ", gone));
         var stuck = await Said("stuck", new(StopFails: true));
-        Check(stuck.Contains("The old world's database did not stop: pg_ctl: server does not shut down"),
+        Check(stuck.Any(line => line.StartsWith("The old world's database did not stop. pg_ctl: server does not shut down. Details are in ", StringComparison.Ordinal)),
             "An old server that did not stop is named: " + string.Join(" | ", stuck));
     }
 

@@ -76,10 +76,10 @@ internal static partial class HostingChecks
         string? failure = null;
         try { await world.BuildStaticCache(sde, null, default); }
         catch (IOException error) { failure = error.Message; }
-        Check(failure != null && failure.StartsWith("Building game data failed (exit 1).", StringComparison.Ordinal) &&
-            failure.Contains("Traceback: the cache could not be written", StringComparison.Ordinal) &&
+        Check(failure != null && failure.StartsWith("Building game data failed: Traceback: the cache could not be written. Details are in ", StringComparison.Ordinal) &&
+            !failure.Contains("Loading the static data export", StringComparison.Ordinal) &&
             failure.Contains(Path.Combine(install, ToolLog.Folder, ToolLog.FileName), StringComparison.Ordinal),
-            "A failed step's message holds the program's last lines and names the install folder's log.");
+            "A failed step's message is one plain line, the program's last line, and names the install folder's log.");
         Check(!said.Any(Raw), "A failed build puts no raw line on the status line.");
         Check(File.Exists(sde) && File.Exists(sde + ".downloaded"), "The downloaded static data export stays when the cache build fails.");
     }

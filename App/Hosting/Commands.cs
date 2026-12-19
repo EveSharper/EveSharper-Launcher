@@ -27,23 +27,40 @@ internal sealed record CommandResult(int ExitCode, string Output)
     public string StandardOutput { get; init; } = "";
     // The install folder's log that holds everything the program printed (LoggedCommands), or null.
     public string? Log { get; init; }
-    // The program's last lines that are not blank, at most 900 characters, whole lines but for a last line longer than that:
-    // where a program says why it stopped.
-    internal string Tail
+    // One plain line saying why the program stopped: a Docker failure the launcher knows, in its own words, else the last
+    // line the program printed that is not progress (an image build's steps, Compose's container lines, a stack trace's
+    // frames), at most 300 characters. What the program printed stays in the folder's log (Log).
+    internal string Reason
     {
         get
         {
-            var lines = Output.Split('\n').Select(line => line.TrimEnd()).Where(line => line.Length > 0).ToArray();
-            if (lines.Length == 0) return "";
-            if (lines[^1].Length >= 900) return lines[^1][^900..];
-            int first = lines.Length - 1, length = lines[^1].Length;
-            while (first > 0 && length + lines[first - 1].Length + 1 <= 900) length += lines[--first].Length + 1;
-            return string.Join('\n', lines[first..]);
+            foreach (var (sign, words) in KnownFailures)
+                if (sign.IsMatch(Output)) return words;
+            var said = Output.Split('\n').Select(line => line.Trim()).LastOrDefault(line => line.Length > 0 && !Progress.IsMatch(line)) ?? "";
+            return said.Length <= 300 ? said : said[..299] + "…";
         }
     }
-    internal string LogNote => Log == null ? "" : $" Everything it printed is in {Log}.";
-    // The failure message of a step: the program's last lines and, when it was logged, where the rest is.
-    internal string Failure(string what) => ($"{what} failed (exit {ExitCode}). {Tail}".Trim() + LogNote).Trim();
+
+    static readonly (System.Text.RegularExpressions.Regex Sign, string Words)[] KnownFailures =
+    [
+        (new(@"dependency (db )?failed to start|container \S+-db-\d+ exited"), "The world's database stopped while the world was starting."),
+        (new(@"Cannot connect to the Docker daemon|error during connect|dockerDesktopLinuxEngine: The system cannot find the file specified"),
+            "Docker Desktop is not running."),
+        (new(@"port is already allocated|Only one usage of each socket address"), "Another program uses one of the world's ports."),
+        (new(@"no space left on device", System.Text.RegularExpressions.RegexOptions.IgnoreCase), "The disk Docker keeps its data on is full."),
+    ];
+
+    // An image build's numbered steps, Compose's lines about each image, container, network and volume, and stack frames.
+    static readonly System.Text.RegularExpressions.Regex Progress =
+        new(@"^(#\d+ |(Image|Container|Network|Volume) \S+ (?!Error)|at \S|--- End of )");
+
+    internal string LogNote => Log == null ? "" : $" Details are in {Log}.";
+    // The failure message of a step: one plain line of what failed and why and, when it was logged, where the rest is.
+    internal string Failure(string what) => (Reason is { Length: > 0 } why ? $"{what} failed: {Sentence(why)}" : $"{what} failed (exit {ExitCode}).") + LogNote;
+    // The reason as a sentence and where the rest is, to follow a message the caller words itself.
+    internal string Explained => ((Reason is { Length: > 0 } why ? Sentence(why) : "") + LogNote).Trim();
+    // A reason as the end of a sentence.
+    internal static string Sentence(string why) => why.EndsWith('.') || why.EndsWith('!') || why.EndsWith('?') || why.EndsWith('…') ? why : why + ".";
 }
 
 internal sealed class CommandNotFoundException(string file) : IOException($"{file} was not found on this PC.")

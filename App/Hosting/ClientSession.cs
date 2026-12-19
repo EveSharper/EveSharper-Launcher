@@ -73,8 +73,8 @@ internal sealed class ClientSession
             lock (errors) said = string.Join("\n", errors);
             // Closing ends a joined start-client with its first one's, which reports that as a failure; the launcher asked for it.
             if (result.ExitCode != 0 && !closing)
-                throw new IOException(Reason(said.Length > 0 ? said : result.Output) ?? (said.Length > 0 ? said[Math.Max(0, said.Length - 900)..] :
-                    $"Sharper's start-client stopped the EVE client (exit {result.ExitCode}). {result.Tail}".Trim()));
+                throw new IOException(Reason(said.Length > 0 ? said : result.Output) ??
+                    new CommandResult(result.ExitCode, said.Length > 0 ? said : result.Output) { Log = result.Log }.Failure("Sharper's start-client"));
             foreach (string line in said.Split('\n', StringSplitOptions.RemoveEmptyEntries)) Read(line, progress);
         }
     }
@@ -115,9 +115,9 @@ internal sealed class ClientSession
             if (first != session.Completion)
             {
                 string said;
-                lock (session.errors) said = string.Join(" ", session.errors);
+                lock (session.errors) said = new CommandResult(1, string.Join("\n", session.errors)).Reason;
                 throw new IOException($"Sharper's start-client did not say the EVE client started within {Describe(limit)}, so the launcher stopped it. " +
-                    "Its Sharper may be newer or older than this launcher expects." + (said.Length > 0 ? " It said: " + said[Math.Max(0, said.Length - 600)..] : ""));
+                    "Its Sharper may be newer or older than this launcher expects." + (said.Length > 0 ? " It said: " + CommandResult.Sentence(said) : ""));
             }
             await session.Completion;
             throw new IOException("Sharper's start-client ended before the EVE client started.");

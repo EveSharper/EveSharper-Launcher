@@ -243,7 +243,7 @@ public partial class Shell : Window
             using var folder = folders.FirstOrDefault();
             if (folder == null) return;
             path = folder.TryGetLocalPath() ?? throw new IOException("Choose a folder stored on this device.");
-        });
+        }, SettingsStatus);
         if (path != null) await UseClientFolder(hosted ? worldPath : connectionFolder, path);
     }
 
@@ -255,7 +255,7 @@ public partial class Shell : Window
             var target = installation == worldPath ? world : new PlayerWorld(installation, new Progress<string>(message => SettingsStatus.Text = message));
             await target.UseClient(client, lifetime.Token);
             SettingsStatus.Text = $"Using the EVE client in {target.Client}.";
-        });
+        }, SettingsStatus);
         UpdateClientPanel();
     }
 
@@ -289,7 +289,7 @@ public partial class Shell : Window
             await target.UpdateSharper(update, lifetime.Token);
             sharperUpdates.Remove(folder);
             SettingsStatus.Text = "Sharper updated to " + update.Offered + ".";
-        });
+        }, SettingsStatus);
     }
 
     nint CaptionHitTest(nint window, uint message, nint wParam, nint lParam, ref bool handled)
@@ -343,7 +343,7 @@ public partial class Shell : Window
     async Task RefreshOnOpen()
     {
         try { await Refresh(); }
-        catch (Exception ex) { SettingsStatus.Text = ex.Message; }
+        catch (Exception ex) { Status.Text = ex.Message; }
         finally { if (!busy) UpdateButtons(); }
     }
 
@@ -364,9 +364,15 @@ public partial class Shell : Window
         (starting == null ? "World online." : $"World starting ({starting}).") +
         (world.ConnectionLink is { } link ? " Players connect with " + link : "");
 
-    async Task Run(Func<Task> action, bool connecting = false)
+    // The status line of the page the player is on.
+    TextBlock PageStatus() => Navigation.SelectedIndex switch { 1 => JoinStatus, 2 => AccountStatus, 3 => SettingsStatus, _ => Status };
+
+    // Runs a window action. Its error shows on the status line given (the Connect and Settings pages' actions give their
+    // own), else on that of the page the action was started from, never on another page.
+    async Task Run(Func<Task> action, TextBlock? errors = null)
     {
         if (busy) return;
+        errors ??= PageStatus();
         busy = true;
         stepRows.Report([]);
         operation = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -382,8 +388,7 @@ public partial class Shell : Window
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception error)
         {
-            if (connecting) JoinStatus.Text = error.Message;
-            else Status.Text = SettingsStatus.Text = AccountStatus.Text = error.Message;
+            errors.Text = error.Message;
         }
         finally
         {
@@ -493,7 +498,7 @@ public partial class Shell : Window
             if (!connect && File.Exists(Path.Combine(path, ".evesharper-world")))
                 Status.Text = "Existing world found. Install will check and reuse it.";
             else (connect ? JoinStatus : Status).Text = "";
-        }, connecting: connect);
+        });
     }
 
     static string SelectedDestination(TextBox field)
@@ -537,7 +542,7 @@ public partial class Shell : Window
                 _ = ObserveJoined(client, completion);
             }
             SaveProfile(connectionFile, JsonSerializer.SerializeToUtf8Bytes(profile));
-        }, connecting: true);
+        }, JoinStatus);
     }
 
     async void ConnectionLinkClick(object? sender, RoutedEventArgs e)
@@ -742,7 +747,7 @@ public partial class Shell : Window
             string result = await target.Remove(sheet.Selection, lifetime.Token);
             Status.Text = JoinStatus.Text = "";
             SettingsStatus.Text = result;
-        });
+        }, SettingsStatus);
     }
 
     async Task RepairOnOpen()
@@ -1012,6 +1017,6 @@ public partial class Shell : Window
     void PageClick(object sender, RoutedEventArgs args)
     {
         try { Process.Start(new ProcessStartInfo("https://github.com/EveSharper/EveSharper-Launcher") { UseShellExecute = true }); }
-        catch (Exception error) { Status.Text = JoinStatus.Text = SettingsStatus.Text = error.Message; }
+        catch (Exception error) { PageStatus().Text = error.Message; }
     }
 }

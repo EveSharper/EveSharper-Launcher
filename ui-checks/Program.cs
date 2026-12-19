@@ -223,8 +223,8 @@ internal static class Program
     static void InstallRows(Shell win, string? captures, Action<Func<bool>> pump, Action<bool, string> must)
     {
         const string Download = "Downloading EVE Online - 3724492.zip · 0.15 of 33.19 GB · 9.5 MB/s · 57 min left";
-        const string Reason = "Building Sharper's image failed (exit 1). ERROR: failed to solve: process \"/bin/sh -c dotnet publish src/Sharper.Server " +
-            "-c Release -o /app\" did not complete successfully: exit code: 1. Everything it printed is in C:\\Users\\player\\EveSharper\\World\\logs\\tools.log.";
+        const string Reason = "Building Sharper's image failed: ERROR: failed to solve: process \"/bin/sh -c dotnet publish src/Sharper.Server " +
+            "-c Release -o /app\" did not complete successfully: exit code: 1. Details are in C:\\Users\\player\\EveSharper\\World\\logs\\tools.log.";
         var talks = new Dictionary<string, string> { [InstallPlan.Client] = Download, [InstallPlan.Tools] = "Building Sharper's tools…",
             [InstallPlan.Image] = "Building Sharper's image…" };
         // The window as Install leaves it before its steps start, without the checks it runs when it opens (Docker, GitHub).
@@ -252,7 +252,7 @@ internal static class Program
         }
         var plan = InstallPlan.Prepare(new StandIn(Step));
         var install = new InstallRun(plan, lines);
-        Task Run(Func<Task> action) => (Task)typeof(Shell).GetMethod("Run", Hidden)!.Invoke(win, [action, false])!;
+        Task Run(Func<Task> action) => (Task)typeof(Shell).GetMethod("Run", Hidden)!.Invoke(win, [action, null])!;
         var installing = Run(() => install.Run(CancellationToken.None));
         List<StepRow> Rows() => view.Items.OfType<StepRow>().ToList();
         Control Row(int i) => view.ContainerFromIndex(i) ?? throw new Exception("No row " + i + " in the window.");
@@ -322,6 +322,23 @@ internal static class Program
         pump(() => Row(9).Bounds.Height > 0);
         Layout("1000 x 630 after the failure");
         Capture(win, captures, "rows-failed.png", pump);
+        // The failed install was the Home page's action: the Settings page shows no error of it, and its controls are enabled.
+        var navigation = C<Avalonia.Controls.Primitives.SelectingItemsControl>("Navigation");
+        navigation.SelectedIndex = 3;
+        var settings = C<Control>("SettingsPanel");
+        pump(() => settings.IsVisible && settings.Bounds.Height > 0);
+        must(string.IsNullOrEmpty(C<TextBlock>("SettingsStatus").Text), "The Settings page shows the Home page's failed install: " + C<TextBlock>("SettingsStatus").Text);
+        // The market preset and the portrait pack are not offered yet (disabled in the window's markup), and Remove has
+        // nothing to remove in a folder the install never set up.
+        string world = (string)typeof(Shell).GetField("worldPath", Hidden)!.GetValue(win)!;
+        var notYet = new HashSet<string> { "MarketChoice", "InstallPortraits" };
+        if (SetupRemoval.AvailableParts(world, true) == SetupRemoval.Parts.None) notYet.Add("RemoveSetup");
+        var greyed = settings.GetVisualDescendants().OfType<Avalonia.Input.InputElement>()
+            .Where(control => control is Button or Avalonia.Controls.Primitives.ToggleButton or TextBox or ComboBox or Slider && control.IsEffectivelyVisible && !control.IsEffectivelyEnabled)
+            .Select(control => control.Name ?? control.GetType().Name).Where(name => !notYet.Contains(name)).ToList();
+        must(settings.IsEffectivelyEnabled && greyed.Count == 0, "After the failed install these Settings controls stay disabled: " + string.Join(", ", greyed));
+        navigation.SelectedIndex = 0;
+        pump(() => !settings.IsVisible);
         var next = Run(() => Task.CompletedTask);
         pump(() => next.IsCompleted && !view.IsVisible);
         must(view.Items.Count == 0, "The next action did not clear the failed install's rows.");

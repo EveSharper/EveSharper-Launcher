@@ -1037,7 +1037,7 @@ internal sealed class PlayerWorld
     {
         if (Env is not { } env || Source.Current(root) == null) { Running = false; return new(false, false, "not set up"); }
         var result = await commands.Run(Stack.Status(env), token);
-        var status = result.ExitCode == 0 ? ComposeStack.ParseStatus(result.Output) : new StackStatus(false, false, "unknown: " + result.Tail);
+        var status = result.ExitCode == 0 ? ComposeStack.ParseStatus(result.Output) : new StackStatus(false, false, "unknown: " + result.Reason);
         Running = status.Running;
         return status;
     }

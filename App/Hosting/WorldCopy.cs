@@ -116,11 +116,11 @@ internal sealed class WorldCopy(ICommandRunner commands, string docker, ComposeS
         catch
         {
             var dropped = await commands.Run(Sql($"DROP DATABASE IF EXISTS {fresh} WITH (FORCE)"), CancellationToken.None);
-            if (dropped.ExitCode != 0) progress.Report($"The partly restored database {fresh} could not be removed. {dropped.Tail}".Trim());
+            if (dropped.ExitCode != 0) progress.Report($"The partly restored database {fresh} could not be removed. {dropped.Explained}".Trim());
             throw;
         }
         var removed = await commands.Run(Sql($"DROP DATABASE IF EXISTS {old} WITH (FORCE)"), CancellationToken.None);
-        if (removed.ExitCode != 0) progress.Report($"The world now runs the restored copy, but its database from before ({old}) could not be removed. {removed.Tail}".Trim());
+        if (removed.ExitCode != 0) progress.Report($"The world now runs the restored copy, but its database from before ({old}) could not be removed. {removed.Explained}".Trim());
         return fresh;
     }
 }

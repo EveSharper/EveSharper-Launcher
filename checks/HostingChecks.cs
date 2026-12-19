@@ -94,7 +94,7 @@ internal static partial class HostingChecks
         Check(Line(winget) == "install --id Docker.DockerDesktop --exact --source winget --accept-package-agreements --accept-source-agreements",
             "Install runs the exact winget line for Docker Desktop.");
         var failing = new FakeRunner(command => command.File == "winget" ? new(1603, "admin rights refused") : Ok);
-        await Throws<IOException>(() => Engine(failing).Install(default), "A failed winget install is reported.", "exit 1603");
+        await Throws<IOException>(() => Engine(failing).Install(default), "A failed winget install is reported with its reason.", "Docker Desktop. admin rights refused.");
 
         int answers = 0;
         var starting = new FakeRunner(command => Is(command, "info") ? ++answers >= 3 ? Ok : Failed : DockerReplies()(command));

@@ -121,12 +121,12 @@ internal sealed class OldWorldMove(ICommandRunner commands, string docker, strin
         if (old.Container != null)
         {
             var running = await commands.Run(ContainerRunning(old), token);
-            if (running.ExitCode != 0) throw new NotMoved($"The old world's Docker container {old.Container} is missing. {running.Tail}".Trim());
+            if (running.ExitCode != 0) throw new NotMoved($"The old world's Docker container {old.Container} is missing. {running.Explained}".Trim());
             return running.Output.Trim() != "true";
         }
         var status = await commands.Run(PortableStatus(old), token);
         if (status.ExitCode == 0) return false;
-        if (status.ExitCode != 3) throw new NotMoved($"The old world's PostgreSQL could not be inspected (pg_ctl status exit {status.ExitCode}). {status.Tail}".Trim());
+        if (status.ExitCode != 3) throw new NotMoved($"The old world's PostgreSQL could not be inspected (pg_ctl status exit {status.ExitCode}). {status.Explained}".Trim());
         return true;
     }
 
@@ -204,7 +204,7 @@ internal sealed class OldWorldMove(ICommandRunner commands, string docker, strin
                 // A server already gone (pg_ctl status: not running) needs no stop, so pg_ctl's "PID file does not exist" is not news.
                 var stopped = await StopOld(old);
                 if (stopped.ExitCode != 0 && !(old.Container == null && (await commands.Run(PortableStatus(old), CancellationToken.None)).ExitCode == 3))
-                    progress.Report("The old world's database did not stop: " + stopped.Tail);
+                    progress.Report("The old world's database did not stop. " + stopped.Explained);
             }
         }
 
@@ -242,7 +242,7 @@ internal sealed class OldWorldMove(ICommandRunner commands, string docker, strin
             await commands.Checked(stack.RebaseStore(env), "Sharper's rebase-migrations", token);
             prepared = await commands.Run(stack.PrepareStore(env), token);
         }
-        if (prepared.ExitCode != 0) throw new IOException($"Sharper's prepare-store refused the old world (exit {prepared.ExitCode}). {prepared.Tail}".Trim());
+        if (prepared.ExitCode != 0) throw new IOException($"Sharper's prepare-store refused the old world (exit {prepared.ExitCode}). {prepared.Explained}".Trim());
     }
 
     // Takes back what the journal names, newest first. True once all of it is gone, and the journal with it; otherwise
@@ -262,7 +262,7 @@ internal sealed class OldWorldMove(ICommandRunner commands, string docker, strin
         {
             var dropped = DatabaseName.IsMatch(database) ? await commands.Run(NewSql($"DROP DATABASE IF EXISTS {database} WITH (FORCE)"), CancellationToken.None) : null;
             if (dropped is { ExitCode: 0 }) left = left with { Database = null };
-            else progress.Report("The new world's partial copy could not be removed now. " + dropped?.Tail);
+            else progress.Report("The new world's partial copy could not be removed now. " + dropped?.Explained);
         }
         // Only a staging folder of the move's own naming, directly in the install folder.
         if (left.Staging is { } staged && Path.GetFileName(staged).StartsWith(StagingFolder + "-", StringComparison.Ordinal) &&

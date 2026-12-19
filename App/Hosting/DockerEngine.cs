@@ -89,7 +89,7 @@ internal sealed class DockerEngine(ICommandRunner commands, Func<string, bool> f
             throw new InvalidOperationException("Windows Package Manager (winget) is missing. Install Docker Desktop from docker.com, then try again.");
         }
         if (result.ExitCode != 0)
-            throw new IOException(($"winget could not install Docker Desktop (exit {result.ExitCode}). {result.Tail}".Trim() + result.LogNote).Trim());
+            throw new IOException($"winget could not install Docker Desktop. {result.Explained}".Trim());
         progress.Report("Docker Desktop is installed. If Windows asks for a restart, restart and press the button again.");
     }
 
