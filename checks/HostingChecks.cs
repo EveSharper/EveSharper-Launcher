@@ -1795,6 +1795,8 @@ internal static partial class HostingChecks
         Check(!world.HasPassword("miner") && world.RevealPassword("pilot") == "Pilot-1!" && world.RevealPassword("trader") == "Trader-1!",
             "An unreadable account list keeps every saved password.");
         unreadable = false;
+        // This window closes as a launcher's does, so the checks after it begin on a world no launcher session holds.
+        Check(await world.EndSession(), "Fixture: closing the account check's window ends its session.");
     }
 
     // The launcher session, against a Sharper that keeps its accounts: the window begins it in the background, account

@@ -14,9 +14,9 @@ internal static partial class HostingChecks
         readonly object gate = new();
         readonly List<(string Edge, string Line)> events = [];
         internal bool ServerUp, DatabaseUp, ToolsUp, ToolsNamed, FailUp;
-        internal TaskCompletionSource ToolsGate = Open(), UpGate = Open();
+        internal TaskCompletionSource ToolsGate = Open(), UpGate = Open(), ListGate = Open();
         internal TaskCompletionSource ToolsBegan = new(TaskCreationOptions.RunContinuationsAsynchronously),
-            UpBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            UpBegan = new(TaskCreationOptions.RunContinuationsAsynchronously), ListBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly List<string> accounts = ["pilot"];
 
         static TaskCompletionSource Open()
@@ -31,9 +31,10 @@ internal static partial class HostingChecks
             lock (gate)
             {
                 ServerUp = DatabaseUp = ToolsUp = ToolsNamed = FailUp = false;
-                ToolsGate = Open(); UpGate = Open();
+                ToolsGate = Open(); UpGate = Open(); ListGate = Open();
                 ToolsBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 UpBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                ListBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 events.Clear();
             }
         }
@@ -107,7 +108,18 @@ internal static partial class HostingChecks
                 return Ok;
             }
             if (command.Arguments.Contains("list-eve-accounts"))
-                lock (gate) return new(0, "") { StandardOutput = string.Concat(accounts.Select((name, at) => $"{at + 1} {name} disabled=False\n")) };
+            {
+                bool inTools;
+                lock (gate) inTools = ToolsUp && !ServerUp;
+                ListBegan.TrySetResult();
+                await ListGate.Task;
+                lock (gate)
+                {
+                    // A command whose Tools container is removed while it runs is killed, as docker exec's is.
+                    if (inTools && !ToolsUp) return new(137, "");
+                    return new(0, "") { StandardOutput = string.Concat(accounts.Select((name, at) => $"{at + 1} {name} disabled=False\n")) };
+                }
+            }
             return DockerReplies()(command);
         }
 
@@ -162,8 +174,8 @@ internal static partial class HostingChecks
         docker.Reset();
 
         // The command line starts the world while the window's session is still starting, and the window closes while
-        // Compose starts the world: the world's start waits for the session's start, removes its Tools container before
-        // Compose runs, and no database stop runs until Compose is done.
+        // Compose starts the world: the world's start waits for the session's start, leaves the window's Tools container to
+        // it, and no database stop runs until Compose is done; the window's end then removes its container.
         docker.ToolsGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         docker.UpGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         window.OpenSession();
@@ -180,8 +192,9 @@ internal static partial class HostingChecks
         var events = docker.Events;
         int toolsEnd = At(events, "end", OverlapDocker.StartsTools), upBegin = At(events, "begin", OverlapDocker.Up),
             upEnd = At(events, "end", OverlapDocker.Up);
-        Check(toolsEnd >= 0 && upBegin > toolsEnd && At(events, "end", OverlapDocker.RemovesTools, toolsEnd) is var removed && removed > toolsEnd && removed < upBegin,
-            "A world start waits for a session's start to finish and removes its Tools container before Compose starts the world.");
+        Check(toolsEnd >= 0 && upBegin > toolsEnd, "A world start waits for a session's start to finish before Compose starts the world.");
+        Check(At(events, "begin", OverlapDocker.RemovesTools, toolsEnd) is var removed && removed > upEnd,
+            "A world start leaves the Tools container of another launcher's session that uses it, and that session's end removes it once Compose is done.");
         Check(!events.Take(upEnd).Any(e => OverlapDocker.StopsDatabase(e.Line)),
             "No database stop runs while Compose starts the world, also when the window closes its session then.");
         Check(command.Running && docker.ServerUp && docker.DatabaseUp && !window.HasSession,
@@ -201,6 +214,45 @@ internal static partial class HostingChecks
         await command.StartWorld(default);
         Check(await window.EndSession() && docker.Count(OverlapDocker.StopsDatabase) == 0 && docker.DatabaseUp && docker.ServerUp,
             "Closing the window while the world runs leaves the world's database running, also when its session started that database.");
+        await Clear();
+
+        // Another launcher process uses the session's containers (it holds launcher-session.lock shared): this window's
+        // close leaves them running, and so does a world start, which leaves that launcher's Tools container to it.
+        await window.ReadRoster(default);
+        // The session's start removes a stale container of its name before it starts its own: removals count from here.
+        int removes = docker.Count(OverlapDocker.RemovesTools);
+        using (new FileStream(Path.Combine(install, "launcher-session.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite))
+        {
+            Check(await window.EndSession() && docker.Count(OverlapDocker.RemovesTools) == removes && docker.Count(OverlapDocker.StopsDatabase) == 0 &&
+                docker.ToolsUp && docker.DatabaseUp,
+                "A session's end leaves the Tools container and the database running while another launcher process uses them.");
+            await command.StartWorld(default);
+            Check(docker.Count(OverlapDocker.RemovesTools) == removes && docker.ToolsUp && command.Running,
+                "A world start leaves the Tools container another launcher process uses, and the world starts beside it.");
+        }
+        await Clear();
+
+        // Two launcher processes on one world (two PlayerWorlds, each with its own share of launcher-session.lock): the window
+        // closes while a command line's account read runs in the Tools container they share. The read runs to its end in
+        // that container, and the command line's end, the last one out, removes the container and stops the database.
+        var cli = World();
+        await window.ReadRoster(default);
+        int cliRemoves = docker.Count(OverlapDocker.RemovesTools);
+        docker.ListGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        docker.ListBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var read = Task.Run(() => cli.ReadRoster(default));
+        await Within(docker.ListBegan.Task, "the command line's account read");
+        bool windowClosed = await window.EndSession();
+        bool keptDuringRead = docker.ToolsUp && docker.DatabaseUp && docker.Count(OverlapDocker.RemovesTools) == cliRemoves && docker.Count(OverlapDocker.StopsDatabase) == 0;
+        docker.ListGate.SetResult();
+        WorldAccount[]? cliList = null;
+        try { cliList = await read; }
+        catch (IOException) { }
+        Check(windowClosed && keptDuringRead && cliList != null && cliList.Select(a => a.Username).SequenceEqual(["pilot"]) &&
+            docker.Count(OverlapDocker.StartsTools) == 1 && docker.Count(line => line.Contains("list-eve-accounts", StringComparison.Ordinal)) == 2,
+            "A launcher's session end while another launcher process reads accounts in their shared Tools container leaves that read running to its end, run once.");
+        Check(await cli.EndSession() && !docker.ToolsUp && !docker.DatabaseUp && docker.Count(OverlapDocker.RemovesTools) == cliRemoves + 1 && docker.Count(OverlapDocker.StopsDatabase) == 1,
+            "Once both launchers are done, the last session's end removes the Tools container and stops the database: nothing is left running.");
         await Clear();
 
         // Another launcher process holds world.lock (its world start runs): this window's close leaves the database running.

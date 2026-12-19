@@ -1264,9 +1264,11 @@ internal sealed class PlayerWorld
     // the background when it opens on a set-up world (OpenSession), a command at its first account action. EndSession
     // removes the container and stops the database again when the window closes or the command ends, unless the world
     // itself runs then or another launcher action holds world.lock (a world start in another launcher process).
-    // Starting the world hands the database over (its session's container goes, the database stays); stopping,
-    // rebuilding or removing the world ends the session first (ReleaseSessionHeld). A session's start and end and those
-    // world steps take turns in the world folder's queue (Exclusive), shared by every PlayerWorld of this process.
+    // Starting the world hands the database over (its session's container goes unless another launcher's session uses it,
+    // the database stays); stopping, rebuilding or removing the world ends the session first (ReleaseSessionHeld). A
+    // session's start and end and those world steps take turns in the world folder's queue (Exclusive), shared by every
+    // PlayerWorld of this process; a session's end leaves the containers running while another launcher uses them
+    // (launcher-session.lock).
     // A Tools container already up with the database (another launcher's, or one a launcher ended hard left) is taken
     // over, never started a second time.
     sealed class ToolsSession(SharperEnv env)
@@ -1278,6 +1280,8 @@ internal sealed class PlayerWorld
         internal Task<bool>? Ready;
         // The session started or took over its container, and so the database: it removes and stops them at its end.
         internal bool Held;
+        // This launcher's share of launcher-session.lock while it holds the containers (SessionShare).
+        internal FileStream? Share;
     }
 
     readonly object sessionGate = new();
@@ -1303,6 +1307,29 @@ internal sealed class PlayerWorld
     }
 
     string ToolsSettingsFile => Path.Combine(root, "launcher-tools.yaml");
+
+    // Every launcher process that holds a session's containers holds launcher-session.lock shared, from before it starts or
+    // takes over the Tools container until its session ends; a launcher ending its session opens it alone (SessionAlone)
+    // before it removes the container and stops the database, so it never takes them from another launcher using them.
+    string SessionLockFile => Path.Combine(root, "launcher-session.lock");
+
+    // This launcher's share, once another launcher's end of its session (which holds the file alone for a moment) is done.
+    async Task<FileStream> SessionShare(CancellationToken token)
+    {
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            try { return new(SessionLockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite); }
+            catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33 && waited.Elapsed < TimeSpan.FromMinutes(2)) { await Task.Delay(100, token); }
+        }
+    }
+
+    // The file opened alone, or null when another launcher holds a share: its session uses the containers.
+    FileStream? SessionAlone()
+    {
+        try { return new(SessionLockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33) { return null; }
+    }
 
     // Whether a session has begun that EndSession has not ended.
     internal bool HasSession { get { lock (sessionGate) return session != null; } }
@@ -1336,6 +1363,7 @@ internal sealed class PlayerWorld
         if (background && await docker.Detect(token) != DockerState.Ready) throw new InvalidOperationException(DockerEngine.Describe(DockerState.Stopped));
         using var turn = await Exclusive(token);
         if ((await RefreshStatus(token)).Running) return true;
+        started.Share ??= await SessionShare(token);
         lock (sessionGate) started.Held = true;
         if (await SessionUp(started, false, token)) return false;
         PlayerAssets.ReplaceClientFile(ToolsSettingsFile, Encoding.UTF8.GetBytes(ComposeStack.ToolsSettings));
@@ -1356,8 +1384,15 @@ internal sealed class PlayerWorld
         var ended = await TakeSession();
         if (ended is not { Held: true }) return false;
         using var turn = await Exclusive(CancellationToken.None);
+        ended.Share?.Dispose();
         try
         {
+            using var alone = SessionAlone();
+            if (alone == null)
+            {
+                Log.Write($"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} The session's containers keep running: another launcher uses them.");
+                return true;
+            }
             var stack = Stack;
             await commands.Run(stack.RemoveTools(ended.Env), CancellationToken.None);
             if ((await RefreshStatus(CancellationToken.None)).Running) return true;
@@ -1388,12 +1423,19 @@ internal sealed class PlayerWorld
 
     // Before a step that starts, stops, rebuilds or removes the world's containers; callers hold the world's queue. Ends
     // this session and removes the Tools container of any launcher session on this world, so Compose can take the world's
-    // network down. The database this session started is stopped too, unless the world runs or the step is the world's
-    // start (stopDatabase: false), whose server needs it.
+    // network down; the world's start leaves it to another launcher's session that uses it. The database this session
+    // started is stopped too, unless the world runs or the step is the world's start (stopDatabase: false), whose server
+    // needs it.
     async Task ReleaseSessionHeld(SharperEnv env, bool stopDatabase = true)
     {
         var ended = await TakeSession();
-        await commands.Run(Stack.RemoveTools(env), CancellationToken.None);
+        ended?.Share?.Dispose();
+        if (stopDatabase) await commands.Run(Stack.RemoveTools(env), CancellationToken.None);
+        else
+        {
+            using var alone = SessionAlone();
+            if (alone != null) await commands.Run(Stack.RemoveTools(env), CancellationToken.None);
+        }
         if (stopDatabase && ended is { Held: true } && !(await RefreshStatus(CancellationToken.None)).Running)
             await commands.Run(Stack.StopDatabase(env), CancellationToken.None);
     }
