@@ -1154,6 +1154,7 @@ internal static partial class HostingChecks
         WriteEnv(worldFolder, "local", own);
         if (OperatingSystem.IsWindows()) await Accounts(install, source, worldFolder);
         if (OperatingSystem.IsWindows()) await Session(install, source);
+        if (OperatingSystem.IsWindows()) await SessionRaces(install, source);
         await Copies(root, install, own);
         await world.Remove(SetupRemoval.Parts.Server, default);
         int removedTools = runner.Ran.FindIndex(c => Line(c) == $"rm -f {own}-launcher-tools");
@@ -1802,13 +1803,21 @@ internal static partial class HostingChecks
     static async Task Session(string install, string source)
     {
         var accounts = new List<string> { "pilot" };
-        bool serverUp = false, engine = true;
+        bool serverUp = false, engine = true, toolsUp = false, databaseUp = false;
         var startGate = new ManualResetEventSlim(true);
         var runner = new FakeRunner(command =>
         {
             if (Is(command, "compose") && command.Arguments.Contains("ps"))
                 return new(0, serverUp ? """{"Service":"sharper","State":"running","Health":"healthy"}""" : "");
-            if (StartsTools(command)) startGate.Wait();
+            if (Is(command, "ps") && command.Arguments.Contains("--filter"))
+            {
+                string project = command.Arguments.First(a => a.StartsWith(ProjectLabel, StringComparison.Ordinal))[ProjectLabel.Length..];
+                return new(0, "") { StandardOutput = (databaseUp || serverUp ? $"{project}-db-1 db False\n" : "") + (serverUp ? $"{project}-sharper-1 sharper False\n" : "") +
+                    (toolsUp ? $"{project}-launcher-tools sharper True\n" : "") };
+            }
+            if (Is(command, "rm", "-f")) toolsUp = false;
+            if (Is(command, "compose") && command.Arguments.TakeLast(2).SequenceEqual(["stop", "db"])) databaseUp = false;
+            if (StartsTools(command)) { startGate.Wait(); toolsUp = databaseUp = true; }
             if (command.Arguments.Contains("list-eve-accounts"))
                 return new(0, "") { StandardOutput = string.Concat(accounts.Select((name, at) => $"{at + 1} {name} disabled=False\n")) };
             if (command.Arguments.Contains("create-eve-account"))

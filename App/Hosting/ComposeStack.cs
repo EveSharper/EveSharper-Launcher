@@ -256,12 +256,19 @@ internal sealed class ComposeStack(string docker, string source, string world)
 
     internal static Command RemoveImage(string docker) => new(docker, ["image", "rm", Image]);
 
-    // docker compose ps prints one JSON object per line (newer Compose) or one array (older Compose).
+    // docker compose ps prints one JSON object per line (newer Compose) or one array (older Compose). It lists one-off
+    // containers too (compose run: a launcher session's idle Tools container is the sharper service), which run no world:
+    // only the world's own containers count.
     internal static StackStatus ParseStatus(string output)
     {
         var services = new List<(string Service, string State, string Health)>();
-        void Add(JsonElement item) => services.Add((item.TryGetProperty("Service", out var s) ? s.GetString() ?? "" : "",
-            item.TryGetProperty("State", out var st) ? st.GetString() ?? "" : "", item.TryGetProperty("Health", out var h) ? h.GetString() ?? "" : ""));
+        void Add(JsonElement item)
+        {
+            if (item.TryGetProperty("Labels", out var labels) && labels.GetString() is { } text &&
+                text.Split(',').Contains("com.docker.compose.oneoff=True", StringComparer.Ordinal)) return;
+            services.Add((item.TryGetProperty("Service", out var s) ? s.GetString() ?? "" : "",
+                item.TryGetProperty("State", out var st) ? st.GetString() ?? "" : "", item.TryGetProperty("Health", out var h) ? h.GetString() ?? "" : ""));
+        }
         foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             if (line[0] is not ('{' or '[')) continue;

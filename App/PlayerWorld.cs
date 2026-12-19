@@ -280,16 +280,18 @@ internal sealed class PlayerWorld
         Claim(root);
         using var operation = Lock();
         if (installed()) return;
+        using var turn = await Exclusive(token);
         await UpdateHeld(await StoppedWorld("updating Sharper", token), next, record, describe, copyFirst: true, token);
     }
 
     // The world's sharper.env once its world is stopped (Docker started when needed); null for a folder hosting no world.
+    // Callers hold the world's queue.
     async Task<SharperEnv?> StoppedWorld(string before, CancellationToken token)
     {
         if (Env is not { } env) return null;
         await docker.Ensure(false, token);
         if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before " + before + ".");
-        await ReleaseSession(env);
+        await ReleaseSessionHeld(env);
         Roster = null;
         return env;
     }
@@ -389,6 +391,7 @@ internal sealed class PlayerWorld
             installed = () => Source == copied;
             record = () => copied.Save(root);
         }
+        using var turn = await Exclusive(token);
         var env = (await StoppedWorld("restoring its copy", token))!;
         if (!installed()) await UpdateHeld(env, next, record, copy.Description, copyFirst: false, token);
         var stack = Stack;
@@ -516,7 +519,8 @@ internal sealed class PlayerWorld
         string source;
         Claim(root);
         using (Lock()) source = (await BuildSourceHeld(token)).Folder;
-        if (Env is { } env) await ReleaseSession(env);
+        using var turn = await Exclusive(token);
+        if (Env is { } env) await ReleaseSessionHeld(env);
         await BuildImageFrom(new ComposeStack(docker.Cli, source, WorldFolder), token);
     }
 
@@ -883,8 +887,9 @@ internal sealed class PlayerWorld
         if (!File.Exists(Cache))
             throw new InvalidOperationException("The world has no static.evescache yet. Build it (cache build) or copy one in (cache import <file>).");
         await docker.Ensure(false, token);
+        using var turn = await Exclusive(token);
         if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before changing its setup.");
-        if (Env is { } current) await ReleaseSession(current);
+        if (Env is { } current) await ReleaseSessionHeld(current);
         Roster = null;
         // world-setup writes the database password and TLS key here: the folder is this user's alone, also in an
         // install that a shared folder holds, and a world set up before this launcher becomes so.
@@ -1049,6 +1054,10 @@ internal sealed class PlayerWorld
         await docker.Ensure(false, token);
         if (!(Roster ?? await ReadRoster(token)).Any(a => !a.IsDisabled))
             throw new InvalidOperationException("Create a game account under Accounts before starting this world.");
+        // No session of this process starts or ends while the world starts, and world.lock tells launchers in other processes
+        // that a world action runs, so their session's end leaves the world's database running.
+        using var turn = await Exclusive(token);
+        using var operation = FolderLock();
         if (env.Mode == "local" && IPAddress.TryParse(env.Bind, out var bind) && !(await RefreshStatus(token)).Running)
         {
             var busy = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
@@ -1056,7 +1065,18 @@ internal sealed class PlayerWorld
                 .Select(ep => ep.Port).Distinct().Order().ToArray();
             if (busy.Length != 0) throw new IOException($"Another program uses ports {string.Join(", ", busy)} on {bind}. Close it before starting the world.");
         }
-        await ToolLog.Step(progress, "Starting the world…", () => commands.Checked(Stack.Up(env), "Starting the world", token));
+        // The session hands the database over to the world: its Tools container goes before Compose starts the world, and
+        // the database it started keeps running for the world's server.
+        await ReleaseSessionHeld(env, stopDatabase: false);
+        try { await ToolLog.Step(progress, "Starting the world…", () => commands.Checked(Stack.Up(env), "Starting the world", token)); }
+        catch
+        {
+            // What the failed start left running is what the window shows, never "World running" from before.
+            Running = false;
+            try { await RefreshStatus(CancellationToken.None); }
+            catch (Exception error) { Log.Write($"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} Reading the world's state after a failed start failed: {error.Message}"); }
+            throw;
+        }
         Running = true;
         progress.Report(env.Mode == "remote" ? "World online. Players connect with " + env.Connection : $"World online on {env.Bind}.");
     }
@@ -1186,7 +1206,8 @@ internal sealed class PlayerWorld
         await CloseClient();
         if (Env is { } env && Source.Current(root) != null)
         {
-            await ReleaseSession(env);
+            using var turn = await Exclusive(CancellationToken.None);
+            await ReleaseSessionHeld(env);
             await ToolLog.Step(progress, "Stopping the world…", () => commands.Checked(Stack.Down(env), "Stopping the world", CancellationToken.None));
         }
         Running = false;
@@ -1242,8 +1263,12 @@ internal sealed class PlayerWorld
     // (ComposeStack.StartTools), whose start also starts the database, once per session. The window begins the session in
     // the background when it opens on a set-up world (OpenSession), a command at its first account action. EndSession
     // removes the container and stops the database again when the window closes or the command ends, unless the world
-    // itself runs then; stopping, rebuilding or removing the world ends it first (ReleaseSession). A launcher that is ended
-    // hard leaves both running: the next session removes that container and starts its own.
+    // itself runs then or another launcher action holds world.lock (a world start in another launcher process).
+    // Starting the world hands the database over (its session's container goes, the database stays); stopping,
+    // rebuilding or removing the world ends the session first (ReleaseSessionHeld). A session's start and end and those
+    // world steps take turns in the world folder's queue (Exclusive), shared by every PlayerWorld of this process.
+    // A Tools container already up with the database (another launcher's, or one a launcher ended hard left) is taken
+    // over, never started a second time.
     sealed class ToolsSession(SharperEnv env)
     {
         internal readonly SharperEnv Env = env;
@@ -1251,20 +1276,40 @@ internal sealed class PlayerWorld
         // Its start, shared by every action; true when the world's server takes the commands. Null until started, and
         // again when the session's containers went, so the next action starts them once more.
         internal Task<bool>? Ready;
-        // The session started its container, and so the database: it removes and stops them at its end.
+        // The session started or took over its container, and so the database: it removes and stops them at its end.
         internal bool Held;
     }
 
     readonly object sessionGate = new();
     ToolsSession? session;
 
+    // The queue of each world folder, one for the whole process.
+    static readonly Dictionary<string, SemaphoreSlim> queues = new(StringComparer.OrdinalIgnoreCase);
+
+    // Waits for the world folder's turn: held while a session starts or ends, and while the world starts, stops, is
+    // rebuilt or removed, so none of them runs beside another.
+    async Task<IDisposable> Exclusive(CancellationToken token)
+    {
+        SemaphoreSlim queue;
+        lock (queues) if (!queues.TryGetValue(root, out queue!)) queues[root] = queue = new(1, 1);
+        await queue.WaitAsync(token);
+        return new Turn(queue);
+    }
+
+    sealed class Turn(SemaphoreSlim queue) : IDisposable
+    {
+        int ended;
+        public void Dispose() { if (Interlocked.Exchange(ref ended, 1) == 0) queue.Release(); }
+    }
+
     string ToolsSettingsFile => Path.Combine(root, "launcher-tools.yaml");
 
     // Whether a session has begun that EndSession has not ended.
     internal bool HasSession { get { lock (sessionGate) return session != null; } }
 
-    // Begins the session in the background for a set-up world whose Docker engine runs, and returns at once. A failure is
-    // shown by the first action that needs the database, which starts the session again.
+    // Begins the session in the background for a set-up world whose Docker engine runs, and returns at once; callers at
+    // the same time share the one start. A failure is shown by the first action that needs the database, which starts the
+    // session again.
     internal void OpenSession()
     {
         if (!Configured || SetupRemoval.Removed(root, true) || Env == null) return;
@@ -1289,41 +1334,68 @@ internal sealed class PlayerWorld
         var token = started.End.Token;
         // Opening the window never starts Docker Desktop; an action on a stopped engine reports it as it did before.
         if (background && await docker.Detect(token) != DockerState.Ready) throw new InvalidOperationException(DockerEngine.Describe(DockerState.Stopped));
+        using var turn = await Exclusive(token);
         if ((await RefreshStatus(token)).Running) return true;
         lock (sessionGate) started.Held = true;
+        if (await SessionUp(started, false, token)) return false;
         PlayerAssets.ReplaceClientFile(ToolsSettingsFile, Encoding.UTF8.GetBytes(ComposeStack.ToolsSettings));
         var stack = Stack;
+        // A container of that name that is not up with the database (stopped, or its database stopped) goes first.
         await commands.Run(stack.RemoveTools(started.Env), token);
-        await commands.Checked(stack.StartTools(started.Env, ToolsSettingsFile), "Starting the world's database", token);
+        var result = await commands.Run(stack.StartTools(started.Env, ToolsSettingsFile), token);
+        // Another launcher process started the same container at the same moment: that one is taken over.
+        if (result.ExitCode != 0 && !await SessionUp(started, false, token)) throw new IOException(result.Failure("Starting the world's database"));
         return false;
     }
 
-    // Ends the session: removes its container and stops the database it started, unless the world's server runs. Never
-    // throws (the window is closing); what failed goes to the folder's log. Returns whether it removed a container.
+    // Ends the session: removes its container and stops the database it started, unless the world's server runs or
+    // another launcher action holds world.lock. Never throws (the window is closing); what failed goes to the folder's log.
+    // Returns whether the session held a container.
     internal async Task<bool> EndSession()
     {
-        ToolsSession? ended;
-        lock (sessionGate) { ended = session; session = null; }
-        if (ended == null) return false;
-        ended.End.Cancel();
-        try { if (ended.Ready != null) await ended.Ready; }
-        catch (Exception) { }
-        if (!ended.Held) return false;
+        var ended = await TakeSession();
+        if (ended is not { Held: true }) return false;
+        using var turn = await Exclusive(CancellationToken.None);
         try
         {
             var stack = Stack;
             await commands.Run(stack.RemoveTools(ended.Env), CancellationToken.None);
-            if (!(await RefreshStatus(CancellationToken.None)).Running) await commands.Run(stack.StopDatabase(ended.Env), CancellationToken.None);
+            if ((await RefreshStatus(CancellationToken.None)).Running) return true;
+            FileStream held;
+            try { held = FolderLock(); }
+            catch (IOException)
+            {
+                Log.Write($"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} The world's database keeps running: another launcher action is using this world.");
+                return true;
+            }
+            using (held) await commands.Run(stack.StopDatabase(ended.Env), CancellationToken.None);
         }
         catch (Exception error) { Log.Write($"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} Ending the launcher session failed: {error.Message}"); }
         return true;
     }
 
-    // Before a step that stops, rebuilds or removes the world's containers: ends this session, and removes the Tools
-    // container of any launcher session on this world, so Compose can remove the world's network.
-    async Task ReleaseSession(SharperEnv env)
+    // Takes the session away so no action uses it again, and waits for its start to finish or give up.
+    async Task<ToolsSession?> TakeSession()
     {
-        if (!await EndSession()) await commands.Run(Stack.RemoveTools(env), CancellationToken.None);
+        ToolsSession? ended;
+        lock (sessionGate) { ended = session; session = null; }
+        if (ended == null) return null;
+        ended.End.Cancel();
+        try { if (ended.Ready != null) await ended.Ready; }
+        catch (Exception) { }
+        return ended;
+    }
+
+    // Before a step that starts, stops, rebuilds or removes the world's containers; callers hold the world's queue. Ends
+    // this session and removes the Tools container of any launcher session on this world, so Compose can take the world's
+    // network down. The database this session started is stopped too, unless the world runs or the step is the world's
+    // start (stopDatabase: false), whose server needs it.
+    async Task ReleaseSessionHeld(SharperEnv env, bool stopDatabase = true)
+    {
+        var ended = await TakeSession();
+        await commands.Run(Stack.RemoveTools(env), CancellationToken.None);
+        if (stopDatabase && ended is { Held: true } && !(await RefreshStatus(CancellationToken.None)).Running)
+            await commands.Run(Stack.StopDatabase(env), CancellationToken.None);
     }
 
     // Ends the session when a command line is done with the folder.
@@ -1669,8 +1741,9 @@ internal sealed class PlayerWorld
         if ((parts & (SetupRemoval.Parts.Server | SetupRemoval.Parts.Database)) != 0 && Env is { } env && Source.Current(root) != null)
         {
             await docker.Ensure(false, token);
+            using var turn = await Exclusive(token);
             if ((await RefreshStatus(token)).Running) throw new InvalidOperationException("Stop the world before removing it.");
-            await ReleaseSession(env);
+            await ReleaseSessionHeld(env);
             Roster = null;
             // The database lives in a Docker volume; only removing the world's data deletes it. Removing the server alone
             // removes the world's containers and keeps the volume.
